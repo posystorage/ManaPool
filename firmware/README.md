@@ -28,7 +28,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build\firmware.ps1
 | 电源检测 | EN/HOLD3、电池 ADC1_CH1 GPIO2、充电18、VBUS ADC1_CH0 GPIO1 |
 | USB / UART0 | USB GPIO19/20，UART TX43/RX44 |
 
-LCD 为 400×300 单色面板。GPIO41 复位 LCD，触控芯片的复位依赖板上的 RC 电路。SD 卡状态由最近一次探测或弹出结果决定。采样后的 VBUS 电压通过软件控制 USB PHY 的 BVALID。
+LCD 为 400×300 单色面板。从固件 0.15.13 起，关机时 CST836U 进入深度休眠。板上需要装配 0 Ω 的 R21，将 GPIO41 同时接到 LCD 和触控复位脚，以便在开机或关机失败恢复时唤醒触控。未装 R21 的板请先核对硬件，再升级。SD 卡状态由最近一次探测或弹出结果决定。采样后的 VBUS 电压通过软件控制 USB PHY 的 BVALID。
 
 复位期间按住 RIGHT 可进入面板诊断。保持 RIGHT 释放并按住 LEFT 可进入 ROM 下载模式。首次初始化需要核对 Flash 型号及初始化清单，整片擦除会清除设备配置。
 

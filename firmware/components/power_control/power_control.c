@@ -89,7 +89,6 @@ static esp_err_t shutdown_peripherals(power_control_stage_t *failed_stage)
     bool mic_hold = false;
     bool touch_paused = false;
     bool i2c_paused = false;
-    bool display_attempted = false;
     bool usb_attempted = false;
     bool storage_attempted = false;
     const char *stage = "input release";
@@ -130,16 +129,22 @@ static esp_err_t shutdown_peripherals(power_control_stage_t *failed_stage)
     }
     if (result == ESP_OK)
     {
-        stage = "I2C";
-        *failed_stage = POWER_STAGE_I2C;
-        result = i2c_bus_pause();
-        i2c_paused = result == ESP_OK;
+        stage = "touch deep sleep";
+        result = touch_enter_deep_sleep();
+        /* Quiesce the bus for GPIO41 recovery even after an ambiguous write. */
+        esp_err_t bus_result = i2c_bus_pause();
+        i2c_paused = bus_result == ESP_OK;
+        if (result == ESP_OK && bus_result != ESP_OK)
+        {
+            stage = "I2C";
+            *failed_stage = POWER_STAGE_I2C;
+            result = bus_result;
+        }
     }
     if (result == ESP_OK)
     {
         stage = "LCD";
         *failed_stage = POWER_STAGE_DISPLAY;
-        display_attempted = true;
         result = st7305_set_sleep(true);
     }
     if (result == ESP_OK)
@@ -190,9 +195,11 @@ static esp_err_t shutdown_peripherals(power_control_stage_t *failed_stage)
             *failed_stage = POWER_STAGE_USB_RESTORE;
         }
     }
-    if (display_attempted)
+    if (touch_paused)
     {
-        esp_err_t resumed = st7305_set_sleep(false);
+        /* The touch worker is parked and the A5 transaction has returned.
+         * Reset both controllers before restarting the touch reader. */
+        esp_err_t resumed = st7305_reset_shared_panel();
         if (resumed != ESP_OK)
         {
             const char *resume_error = esp_err_to_name(resumed);

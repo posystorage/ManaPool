@@ -377,10 +377,21 @@ static esp_err_t i2c_bus_pause(void)
     esp_err_t result = call('I');
     return result;
 }
+static esp_err_t touch_enter_deep_sleep(void)
+{
+    esp_err_t result = call('P');
+    return result;
+}
 static esp_err_t st7305_set_sleep(bool asleep)
 {
-    esp_err_t result = call(asleep ? 'D' : 'd');
-    if (!asleep && wake_fails)
+    assert(asleep);
+    esp_err_t result = call('D');
+    return result;
+}
+static esp_err_t st7305_reset_shared_panel(void)
+{
+    esp_err_t result = call('r');
+    if (wake_fails)
     {
         result = 2;
     }
@@ -475,11 +486,12 @@ int main(void)
     run_case('A', "RQNAanq", POWER_STAGE_AUDIO);
     run_case('H', "RQNAHanq", POWER_STAGE_AUDIO);
     run_case('T', "RQNAHThanq", POWER_STAGE_TOUCH);
-    run_case('I', "RQNAHTIthanq", POWER_STAGE_I2C);
-    run_case('D', "RQNAHTIDdithanq", POWER_STAGE_DISPLAY);
-    run_case('U', "RQNAHTIDUudithanq", POWER_STAGE_STORAGE);
-    run_case('S', "RQNAHTIDUSsudithanq", POWER_STAGE_STORAGE);
-    run_case('B', "RQNAHTIDUSBsudithanq", POWER_STAGE_SLEEP);
+    run_case('P', "RQNAHTPIrithanq", POWER_STAGE_TOUCH);
+    run_case('I', "RQNAHTPIrthanq", POWER_STAGE_I2C);
+    run_case('D', "RQNAHTPIDrithanq", POWER_STAGE_DISPLAY);
+    run_case('U', "RQNAHTPIDUurithanq", POWER_STAGE_STORAGE);
+    run_case('S', "RQNAHTPIDUSsurithanq", POWER_STAGE_STORAGE);
+    run_case('B', "RQNAHTPIDUSBsurithanq", POWER_STAGE_SLEEP);
     cursor = 0;
     trace[0] = 0;
     fail_stage = 'B';
@@ -488,7 +500,7 @@ int main(void)
     esp_err_t result = shutdown_peripherals(&stage);
     assert(result == 2);
     assert(stage == POWER_STAGE_DISPLAY_RESTORE);
-    int comparison = strcmp(trace, "RQNAHTIDUSBsudithanq");
+    int comparison = strcmp(trace, "RQNAHTPIDUSBsurithanq");
     assert(comparison == 0);
     cursor = 0;
     trace[0] = 0;
@@ -497,7 +509,7 @@ int main(void)
     stage = POWER_STAGE_NONE;
     result = shutdown_peripherals(&stage);
     assert(result == 3 && stage == POWER_STAGE_AUDIO);
-    comparison = strcmp(trace, "RQNAHTIDUSBsudithnq");
+    comparison = strcmp(trace, "RQNAHTPIDUSBsurithnq");
     assert(comparison == 0);
     puts("PASS: shared GPIO ISR, immediate press wake with unchanged command timing, touch FIFO and shutdown rollback");
     return 0;

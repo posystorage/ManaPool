@@ -1,6 +1,5 @@
-"""Exercise the CST836U standby and recovery paths with host I2C and RTOS adapters."""
+"""Exercise the CST836U deep-sleep and recovery paths with host I2C and RTOS adapters."""
 from pathlib import Path
-import re
 import subprocess
 import sys
 
@@ -21,19 +20,11 @@ def main():
     out = host_output("touch-standby")
     driver = (ROOT / "components/touch_cst836u/touch_cst836u.c").read_text(encoding="utf-8")
     template = (ROOT / "tests/touch_standby_host.c.in").read_text(encoding="utf-8")
-    declarations = []
-    for pattern in (r"^#define CST836U_GESTURE_COOKIE\b.*$", r"^.*\bs_gesture_cookie;$"):
-        declaration = re.search(pattern, driver, re.MULTILINE)
-        if declaration is None:
-            raise ValueError(f"Missing CST836U driver declaration matching {pattern}")
-        declarations.append(declaration.group())
     functions = [function(driver, signature) for signature in (
-        "static esp_err_t set_gesture_standby(", "static esp_err_t exit_gesture_standby(",
         "static esp_err_t panel_init(", "static esp_err_t resume_touch_input(",
-        "esp_err_t touch_pause(", "esp_err_t touch_resume(",
+        "esp_err_t touch_pause(", "esp_err_t touch_enter_deep_sleep(", "esp_err_t touch_resume(",
     )]
-    suite = template.replace("/* INSERT_GESTURE_STATE */", "\n".join(declarations))
-    suite = suite.replace("/* INSERT_TOUCH_FUNCTIONS */", "\n\n".join(functions))
+    suite = template.replace("/* INSERT_TOUCH_FUNCTIONS */", "\n\n".join(functions))
     source = out / "touch_standby_host.c"
     source.write_text(suite, encoding="utf-8", newline="\n")
 

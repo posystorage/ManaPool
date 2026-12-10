@@ -95,6 +95,6 @@ esp_err_t st7305_submit_i1_regions(const uint8_t *src, uint32_t src_stride,
                                   const st7305_render_t *render, uint32_t *submitted_request);
 esp_err_t st7305_set_sleep(bool asleep);
 
-/* Sole runtime owner of GPIO41. Caller must quiesce touch and shared I2C first.
+/* Sole runtime owner of GPIO41. Caller must stop all transactions to the touch controller first.
    Restores LCD registers and latest framebuffer before returning. */
 esp_err_t st7305_reset_shared_panel(void);

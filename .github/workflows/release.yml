@@ -2,7 +2,7 @@ name: ManaPool release
 
 on:
   push:
-    tags: ['release-*']
+    tags: ['release-*', 'v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: read
@@ -96,7 +96,7 @@ jobs:
       - name: Build desktop and test the signed firmware package
         shell: pwsh
         run: |
-          $env:AQM_OTA_TEST_PACKAGE = (Resolve-Path workspace/firmware-release/ManaPool-OTA.bin).Path
+          $env:AQM_OTA_TEST_PACKAGE = (Resolve-Path workspace/firmware-release/app.bin).Path
           ./tools/build/desktop.ps1 -Install -Test
           $exe = Get-Item workspace/build/desktop-target/release/manapool.exe
           $expected = (Get-Content -Raw desktop/package.json | ConvertFrom-Json).version
@@ -130,7 +130,7 @@ jobs:
         working-directory: workspace/release
         run: |
           set -euo pipefail
-          files=(ManaPool.exe ManaPool-initialization.hex ManaPool-OTA.bin)
+          files=(ManaPool.exe ManaPool-initialization.hex app.bin)
           for file in "${files[@]}"; do test -s "$file"; done
           printf '\n### SHA-256\n\n```text\n' >> release-notes.md
           sha256sum "${files[@]}" >> release-notes.md

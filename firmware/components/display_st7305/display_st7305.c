@@ -330,12 +330,25 @@ static esp_err_t write_panel_window(const panel_window_t *window, const uint8_t 
     return result;
 }
 
-static esp_err_t display_reset(void) {
-    gpio_set_level(BOARD_PANEL_RESET_GPIO, 1);
+static esp_err_t display_reset(void)
+{
+    esp_err_t result = gpio_set_level(BOARD_PANEL_RESET_GPIO, 1);
+    if (result != ESP_OK)
+    {
+        return result;
+    }
     vTaskDelay(pdMS_TO_TICKS(50));
-    gpio_set_level(BOARD_PANEL_RESET_GPIO, 0);
+    result = gpio_set_level(BOARD_PANEL_RESET_GPIO, 0);
+    if (result != ESP_OK)
+    {
+        return result;
+    }
     vTaskDelay(pdMS_TO_TICKS(20));
-    gpio_set_level(BOARD_PANEL_RESET_GPIO, 1);
+    result = gpio_set_level(BOARD_PANEL_RESET_GPIO, 1);
+    if (result != ESP_OK)
+    {
+        return result;
+    }
     /* Includes warm-reset recovery before sending Sleep Out. */
     vTaskDelay(pdMS_TO_TICKS(120));
     return ESP_OK;
@@ -580,11 +593,6 @@ esp_err_t st7305_reset_shared_panel(void)
     {
         return ESP_ERR_TIMEOUT;
     }
-    if (s_sleeping)
-    {
-        xSemaphoreGive(s_refresh_mutex);
-        return ESP_ERR_INVALID_STATE;
-    }
     s_paused = true;
     s_panel_valid = false;
     memset(s_retry_windows, 0, sizeof(s_retry_windows));
@@ -614,6 +622,7 @@ esp_err_t st7305_reset_shared_panel(void)
         {
             memcpy(s_panel_fb, s_tx_fb, ST7305_FRAMEBUFFER_SIZE);
             s_panel_valid = true;
+            s_sleeping = false;
         }
     }
     BaseType_t old_edge = xSemaphoreTake(s_te_sem, 0);

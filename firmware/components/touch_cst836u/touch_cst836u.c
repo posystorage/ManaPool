@@ -20,10 +20,6 @@ static bool s_input_overrun;
 static bool s_recover,s_started,s_pause;
 static bus_device_t s_device;
 static SemaphoreHandle_t s_irq,s_pause_ack;
-/* The touch rail survives deep sleep and MCU resets. A failed I2C write can
- * still reach the chip, so keep the marker until an exit write succeeds. */
-#define CST836U_GESTURE_COOKIE UINT32_C(0x43535447)
-static RTC_NOINIT_ATTR uint32_t s_gesture_cookie;
 touch_snapshot_t touch_snapshot(void)
 {
     portENTER_CRITICAL(&s_lock);touch_snapshot_t state=s_state;portEXIT_CRITICAL(&s_lock);return state;
@@ -126,41 +122,9 @@ static esp_err_t delay_interruptible(uint32_t ms)
     }
     return ESP_OK;
 }
-static esp_err_t set_gesture_standby(bool enabled)
-{
-    const uint8_t command[] = {0xD0, enabled ? 0x01 : 0x00};
-    if (enabled)
-    {
-        s_gesture_cookie = CST836U_GESTURE_COOKIE;
-    }
-    esp_err_t result = i2c_bus_transfer(s_device, command, sizeof(command), NULL, 0, 20);
-    if (result == ESP_OK && !enabled)
-    {
-        s_gesture_cookie = 0;
-    }
-    const char *status = esp_err_to_name(result);
-    ESP_LOGI(TAG, "gesture mode write D0 %02X: %s", command[1], status);
-    return result;
-}
-
-static esp_err_t exit_gesture_standby(void)
-{
-    if (s_gesture_cookie != CST836U_GESTURE_COOKIE)
-    {
-        return ESP_OK;
-    }
-    esp_err_t result = set_gesture_standby(false);
-    return result;
-}
-
 /* Each captured command is a write with STOP followed by a separate two-byte read. */
 static esp_err_t panel_init(void)
 {
-    esp_err_t wake_result = exit_gesture_standby();
-    if (wake_result != ESP_OK)
-    {
-        return wake_result;
-    }
     static const struct
     {
         uint8_t command[2];
@@ -403,7 +367,7 @@ esp_err_t touch_pause(void)
     BaseType_t acknowledged = xSemaphoreTake(s_pause_ack, pdMS_TO_TICKS(1500));
     if (acknowledged != pdTRUE)
     {
-        /* The worker may still own the wire. No standby write was issued. */
+        /* The worker may still own the wire. Only restore host input. */
         result = resume_touch_input(false);
         if (result != ESP_OK)
         {
@@ -411,34 +375,46 @@ esp_err_t touch_pause(void)
         }
         return ESP_ERR_TIMEOUT;
     }
-    touch_snapshot_t state = touch_snapshot();
-    if (!state.online)
+    return ESP_OK;
+}
+
+esp_err_t touch_enter_deep_sleep(void)
+{
+    if (!s_started)
     {
-        /* An absent or uninitialized panel must not block power-off. */
         return ESP_OK;
     }
-    result = set_gesture_standby(true);
-    if (result != ESP_OK)
+    bool paused = pause_requested();
+    if (!paused)
     {
-        esp_err_t restored = touch_resume();
-        if (restored != ESP_OK)
-        {
-            return restored;
-        }
+        return ESP_ERR_INVALID_STATE;
+    }
+    touch_snapshot_t state = touch_snapshot();
+    const uint8_t command[] = {0xA5, 0x03};
+    esp_err_t result = i2c_bus_transfer(s_device, command, sizeof(command), NULL, 0, 20);
+    if (result == ESP_ERR_INVALID_RESPONSE && !state.online)
+    {
+        ESP_LOGW(TAG, "deep sleep A5 03: offline touch did not ACK; continuing power-off");
+        return ESP_OK;
+    }
+    if (result == ESP_OK)
+    {
+        ESP_LOGI(TAG, "deep sleep A5 03: ACK");
+    }
+    else
+    {
+        const char *error = esp_err_to_name(result);
+        ESP_LOGW(TAG, "deep sleep A5 03 failed: %s", error);
     }
     return result;
 }
+
 esp_err_t touch_resume(void)
 {
     if (!s_started)
     {
         return ESP_OK;
     }
-    esp_err_t wake_result = exit_gesture_standby();
-    esp_err_t result = resume_touch_input(wake_result != ESP_OK);
-    if (wake_result != ESP_OK)
-    {
-        return wake_result;
-    }
+    esp_err_t result = resume_touch_input(true);
     return result;
 }

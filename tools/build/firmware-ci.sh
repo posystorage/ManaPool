@@ -25,7 +25,7 @@ case "${1:-}" in
     version="$(python -c "import json;print(json.load(open('workspace/build/idf/project_description.json'))['project_version'])")"
     python firmware/tools/package_baseline.py --build "$build" --version "$version" \
       --public-key "$key_file" --signing-key "$2" --output workspace/build/package
-    cp workspace/build/package/ota/app.bin workspace/release/ManaPool-OTA.bin
+    cp workspace/build/package/ota/app.bin workspace/release/app.bin
     python tools/release/initialization_hex.py workspace/build/package/first-initialization workspace/release/ManaPool-initialization.hex
     python - <<'PY'
 import json
@@ -49,7 +49,8 @@ notes = [
     f"Windows x64 Desktop {json.loads(Path('desktop/package.json').read_text())['version']} · "
     f"ESP32-S3 firmware {plan['firmware_version']} · commit {os.environ['GITHUB_SHA']}",
     "首次初始化使用 Intel HEX，包含 bootloader、分区表、初始 OTA 数据、应用和资源。初始化需整片擦除。",
-    "常规升级使用 ManaPool-OTA.bin，由上位机与设备校验签名。",
+    "装配 0 Ω 的 R21 后，GPIO41 可在开机时复位深度休眠的 CST836U。升级前请核对 R21。",
+    "常规升级使用 app.bin，由上位机与设备校验签名。",
     "<details><summary>Native dependency notices</summary>",
 ]
 for name, path in notices.items():

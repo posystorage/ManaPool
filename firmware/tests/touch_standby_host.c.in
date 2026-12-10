@@ -9,10 +9,9 @@ typedef int BaseType_t;
 typedef int SemaphoreHandle_t;
 typedef int bus_device_t;
 
-enum { ESP_OK = 0, ESP_FAIL = -1, ESP_ERR_INVALID_STATE = 259, ESP_ERR_TIMEOUT = 263 };
+enum { ESP_OK = 0, ESP_ERR_INVALID_STATE = 259, ESP_ERR_TIMEOUT = 263, ESP_ERR_INVALID_RESPONSE = 264 };
 enum { BOARD_TOUCH_INT_GPIO = 17, pdFALSE = 0, pdTRUE = 1 };
 
-#define RTC_NOINIT_ATTR
 #define pdMS_TO_TICKS(ms) (ms)
 #define portENTER_CRITICAL(lock) ((void)(lock))
 #define portEXIT_CRITICAL(lock) ((void)(lock))
@@ -22,8 +21,6 @@ static int s_lock;
 static bool s_started, s_pause, s_recover;
 static const bus_device_t s_device = 1;
 static const SemaphoreHandle_t s_irq = 1, s_pause_ack = 2;
-
-/* INSERT_GESTURE_STATE */
 
 static struct
 {
@@ -38,7 +35,7 @@ static struct
     bool irq_enabled;
     bool allow_ack;
     bool paused_acknowledged;
-    esp_err_t next_gesture_result;
+    esp_err_t sleep_result;
 } host;
 
 static esp_err_t i2c_bus_transfer(bus_device_t device, const uint8_t *tx, size_t tx_len,
@@ -59,19 +56,14 @@ static esp_err_t i2c_bus_transfer(bus_device_t device, const uint8_t *tx, size_t
     assert(tx_len == 2 && rx == NULL && rx_len == 0);
     host.transfers[index].command = tx[0];
     host.transfers[index].argument = tx[1];
-    if (tx[0] != 0xD0)
+    if (tx[0] == 0xA5)
     {
-        return ESP_OK;
-    }
-    assert(tx[1] <= 1);
-    if (tx[1] == 1)
-    {
+        assert(tx[1] == 0x03);
         assert(s_pause && host.paused_acknowledged && !host.irq_enabled);
-        assert(s_gesture_cookie == CST836U_GESTURE_COOKIE);
+        return host.sleep_result;
     }
-    esp_err_t result = host.next_gesture_result;
-    host.next_gesture_result = ESP_OK;
-    return result;
+    assert(tx[0] == 0xAD || tx[0] == 0xAC);
+    return ESP_OK;
 }
 
 static esp_err_t gpio_intr_disable(int gpio)
@@ -141,8 +133,6 @@ static void log_message(const char *tag, const char *format, ...)
 #define ESP_LOGI log_message
 #define ESP_LOGW log_message
 
-esp_err_t touch_resume(void);
-
 /* INSERT_TOUCH_FUNCTIONS */
 
 static void reset_host(void)
@@ -152,11 +142,10 @@ static void reset_host(void)
     host.irq_enabled = true;
     host.allow_ack = true;
     host.paused_acknowledged = false;
-    host.next_gesture_result = ESP_OK;
+    host.sleep_result = ESP_OK;
     s_started = true;
     s_pause = false;
     s_recover = false;
-    s_gesture_cookie = 0;
 }
 
 static void assert_write(size_t index, uint8_t command, uint8_t argument)
@@ -172,103 +161,92 @@ static void test_resume_after_shutdown_rejected(void)
     reset_host();
     esp_err_t result = touch_pause();
     assert(result == ESP_OK && s_pause && !host.irq_enabled);
-    assert(host.count == 1 && s_gesture_cookie == CST836U_GESTURE_COOKIE);
-    assert_write(0, 0xD0, 0x01);
+    assert(host.count == 0);
+
+    result = touch_enter_deep_sleep();
+    assert(result == ESP_OK && s_pause && !host.irq_enabled && host.count == 1);
+    assert_write(0, 0xA5, 0x03);
 
     result = touch_resume();
-    assert(result == ESP_OK && !s_pause && host.irq_enabled);
-    assert(host.count == 2 && s_gesture_cookie == 0);
-    assert_write(1, 0xD0, 0x00);
+    assert(result == ESP_OK && !s_pause && host.irq_enabled && s_recover && host.count == 1);
 
-    result = touch_resume();
-    assert(result == ESP_OK && host.count == 2);
+    result = panel_init();
+    assert(result == ESP_OK && host.count == 17);
+    assert_write(1, 0xAD, 0x00);
 }
 
 static void test_pause_ack_timeout(void)
 {
     reset_host();
     host.allow_ack = false;
-    s_gesture_cookie = CST836U_GESTURE_COOKIE;
     esp_err_t result = touch_pause();
     assert(result == ESP_ERR_TIMEOUT && !s_pause && host.irq_enabled);
-    assert(host.count == 0 && s_gesture_cookie == CST836U_GESTURE_COOKIE);
+
+    result = touch_enter_deep_sleep();
+    assert(result == ESP_ERR_INVALID_STATE && !s_recover && host.count == 0);
 }
 
-static void test_offline_panel(void)
+static void test_offline_panel(esp_err_t bus_result, esp_err_t expected)
 {
     reset_host();
     host.online = false;
+    host.sleep_result = bus_result;
     esp_err_t result = touch_pause();
-    assert(result == ESP_OK && s_pause && !host.irq_enabled);
-    assert(host.count == 0 && s_gesture_cookie == 0);
+    assert(result == ESP_OK && s_pause && !host.irq_enabled && host.count == 0);
+
+    result = touch_enter_deep_sleep();
+    assert(result == expected && s_pause && !host.irq_enabled && host.count == 1);
+    assert_write(0, 0xA5, 0x03);
+}
+
+static void test_online_panel_failure(esp_err_t bus_result)
+{
+    reset_host();
+    host.sleep_result = bus_result;
+    esp_err_t result = touch_pause();
+    assert(result == ESP_OK && host.count == 0);
+
+    result = touch_enter_deep_sleep();
+    assert(result == bus_result && s_pause && !host.irq_enabled && host.count == 1);
+    assert_write(0, 0xA5, 0x03);
 
     result = touch_resume();
-    assert(result == ESP_OK && !s_pause && host.irq_enabled && host.count == 0);
+    assert(result == ESP_OK && s_recover && !s_pause && host.irq_enabled && host.count == 1);
 }
 
-static void test_failed_standby_write_rolls_back(void)
+static void test_not_started(void)
 {
     reset_host();
-    host.next_gesture_result = ESP_ERR_TIMEOUT;
+    s_started = false;
     esp_err_t result = touch_pause();
-    assert(result == ESP_ERR_TIMEOUT && !s_pause && host.irq_enabled);
-    assert(host.count == 2 && s_gesture_cookie == 0);
-    assert_write(0, 0xD0, 0x01);
-    assert_write(1, 0xD0, 0x00);
-}
+    assert(result == ESP_OK && !s_pause && host.irq_enabled);
 
-static void test_failed_resume_requests_recovery(void)
-{
-    reset_host();
-    esp_err_t result = touch_pause();
+    result = touch_enter_deep_sleep();
     assert(result == ESP_OK);
 
-    host.next_gesture_result = ESP_ERR_TIMEOUT;
     result = touch_resume();
-    assert(result == ESP_ERR_TIMEOUT && s_recover && !s_pause && host.irq_enabled);
-    assert(host.count == 2 && s_gesture_cookie == CST836U_GESTURE_COOKIE);
-    assert_write(1, 0xD0, 0x00);
-
-    result = panel_init();
-    assert(result == ESP_OK && host.count == 19 && s_gesture_cookie == 0);
-    assert_write(2, 0xD0, 0x00);
-    assert_write(3, 0xAD, 0x00);
+    assert(result == ESP_OK && !s_recover && host.count == 0);
 }
 
 static void test_cold_init(void)
 {
     reset_host();
-    s_gesture_cookie = CST836U_GESTURE_COOKIE ^ UINT32_C(1);
     esp_err_t result = panel_init();
     assert(result == ESP_OK && host.count == 16);
     assert_write(0, 0xAD, 0x00);
-}
-
-static void test_boot_retries_leaving_standby(void)
-{
-    reset_host();
-    s_gesture_cookie = CST836U_GESTURE_COOKIE;
-    host.next_gesture_result = ESP_ERR_TIMEOUT;
-    esp_err_t result = panel_init();
-    assert(result == ESP_ERR_TIMEOUT);
-    assert(host.count == 1 && s_gesture_cookie == CST836U_GESTURE_COOKIE);
-    assert_write(0, 0xD0, 0x00);
-
-    result = panel_init();
-    assert(result == ESP_OK && host.count == 18 && s_gesture_cookie == 0);
-    assert_write(1, 0xD0, 0x00);
-    assert_write(2, 0xAD, 0x00);
 }
 
 int main(void)
 {
     test_resume_after_shutdown_rejected();
     test_pause_ack_timeout();
-    test_offline_panel();
-    test_failed_standby_write_rolls_back();
-    test_failed_resume_requests_recovery();
+    test_offline_panel(ESP_OK, ESP_OK);
+    test_offline_panel(ESP_ERR_INVALID_RESPONSE, ESP_OK);
+    test_offline_panel(ESP_ERR_TIMEOUT, ESP_ERR_TIMEOUT);
+    test_online_panel_failure(ESP_ERR_INVALID_RESPONSE);
+    test_online_panel_failure(ESP_ERR_TIMEOUT);
+    test_not_started();
     test_cold_init();
-    test_boot_retries_leaving_standby();
-    puts("PASS: CST836U standby, shutdown rollback, offline, I2C failure and boot recovery");
+    puts("PASS: CST836U A5 03 after pause, online and offline I2C outcomes, reset recovery and boot initialization");
     return 0;
 }

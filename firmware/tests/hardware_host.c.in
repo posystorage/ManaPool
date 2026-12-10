@@ -121,15 +121,15 @@ int main(void)
 
     assert(st7305_reset_shared_panel()==ESP_ERR_INVALID_STATE);
     s_initialized=true;s_sleeping=true;
-    assert(st7305_reset_shared_panel()==ESP_ERR_INVALID_STATE&&reset_calls==0&&locks==0);
-    s_sleeping=false;memset(fb,0x5a,sizeof(fb));
+    memset(fb,0x5a,sizeof(fb));
     assert(st7305_reset_shared_panel()==0);
-    assert(reset_calls==1&&init_calls==1&&wire_bytes==15000&&requests==1&&!s_paused&&locks==0);
+    assert(reset_calls==1&&init_calls==1&&wire_bytes==15000&&requests==1&&!s_paused&&!s_sleeping&&locks==0);
     assert(s_panel_valid && memcmp(panel, fb, sizeof(panel)) == 0);
+    s_sleeping = true;
     fail_at=step+2;
-    assert(st7305_reset_shared_panel()==ESP_FAIL&&s_paused&&locks==0&&!s_panel_valid);
+    assert(st7305_reset_shared_panel()==ESP_FAIL&&s_paused&&s_sleeping&&locks==0&&!s_panel_valid);
     fail_at=0;
-    assert(st7305_reset_shared_panel()==ESP_OK&&!s_paused&&requests==2&&s_reset_count==3);
+    assert(st7305_reset_shared_panel()==ESP_OK&&!s_paused&&!s_sleeping&&requests==2&&s_reset_count==3);
     expect_blank = true;
     int sent_before = wire_bytes;
     esp_err_t blank_result = st7305_blank_for_restart();

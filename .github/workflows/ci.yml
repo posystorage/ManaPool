@@ -52,7 +52,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: test-key-ota
-          path: workspace/release/ManaPool-OTA.bin
+          path: workspace/release/app.bin
           retention-days: 1
           if-no-files-found: error
 
@@ -91,5 +91,5 @@ jobs:
       - name: Compile desktop and run offline tests
         shell: pwsh
         run: |
-          $env:AQM_OTA_TEST_PACKAGE = (Resolve-Path workspace/test-results/firmware/ManaPool-OTA.bin).Path
+          $env:AQM_OTA_TEST_PACKAGE = (Resolve-Path workspace/test-results/firmware/app.bin).Path
           ./tools/build/desktop.ps1 -Install -Test

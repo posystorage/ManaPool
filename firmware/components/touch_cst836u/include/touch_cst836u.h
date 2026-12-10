@@ -15,4 +15,6 @@ touch_snapshot_t touch_snapshot(void);
 touch_snapshot_t touch_read_input(bool discard, bool *more);
 void touch_request_recovery(void);
 esp_err_t touch_pause(void);
+/* Requires a successful touch_pause(). Use hardware reset before resuming. */
+esp_err_t touch_enter_deep_sleep(void);
 esp_err_t touch_resume(void);

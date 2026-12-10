@@ -138,6 +138,15 @@ void app_main(void)
     ESP_ERROR_CHECK(board_init());
     bool raw_requested = ui_consume_raw_boot_request() || board_button_pressed(BOARD_BUTTON_RIGHT);
     bool raw = raw_requested && !ota_service_pending_verify();
+    esp_err_t resource_result = aqm_resources_init();
+    if (resource_result != ESP_OK)
+    {
+        const char *resource_error = esp_err_to_name(resource_result);
+        ESP_LOGE(TAG, "Shared resources unavailable: %s; recovery UI only", resource_error);
+    }
+    /* With R21 fitted, LCD initialization also resets the powered touch IC. */
+    esp_err_t panel_result = st7305_init();
+    ESP_ERROR_CHECK(panel_result);
     esp_err_t ret = ESP_OK;
     if (!raw)
     {
@@ -152,9 +161,6 @@ void app_main(void)
             ESP_LOGW(TAG, "touch startup: %s", error);
         }
     }
-    esp_err_t resource_result=aqm_resources_init();
-    if(resource_result!=ESP_OK)ESP_LOGE(TAG,"Shared resources unavailable: %s; recovery UI only",esp_err_to_name(resource_result));
-    ESP_ERROR_CHECK(st7305_init()); /* GPIO41 resets the LCD. */
     if (raw) {
         ESP_LOGW(TAG, "bare panel mode (right GPIO46 HIGH); touch/audio/USB not started");
         st7305_draw_test_pattern();

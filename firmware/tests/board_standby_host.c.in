@@ -1,0 +1,561 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef int esp_err_t;
+typedef struct
+{
+    int raw, pin_mv, input_mv;
+    bool valid, calibrated;
+    int64_t sampled_us;
+    esp_err_t error;
+} board_voltage_t;
+#define ESP_OK 0
+#define ESP_FAIL (-1)
+#define ESP_ERR_INVALID_STATE 1
+#define ESP_ERR_TIMEOUT 2
+#define CONFIG_PM_ENABLE 1
+#define CONFIG_IDF_TARGET_ESP32S3 1
+#define CONFIG_FREERTOS_USE_TICKLESS_IDLE 1
+#define CONFIG_PM_LIGHT_SLEEP_CALLBACKS 1
+#define CONFIG_ESP_SLEEP_DEBUG 1
+#define CONFIG_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP 0
+#define CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ 160
+#define ESP_LOGW(tag, format, result) ((void)(tag), (void)(result))
+#define CONFIG_BOARD_VBUS_ABSENT_MV 800
+#define CONFIG_BOARD_VBUS_ON_MV 4750
+#define BOARD_BAT_EN_GPIO 3
+#define BOARD_AMP_EN_GPIO 45
+#define CONFIG_BOARD_BATTERY_DIVIDER_NUM 2
+#define CONFIG_BOARD_BATTERY_DIVIDER_DEN 1
+enum
+{
+    BOARD_KEY_LEFT_GPIO = 0, BOARD_KEY_POWER_GPIO = 4, BOARD_TOUCH_INT_GPIO = 17,
+    BOARD_KEY_RIGHT_GPIO = 46, BOARD_MIC_CLK_GPIO = 47, BOARD_PANEL_RESET_GPIO = 41,
+    BOARD_LCD_CS_GPIO = 40, BOARD_LCD_DC_GPIO = 5, BOARD_LCD_SCK_GPIO = 11,
+    BOARD_LCD_MOSI_GPIO = 12, BOARD_I2C_SDA_GPIO = 38, BOARD_I2C_SCL_GPIO = 39
+};
+#define portENTER_CRITICAL(lock) ((void)0)
+#define portEXIT_CRITICAL(lock) ((void)0)
+static board_voltage_t s_battery, s_vbus;
+static board_voltage_t next_battery;
+static int s_battery_adc;
+static unsigned battery_notifications;
+static void (*s_battery_callback)(void);
+static board_voltage_t sample(int *adc, int num, int den, int gain, int offset)
+{
+    assert(adc == &s_battery_adc && num == 2 && den == 1 && gain == 1000000 && offset == 0);
+    return next_battery;
+}
+static void battery_notified(void)
+{
+    battery_notifications++;
+}
+static bool s_vbus_present;
+static bool s_usb_probe_parked;
+static bool s_battery_paused, s_battery_requested, s_battery_sampling;
+static bool s_amp_power, s_bat_rail_enabled;
+static int64_t s_last_activity_us, s_bat_rail_ready_us, s_battery_attempt_us;
+static int64_t fake_now;
+static bool rail, amplifier;
+static unsigned rail_edges;
+typedef struct
+{
+    int max_freq_mhz, min_freq_mhz;
+    bool light_sleep_enable;
+} esp_pm_config_t;
+static esp_pm_config_t last_pm_config;
+static unsigned pm_config_calls;
+static bool updating_firmware, querying_account;
+static bool s_keys_held;
+typedef int gpio_num_t;
+typedef void *esp_pm_lock_handle_t;
+typedef struct
+{
+    bool enabled;
+    uint32_t count;
+    uint64_t total_us;
+    uint32_t rejected;
+    uint32_t last_wake_causes;
+} board_light_sleep_stats_t;
+enum
+{
+    GPIO_INTR_ANYEDGE = 3, GPIO_INTR_LOW_LEVEL = 4, GPIO_INTR_HIGH_LEVEL = 5,
+    ESP_SLEEP_WAKEUP_TIMER = 4, ESP_SLEEP_WAKEUP_GPIO = 7, ESP_SLEEP_WAKEUP_WIFI = 11,
+    ESP_PM_NO_LIGHT_SLEEP = 2,
+};
+typedef struct
+{
+    uint32_t lightsleep_cnt;
+    esp_err_t sleep_request_result;
+} esp_sleep_context_t;
+typedef struct
+{
+    esp_err_t (*enter_cb)(int64_t, void *);
+    esp_err_t (*exit_cb)(int64_t, void *);
+} esp_pm_sleep_cbs_register_config_t;
+typedef union
+{
+    struct
+    {
+        unsigned reserved : 7;
+        unsigned int_type : 3;
+        unsigned wakeup_enable : 1;
+        unsigned reserved_config : 2;
+        unsigned int_ena : 5;
+        unsigned reserved_upper : 14;
+    };
+    uint32_t val;
+} pin_config_t;
+static struct
+{
+    uint32_t status, in, status_w1ts;
+    union { uint32_t intr_st, val; } status1, status1_w1ts;
+    struct { uint32_t data; } in1;
+    pin_config_t pin[49];
+} GPIO;
+static esp_pm_sleep_cbs_register_config_t pm_callbacks;
+static bool fail_exit_callback;
+static esp_sleep_context_t *sleep_context;
+static uint32_t simulated_causes;
+static unsigned wake_config_calls, guard_depth;
+static bool fail_arm_pins;
+static int guard_marker;
+/* INSERT_TIMING */
+static int64_t esp_timer_get_time(void)
+{
+    return fake_now;
+}
+static esp_err_t gpio_set_level(int pin, int level)
+{
+    if (pin == BOARD_BAT_EN_GPIO)
+    {
+        rail = level != 0;
+        rail_edges++;
+    }
+    else
+    {
+        assert(pin == BOARD_AMP_EN_GPIO);
+        amplifier = level != 0;
+    }
+    return ESP_OK;
+}
+/* INSERT_FUNCTIONS */
+static esp_err_t esp_pm_configure(const esp_pm_config_t *config)
+{
+    last_pm_config = *config;
+    pm_config_calls++;
+    return ESP_OK;
+}
+static esp_err_t gpio_sleep_sel_dis(gpio_num_t pin)
+{
+    assert(pin >= 0 && pin < 49);
+    return fail_arm_pins ? ESP_ERR_INVALID_STATE : ESP_OK;
+}
+static esp_err_t esp_pm_light_sleep_register_cbs(esp_pm_sleep_cbs_register_config_t *callbacks)
+{
+    assert(!pm_callbacks.enter_cb && !pm_callbacks.exit_cb);
+    pm_callbacks.enter_cb = callbacks->enter_cb;
+    if (fail_exit_callback)
+    {
+        return ESP_FAIL;
+    }
+    pm_callbacks.exit_cb = callbacks->exit_cb;
+    return ESP_OK;
+}
+static esp_err_t esp_pm_light_sleep_unregister_cbs(esp_pm_sleep_cbs_register_config_t *callbacks)
+{
+    assert(pm_callbacks.enter_cb == callbacks->enter_cb && !pm_callbacks.exit_cb);
+    pm_callbacks.enter_cb = NULL;
+    return ESP_OK;
+}
+static void esp_sleep_set_sleep_context(esp_sleep_context_t *context)
+{
+    assert(!sleep_context);
+    sleep_context = context;
+}
+static esp_err_t esp_sleep_enable_gpio_wakeup(void)
+{
+    wake_config_calls++;
+    return ESP_OK;
+}
+static uint32_t esp_sleep_get_wakeup_causes(void)
+{
+    return simulated_causes;
+}
+static esp_err_t esp_pm_lock_create(int kind, int arg, const char *name, esp_pm_lock_handle_t *out)
+{
+    assert(kind == ESP_PM_NO_LIGHT_SLEEP && arg == 0 && name);
+    *out = &guard_marker;
+    return ESP_OK;
+}
+static esp_err_t esp_pm_lock_acquire(esp_pm_lock_handle_t lock)
+{
+    assert(lock == &guard_marker);
+    guard_depth++;
+    return ESP_OK;
+}
+static esp_err_t esp_pm_lock_release(esp_pm_lock_handle_t lock)
+{
+    assert(lock == &guard_marker && guard_depth > 0);
+    guard_depth--;
+    return ESP_OK;
+}
+static bool ota_service_busy(void)
+{
+    return updating_firmware;
+}
+static bool query_service_busy(void)
+{
+    return querying_account;
+}
+/* INSERT_CPU_POLICY */
+static void network_power_policy_changed(void)
+{
+}
+typedef struct
+{
+    bool known, standby, updating;
+} power_idle_policy_t;
+/* INSERT_IDLE_POLICY */
+static void update_cpu_policy(void)
+{
+    static power_idle_policy_t policy;
+    bool standby = board_online_standby();
+    bool busy = power_control_update_idle(&policy, standby);
+    (void)busy;
+}
+static void test_cpu_policy(void)
+{
+    fake_now = 0;
+    s_last_activity_us = 0;
+    update_cpu_policy();
+    assert(pm_config_calls == 1 && last_pm_config.min_freq_mhz == 160 && last_pm_config.max_freq_mhz == 160);
+    fake_now = STANDBY_IDLE_US;
+    fail_arm_pins = true;
+    update_cpu_policy();
+    assert(pm_config_calls == 2 && last_pm_config.min_freq_mhz == 40 && last_pm_config.max_freq_mhz == 80);
+    assert(!last_pm_config.light_sleep_enable);
+    fail_arm_pins = false;
+    update_cpu_policy();
+    assert(pm_config_calls == 2);
+    fake_now += 5000000;
+    fail_exit_callback = true;
+    update_cpu_policy();
+    assert(pm_config_calls == 3 && !last_pm_config.light_sleep_enable);
+    assert(!pm_callbacks.enter_cb && !pm_callbacks.exit_cb);
+    fail_exit_callback = false;
+    fake_now += 5000000;
+    update_cpu_policy();
+    assert(pm_config_calls == 4 && last_pm_config.light_sleep_enable && wake_config_calls == 1);
+
+    updating_firmware = true;
+    update_cpu_policy();
+    assert(pm_config_calls == 5 && last_pm_config.max_freq_mhz == 160 && !last_pm_config.light_sleep_enable);
+    updating_firmware = false;
+    querying_account = true;
+    update_cpu_policy();
+    assert(pm_config_calls == 5 && last_pm_config.max_freq_mhz == 160);
+    querying_account = false;
+    update_cpu_policy();
+    assert(pm_config_calls == 6 && last_pm_config.max_freq_mhz == 80 && last_pm_config.light_sleep_enable);
+    bool standby = board_online_standby();
+    assert(standby);
+    board_note_activity();
+    update_cpu_policy();
+    assert(pm_config_calls == 7 && last_pm_config.max_freq_mhz == 160 && !last_pm_config.light_sleep_enable);
+}
+
+static void test_gpio_light_sleep(void)
+{
+    const uint32_t high = 1U << (BOARD_KEY_RIGHT_GPIO - 32);
+    const uint32_t low = (1U << BOARD_KEY_LEFT_GPIO) |
+        (1U << BOARD_KEY_POWER_GPIO) | (1U << BOARD_TOUCH_INT_GPIO);
+    GPIO.in = low;
+    GPIO.in1.data = 0;
+    GPIO.pin[BOARD_KEY_POWER_GPIO].int_type = GPIO_INTR_ANYEDGE;
+    GPIO.pin[BOARD_KEY_POWER_GPIO].int_ena = 2;
+    GPIO.pin[BOARD_KEY_RIGHT_GPIO].int_type = GPIO_INTR_ANYEDGE;
+    GPIO.pin[BOARD_KEY_RIGHT_GPIO].int_ena = 4;
+    uint32_t original_power = GPIO.pin[BOARD_KEY_POWER_GPIO].val;
+    uint32_t original_right = GPIO.pin[BOARD_KEY_RIGHT_GPIO].val;
+    board_cpu_set_standby(true);
+    assert(last_pm_config.light_sleep_enable);
+    unsigned wake_calls = wake_config_calls;
+    esp_err_t result = board_cpu_shutdown_guard_acquire();
+    assert(result == ESP_OK && guard_depth == 1);
+    result = board_cpu_shutdown_guard_release();
+    assert(result == ESP_OK && guard_depth == 0 && wake_config_calls == wake_calls + 1);
+
+    result = pm_callbacks.enter_cb(50000, NULL);
+    assert(result == ESP_OK);
+    assert(GPIO.pin[BOARD_KEY_POWER_GPIO].int_type == GPIO_INTR_LOW_LEVEL);
+    assert(GPIO.pin[BOARD_KEY_RIGHT_GPIO].int_type == GPIO_INTR_HIGH_LEVEL);
+    assert(GPIO.pin[BOARD_TOUCH_INT_GPIO].wakeup_enable && !GPIO.pin[BOARD_KEY_POWER_GPIO].int_ena);
+    result = pm_callbacks.exit_cb(0, NULL);
+    assert(result == ESP_OK);
+    board_light_sleep_stats_t stats = board_cpu_light_sleep_stats();
+    assert(stats.enabled && stats.count == 0 && stats.rejected == 0);
+    assert(GPIO.pin[BOARD_KEY_POWER_GPIO].val == original_power && GPIO.pin[BOARD_KEY_RIGHT_GPIO].val == original_right);
+
+    result = pm_callbacks.enter_cb(50000, NULL);
+    assert(result == ESP_OK);
+    sleep_context->lightsleep_cnt = 1;
+    sleep_context->sleep_request_result = ESP_OK;
+    simulated_causes = 1U << ESP_SLEEP_WAKEUP_WIFI;
+    result = pm_callbacks.exit_cb(12100, NULL);
+    assert(result == ESP_OK && !board_cpu_take_gpio_wake());
+    stats = board_cpu_light_sleep_stats();
+    assert(stats.count == 1 && stats.total_us == 12100 && stats.rejected == 0);
+
+    result = pm_callbacks.enter_cb(50000, NULL);
+    assert(result == ESP_OK);
+    simulated_causes |= 1U << ESP_SLEEP_WAKEUP_GPIO;
+    sleep_context->lightsleep_cnt = 2;
+    sleep_context->sleep_request_result = ESP_OK;
+    result = pm_callbacks.exit_cb(17000, NULL);
+    assert(result == ESP_OK);
+    assert(GPIO.status_w1ts == (1U << BOARD_KEY_POWER_GPIO) && GPIO.status1_w1ts.intr_st == high);
+    assert(board_cpu_take_gpio_wake() && !board_cpu_take_gpio_wake());
+    stats = board_cpu_light_sleep_stats();
+    assert(stats.count == 2 && stats.total_us == 29100 && stats.last_wake_causes == simulated_causes);
+
+    result = pm_callbacks.enter_cb(50000, NULL);
+    assert(result == ESP_OK);
+    sleep_context->lightsleep_cnt = 3;
+    sleep_context->sleep_request_result = ESP_ERR_INVALID_STATE;
+    result = pm_callbacks.exit_cb(500, NULL);
+    assert(result == ESP_OK && !board_cpu_take_gpio_wake());
+    stats = board_cpu_light_sleep_stats();
+    assert(stats.count == 2 && stats.total_us == 29100 && stats.rejected == 1);
+    assert(GPIO.pin[BOARD_KEY_POWER_GPIO].val == original_power && GPIO.pin[BOARD_KEY_RIGHT_GPIO].val == original_right);
+}
+typedef enum
+{
+    AQM_WIFI,
+    AQM_WIFI_GUIDE,
+    AQM_STORAGE
+} aqm_page_t;
+enum
+{
+    AQM_WIFI_ERROR = 1,
+    AQM_WIFI_UNAVAILABLE = 2,
+    ST7305_TRACE_COLLECT,
+    ST7305_TRACE_CARD_UPDATE
+};
+typedef struct
+{
+    bool online_standby, portal_active;
+    int wifi_status;
+} ui_data_t;
+static ui_data_t s_data;
+static bool s_setup_requested;
+static uint32_t s_last_update, fake_tick, update_count;
+static bool delivered_standby;
+static bool battery_requested;
+static bool refresh_battery(void)
+{
+    return false;
+}
+static uint32_t lv_tick_get(void)
+{
+    return fake_tick;
+}
+static bool aqm_ui_home_moving(void)
+{
+    return false;
+}
+static void collect(void)
+{
+    s_data.online_standby = board_online_standby();
+}
+static void aqm_ui_update(const ui_data_t *data)
+{
+    update_count++;
+    delivered_standby = data->online_standby;
+}
+static void st7305_trace_span(int kind, uint32_t start, uint32_t end,
+                              uint32_t detail)
+{
+    (void)kind;
+    (void)start;
+    (void)end;
+    (void)detail;
+}
+static aqm_page_t aqm_ui_page(void)
+{
+    return AQM_WIFI;
+}
+static void aqm_ui_open(aqm_page_t page)
+{
+    (void)page;
+}
+static void run_ui_period(bool data_requested)
+{
+    /* INSERT_UI_PERIOD */
+}
+
+static void fresh_vbus(int mv)
+{
+    s_vbus = (board_voltage_t){
+        .valid = true, .input_mv = mv, .sampled_us = fake_now, .error = ESP_OK};
+}
+int main(void)
+{
+    s_keys_held = true;
+    fake_now = STANDBY_IDLE_US + 1;
+    bool standby = board_online_standby();
+    assert(!standby);
+    board_set_keys_held(false);
+    standby = board_online_standby();
+    assert(!standby);
+    s_last_activity_us = fake_now;
+    fake_now += STANDBY_IDLE_US - 1;
+    fresh_vbus(0);
+    standby = board_online_standby();
+    assert(!standby);
+    fake_now++;
+    standby = board_online_standby();
+    assert(standby);
+    board_set_keys_held(true);
+    fake_now += STANDBY_IDLE_US;
+    standby = board_online_standby();
+    assert(!standby);
+    board_set_keys_held(false);
+    standby = board_online_standby();
+    assert(!standby);
+    /* Both key and touch paths call this exact activity function. */
+    board_note_activity();
+    standby = board_online_standby();
+    assert(!standby);
+    fake_now += STANDBY_IDLE_US - 1;
+    fresh_vbus(0);
+    standby = board_online_standby();
+    assert(!standby);
+    fake_now++;
+    standby = board_online_standby();
+    assert(standby);
+    board_note_activity();
+    standby = board_online_standby();
+    assert(!standby);
+    fake_now += STANDBY_IDLE_US;
+    fresh_vbus(0);
+    s_battery_attempt_us = fake_now - BATTERY_STANDBY_PERIOD_US + 1;
+    bool due = battery_conversion_due_locked(fake_now);
+    assert(!due && !rail);
+    fake_now++;
+    due = battery_conversion_due_locked(fake_now);
+    assert(!due && rail && rail_edges == 1);
+    fake_now += BATTERY_SETTLE_US - 1;
+    due = battery_conversion_due_locked(fake_now);
+    assert(!due && rail);
+    fake_now++;
+    due = battery_conversion_due_locked(fake_now);
+    assert(due && rail);
+    esp_err_t result = board_amp_power(true);
+    assert(result == ESP_OK && rail);
+    board_amp_enable(true);
+    assert(amplifier);
+    s_battery_sampling = false;
+    result = update_battery_rail_locked(fake_now);
+    assert(result == ESP_OK && rail);
+    board_amp_enable(false);
+    result = board_amp_power(false);
+    assert(result == ESP_OK && !rail && rail_edges == 2);
+    s_battery_requested = true;
+    due = battery_conversion_due_locked(fake_now);
+    assert(!due && rail && rail_edges == 3);
+    fresh_vbus(5000);
+    s_vbus_present = true;
+    standby = board_online_standby();
+    assert(standby);
+    uint32_t interval = voltage_interval_ms_locked(fake_now, false);
+    assert(interval == 5);
+    fake_now += VBUS_FRESH_US;
+    bool present;
+    bool fresh = board_vbus_read_present(&present);
+    assert(fresh && present);
+    fake_now++;
+    fresh = board_vbus_read_present(&present);
+    assert(!fresh && present);
+    interval = voltage_interval_ms_locked(fake_now, false);
+    assert(interval == 2);
+
+    fresh_vbus(0);
+    s_vbus_present = false;
+    standby = board_online_standby();
+    assert(standby);
+    bool absent = board_vbus_absent();
+    assert(absent);
+    interval = voltage_interval_ms_locked(fake_now, false);
+    assert(interval == IDLE_VBUS_PERIOD_MS);
+    interval = voltage_interval_ms_locked(fake_now, true);
+    assert(interval == 2);
+    fake_now += VBUS_FRESH_US + 1;
+    fresh = board_vbus_read_present(&present);
+    absent = board_vbus_absent();
+    assert(!fresh && !absent);
+    fake_now += IDLE_VBUS_PERIOD_MS * 1000;
+    standby = board_online_standby();
+    assert(standby);
+    interval = voltage_interval_ms_locked(fake_now, false);
+    assert(interval == 2);
+    s_last_activity_us = 0;
+    fake_now = STANDBY_IDLE_US - 1;
+    fresh_vbus(0);
+    fake_tick = 499;
+    run_ui_period(false);
+    assert(update_count == 0);
+    fake_tick = 500;
+    run_ui_period(false);
+    assert(update_count == 1 && !delivered_standby);
+    fake_now = STANDBY_IDLE_US;
+    fresh_vbus(0);
+    fake_tick = 1000;
+    run_ui_period(true);
+    assert(update_count == 2 && delivered_standby);
+    fake_tick = 1500;
+    run_ui_period(false);
+    assert(update_count == 2 && delivered_standby);
+    board_note_activity();
+    run_ui_period(true);
+    assert(update_count == 3 && !delivered_standby);
+    fake_now += STANDBY_IDLE_US - 1;
+    fresh_vbus(5000);
+    s_vbus_present = true;
+    fake_tick = 2000;
+    run_ui_period(false);
+    assert(update_count == 4 && !delivered_standby);
+    fake_now++;
+    fresh_vbus(5000);
+    fake_tick = 2500;
+    run_ui_period(true);
+    assert(update_count == 5 && delivered_standby);
+    board_note_activity();
+    fake_tick = 3000;
+    run_ui_period(true);
+    assert(update_count == 6 && !delivered_standby);
+    board_set_battery_callback(battery_notified);
+    s_battery_sampling = true;
+    next_battery = (board_voltage_t){.valid = true, .input_mv = 3900, .sampled_us = fake_now};
+    read_battery();
+    assert(battery_notifications == 1);
+    fake_now += 2 * BATTERY_STANDBY_PERIOD_US;
+    board_note_activity();
+    s_battery_sampling = true;
+    next_battery = (board_voltage_t){.error = ESP_ERR_TIMEOUT};
+    read_battery();
+    board_voltage_t battery = board_battery_voltage();
+    assert(battery.valid && battery.input_mv == 3900 && battery_notifications == 1);
+    s_battery_sampling = true;
+    next_battery = (board_voltage_t){.valid = true, .input_mv = 3850, .sampled_us = fake_now};
+    read_battery();
+    battery = board_battery_voltage();
+    assert(battery.valid && battery.input_mv == 3850 && battery_notifications == 2);
+    test_cpu_policy();
+    test_gpio_light_sleep();
+    puts("PASS: 5 s standby boundary, activity reset, held key, divider pulse, "
+         "amplifier arbitration, USB-neutral idle policy, 10ms VBUS freshness, timed UI sampling and DFS boosts");
+    return 0;
+}

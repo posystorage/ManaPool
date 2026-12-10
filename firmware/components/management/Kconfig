@@ -1,0 +1,7 @@
+config AQM_QUERY_PROXY_TRANSPORT
+    bool
+    default y
+    select ESP_HTTP_CLIENT_ENABLE_CUSTOM_TRANSPORT
+    # Every query waits for a usable clock before opening the origin TLS session.
+    select MBEDTLS_HAVE_TIME
+    select MBEDTLS_HAVE_TIME_DATE

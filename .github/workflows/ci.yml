@@ -1,0 +1,95 @@
+name: ManaPool CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  source-audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Scan the checked-out commit
+        run: bash tools/release/check-public-source.sh
+
+  firmware:
+    needs: source-audit
+    runs-on: ubuntu-24.04
+    container:
+      image: espressif/idf:v6.1@sha256:81893c71bb5e570088901f21def8684c25cd2a9020281bd01b843a7655edb18c
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Exercise signing with a disposable key
+        run: |
+          set -eo pipefail
+          source "$IDF_PATH/export.sh"
+          mkdir -p workspace/tmp
+          key="$(mktemp "$PWD/workspace/tmp/test-XXXXXX")"
+          trap 'rm -f -- "$key"' EXIT
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$key"
+          OTA_PUBLIC="$(python - "$key" <<'PY'
+          from pathlib import Path
+          import sys
+          from cryptography.hazmat.primitives import serialization as s
+          key = s.load_pem_private_key(Path(sys.argv[1]).read_bytes(), password=None)
+          print(key.public_key().public_bytes(s.Encoding.X962, s.PublicFormat.UncompressedPoint).hex())
+          PY
+          )"
+          export OTA_PUBLIC
+          bash tools/build/firmware-ci.sh build
+          bash tools/build/firmware-ci.sh package "$key"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: test-key-ota
+          path: workspace/release/ManaPool-OTA.bin
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Share locked cJSON sources with Windows host tests
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cjson-host-test-input
+          path: |
+            workspace/build/source/firmware/managed_components/espressif__cjson/cJSON/cJSON.c
+            workspace/build/source/firmware/managed_components/espressif__cjson/cJSON/cJSON.h
+          retention-days: 1
+          if-no-files-found: error
+
+  desktop:
+    needs: firmware
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: test-key-ota
+          path: workspace/test-results/firmware
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: cjson-host-test-input
+          path: workspace/build/firmware-source/firmware/managed_components/espressif__cjson/cJSON
+      - name: Run firmware startup and OTA admission tests
+        shell: pwsh
+        run: |
+          python -B firmware/tests/run_boot_host_tests.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B firmware/tests/run_ota_host_tests.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Compile desktop and run offline tests
+        shell: pwsh
+        run: |
+          $env:AQM_OTA_TEST_PACKAGE = (Resolve-Path workspace/test-results/firmware/ManaPool-OTA.bin).Path
+          ./tools/build/desktop.ps1 -Install -Test

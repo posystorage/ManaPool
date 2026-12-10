@@ -1,0 +1,47 @@
+menu "Monitor hardware"
+config BOARD_ONLINE_POWER_MANAGEMENT
+    bool
+    default y
+    depends on SOC_PM_SUPPORTED && !FREERTOS_SMP
+    select PM_ENABLE
+    select FREERTOS_USE_TICKLESS_IDLE
+    select PM_LIGHT_SLEEP_CALLBACKS
+    select ESP_SLEEP_DEBUG
+
+config BOARD_BATTERY_DIVIDER_NUM
+    int "Battery voltage divider numerator"
+    range 1 10000
+    default 2
+config BOARD_BATTERY_DIVIDER_DEN
+    int "Battery voltage divider denominator"
+    range 1 10000
+    default 1
+config BOARD_VBUS_DIVIDER_NUM
+    int "VBUS voltage divider numerator (match PCB)"
+    range 1 10000
+    default 2
+config BOARD_VBUS_DIVIDER_DEN
+    int "VBUS voltage divider denominator"
+    range 1 10000
+    default 1
+config BOARD_VBUS_GAIN_PPM
+    int "Additional VBUS calibration gain in ppm"
+    range 800000 1200000
+    default 1000000
+config BOARD_VBUS_OFFSET_MV
+    int "Additional VBUS input-referred offset in mV"
+    range -500 500
+    default 0
+config BOARD_VBUS_ON_MV
+    int "USB VBUS valid rising threshold in mV"
+    range 4000 5500
+    default 4750
+config BOARD_VBUS_OFF_MV
+    int "USB VBUS valid falling threshold in mV"
+    range 3500 5000
+    default 4350
+config BOARD_VBUS_ABSENT_MV
+    int "Maximum VBUS voltage considered physically absent"
+    range 0 1000
+    default 800
+endmenu

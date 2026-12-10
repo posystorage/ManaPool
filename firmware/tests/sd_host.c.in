@@ -1,0 +1,545 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_NO_MEM 0x101
+#define ESP_ERR_INVALID_ARG 0x102
+#define ESP_ERR_INVALID_STATE 0x103
+#define ESP_ERR_TIMEOUT 0x107
+#define ESP_ERR_INVALID_RESPONSE 0x108
+#define ESP_ERR_INVALID_CRC 0x109
+#define BOARD_SD_CLK_GPIO 1
+#define BOARD_SD_CMD_GPIO 2
+#define BOARD_SD_D0_GPIO 3
+#define BOARD_SD_D1_GPIO 4
+#define BOARD_SD_D2_GPIO 5
+#define BOARD_SD_D3_GPIO 6
+#define SDMMC_SLOT_NO_CD -1
+#define SDMMC_SLOT_FLAG_INTERNAL_PULLUP 1
+#define SCF_RSP_PRESENT 0x1000
+#define FF_DRV_NOT_USED 0xff
+
+typedef unsigned char BYTE;
+typedef uint32_t DWORD;
+typedef int FRESULT;
+#define FR_OK 0
+#define FR_NO_FILESYSTEM 13
+#define FF_MIN_SS 512
+#define FF_MAX_SS 4096
+
+typedef struct
+{
+    int flags;
+    esp_err_t error;
+} sdmmc_command_t;
+typedef struct
+{
+    int slot;
+    esp_err_t (*do_transaction)(int, sdmmc_command_t *);
+} sdmmc_host_t;
+typedef struct
+{
+    int width, clk, cmd, d0, d1, d2, d3, cd, flags;
+} sdmmc_slot_config_t;
+typedef struct
+{
+    const char *base_path, *fat_drive;
+    int max_files;
+} esp_vfs_fat_conf_t;
+typedef struct
+{
+    sdmmc_host_t host;
+} sdmmc_card_t;
+typedef struct
+{
+    unsigned n_fatent, csize, ssize;
+} FATFS;
+
+#define SDMMC_HOST_DEFAULT() { .slot = 1 }
+#define SDMMC_SLOT_CONFIG_DEFAULT() { 0 }
+#define ESP_LOGW(tag, ...) do { (void)tag; if (0) printf(__VA_ARGS__); } while (0)
+
+static FATFS fake_fs = {.n_fatent = 14648437, .csize = 8, .ssize = 512};
+static bool host_on, sd_locked, cfg_locked, disk_registered, path_registered, fat_mounted;
+static bool slot_init_fail, capacity_fail, detach_fail, unregister_fail;
+static bool mock_deep_sleep, mock_power_key;
+static unsigned probes, mounts, unmounts, notices, ui_events;
+static esp_err_t init_failure;
+static bool init_response;
+static FRESULT mount_result;
+
+static esp_err_t sdmmc_host_init(void)
+{
+    assert(sd_locked && !cfg_locked && !host_on);
+    host_on = true;
+    return ESP_OK;
+}
+
+static esp_err_t sdmmc_host_init_slot(int slot, const sdmmc_slot_config_t *pins)
+{
+    assert(host_on && slot == 1 && pins->cd == SDMMC_SLOT_NO_CD);
+    assert(pins->clk == BOARD_SD_CLK_GPIO && pins->cmd == BOARD_SD_CMD_GPIO);
+    assert(pins->d0 == BOARD_SD_D0_GPIO && pins->d1 == BOARD_SD_D1_GPIO);
+    assert(pins->d2 == BOARD_SD_D2_GPIO && pins->d3 == BOARD_SD_D3_GPIO);
+    assert(pins->width == 4);
+    return slot_init_fail ? ESP_FAIL : ESP_OK;
+}
+
+static esp_err_t sdmmc_host_deinit(void)
+{
+    assert(!path_registered && !disk_registered && !fat_mounted && host_on);
+    host_on = false;
+    return ESP_OK;
+}
+
+static esp_err_t sdmmc_host_do_transaction(int slot, sdmmc_command_t *command)
+{
+    assert(host_on && slot == 1);
+    if (command->flags & SCF_RSP_PRESENT)
+    {
+        command->error = init_response ? ESP_OK : ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t sdmmc_card_init(const sdmmc_host_t *host, sdmmc_card_t *card)
+{
+    assert(host_on && !cfg_locked);
+    probes++;
+    card->host = *host;
+    sdmmc_command_t no_reply_needed = {0};
+    esp_err_t result = host->do_transaction(host->slot, &no_reply_needed);
+    assert(result == ESP_OK);
+    sdmmc_command_t solicited = {.flags = SCF_RSP_PRESENT};
+    result = host->do_transaction(host->slot, &solicited);
+    assert(result == ESP_OK);
+    return init_failure;
+}
+
+static esp_err_t ff_diskio_get_drive(BYTE *drive)
+{
+    assert(host_on && cfg_locked && !disk_registered);
+    *drive = 1;
+    return ESP_OK;
+}
+
+static void ff_diskio_register_sdmmc(BYTE drive, sdmmc_card_t *card)
+{
+    assert(drive == 1 && card->host.do_transaction == sdmmc_host_do_transaction);
+    assert(cfg_locked && !disk_registered);
+    disk_registered = true;
+}
+
+static void ff_diskio_unregister(BYTE drive)
+{
+    assert(drive == 1 && cfg_locked && disk_registered && !fat_mounted);
+    disk_registered = false;
+}
+
+static esp_err_t esp_vfs_fat_register(const esp_vfs_fat_conf_t *config, FATFS **fs)
+{
+    assert(strcmp(config->base_path, "/sdcard") == 0 && strcmp(config->fat_drive, "1:") == 0);
+    assert(disk_registered && cfg_locked && !path_registered);
+    path_registered = true;
+    *fs = &fake_fs;
+    return ESP_OK;
+}
+
+static esp_err_t esp_vfs_fat_unregister_path(const char *path)
+{
+    assert(strcmp(path, "/sdcard") == 0 && cfg_locked && path_registered && !fat_mounted);
+    path_registered = false;
+    return unregister_fail ? ESP_FAIL : ESP_OK;
+}
+
+static FRESULT f_mount(FATFS *fs, const char *drive, BYTE opt)
+{
+    assert(cfg_locked && disk_registered && strcmp(drive, "1:") == 0);
+    if (fs)
+    {
+        assert(path_registered && fs == &fake_fs && opt == 1 && !fat_mounted);
+        mounts++;
+        fat_mounted = mount_result == FR_OK;
+        return mount_result;
+    }
+    assert(opt == 0);
+    if (detach_fail)
+    {
+        return ESP_FAIL;
+    }
+    unmounts++;
+    fat_mounted = false;
+    return FR_OK;
+}
+
+static FRESULT f_getfree(const char *drive, DWORD *free_clusters, FATFS **fs)
+{
+    assert(strcmp(drive, "1:") == 0 && fat_mounted && sd_locked && !cfg_locked);
+    if (capacity_fail)
+    {
+        return ESP_FAIL;
+    }
+    *free_clusters = 8178711;
+    *fs = &fake_fs;
+    return ESP_OK;
+}
+
+/* SD_HEADER */
+#define TAG SDCARD_TAG
+/* SD_SOURCE */
+#undef TAG
+
+typedef int BaseType_t;
+typedef uint32_t TickType_t;
+typedef bool *SemaphoreHandle_t;
+typedef void *TaskHandle_t;
+typedef bool portMUX_TYPE;
+typedef int wl_handle_t;
+#define portMUX_INITIALIZER_UNLOCKED false
+#define portMAX_DELAY UINT32_MAX
+#define pdTRUE 1
+#define pdPASS 1
+#define pdMS_TO_TICKS(ms) (ms)
+#define UI_EVENT_DATA 2
+#define WL_INVALID_HANDLE -1
+#define atomic_load(p) (*(p))
+#define atomic_store(p, v) (*(p) = (v))
+
+static const char *TAG = "usb_device";
+static bool s_storage_enabled;
+/* USB_HEADER */
+static device_config_state_t s_config_state;
+static uint32_t s_flash_physical_bytes, s_cfg_partition_bytes, s_boot_partition_bytes;
+static wl_handle_t s_wl_handle = WL_INVALID_HANDLE;
+static SemaphoreHandle_t s_storage_gate = &cfg_locked;
+static void (*repair_task)(void *);
+static bool no_task_memory, fail_config_open, extended_config;
+static unsigned config_opens;
+
+static void portENTER_CRITICAL(portMUX_TYPE *lock)
+{
+    assert(!*lock);
+    *lock = true;
+}
+
+static void portEXIT_CRITICAL(portMUX_TYPE *lock)
+{
+    assert(*lock);
+    *lock = false;
+}
+
+static BaseType_t xSemaphoreTake(SemaphoreHandle_t mutex, unsigned timeout)
+{
+    (void)timeout;
+    if (*mutex)
+    {
+        return 0;
+    }
+    *mutex = true;
+    return pdTRUE;
+}
+
+static BaseType_t xSemaphoreGive(SemaphoreHandle_t mutex)
+{
+    assert(*mutex);
+    *mutex = false;
+    return pdTRUE;
+}
+
+#define xSemaphoreTakeRecursive xSemaphoreTake
+#define xSemaphoreGiveRecursive xSemaphoreGive
+static BaseType_t xTaskCreate(void (*run)(void *), const char *name, unsigned stack,
+                              void *arg, unsigned priority, TaskHandle_t *handle)
+{
+    (void)name;
+    (void)stack;
+    (void)priority;
+    assert(!arg && !handle && !repair_task);
+    if (no_task_memory)
+    {
+        return 0;
+    }
+    repair_task = run;
+    return pdPASS;
+}
+static void vTaskDelete(TaskHandle_t task)
+{
+    assert(!task && repair_task);
+    repair_task = NULL;
+}
+static uint32_t config_volume_standard_partition_size(void)
+{
+    return 0xE0000;
+}
+
+static bool config_volume_extended(uint32_t physical_size, uint32_t partition_size)
+{
+    return physical_size == 0x2000000 && partition_size == 0x10E0000;
+}
+
+static esp_err_t config_volume_open(wl_handle_t *handle, device_config_state_t *state, bool rebuild,
+                                    uint32_t expected_size, uint32_t *physical_size,
+                                    uint32_t *partition_size)
+{
+    assert(cfg_locked && (rebuild || s_config_state == DEVICE_CONFIG_UNAVAILABLE));
+    config_opens++;
+    *physical_size = extended_config ? 0x2000000 : 0x1000000;
+    *partition_size = 0;
+    *state = DEVICE_CONFIG_UNAVAILABLE;
+    if (fail_config_open)
+    {
+        return ESP_FAIL;
+    }
+    *partition_size = extended_config ? 0x10E0000 : 0xE0000;
+    if (expected_size && expected_size != *partition_size)
+    {
+        *state = DEVICE_CONFIG_RESTART_REQUIRED;
+        return ESP_ERR_INVALID_STATE;
+    }
+    *state = DEVICE_CONFIG_READY;
+    *handle = 1;
+    return ESP_OK;
+}
+
+static BaseType_t xTaskNotifyGive(TaskHandle_t worker)
+{
+    assert(worker);
+    notices++;
+    return pdTRUE;
+}
+
+static void ui_events_post(unsigned events)
+{
+    assert(events == UI_EVENT_DATA && !sd_locked && !cfg_locked);
+    ui_events++;
+}
+
+static const char *esp_err_to_name(esp_err_t error)
+{
+    (void)error;
+    return "mock error";
+}
+
+static esp_err_t config_volume_close(wl_handle_t volume)
+{
+    assert(sd_locked && cfg_locked && volume != WL_INVALID_HANDLE);
+    return ESP_OK;
+}
+
+static bool board_boot_from_deep_sleep(void)
+{
+    return mock_deep_sleep;
+}
+
+static bool board_boot_from_power_key(void)
+{
+    return mock_power_key;
+}
+
+/* USB_SERVICE */
+
+static void repair_finished(esp_err_t result)
+{
+    assert(!cfg_locked);
+    device_config_repair_t job = device_storage_config_repair_status();
+    assert(job.running);
+    esp_err_t unavailable = device_storage_config_begin(0);
+    assert(unavailable == ESP_ERR_INVALID_STATE);
+    assert(result == (fail_config_open ? ESP_FAIL : ESP_OK));
+}
+
+static void test_config_repair(void)
+{
+    s_storage_enabled = true;
+    s_config_state = DEVICE_CONFIG_RECOVERY_REQUIRED;
+    s_wl_handle = WL_INVALID_HANDLE;
+    esp_err_t started = device_storage_config_repair_start(1, true, repair_finished);
+    assert(started == ESP_OK && repair_task && config_opens == 0 && !cfg_locked);
+    started = device_storage_config_repair_start(2, true, repair_finished);
+    assert(started == ESP_ERR_INVALID_STATE);
+    esp_err_t stopped = device_storage_stop();
+    assert(stopped == ESP_ERR_INVALID_STATE && s_storage_enabled);
+    device_config_repair_t job = device_storage_config_repair_status();
+    assert(job.job == 1 && job.running);
+    repair_task(NULL);
+    job = device_storage_config_repair_status();
+    assert(job.job == 1 && !job.running && job.result == ESP_OK && config_opens == 1);
+    esp_err_t opened = device_storage_config_begin(0);
+    assert(opened == ESP_OK);
+    device_storage_config_end();
+    started = device_storage_config_repair_start(2, true, repair_finished);
+    assert(started == ESP_ERR_INVALID_STATE && config_opens == 1);
+
+    s_config_state = DEVICE_CONFIG_UNAVAILABLE;
+    s_wl_handle = WL_INVALID_HANDLE;
+    no_task_memory = true;
+    started = device_storage_config_repair_start(2, false, repair_finished);
+    assert(started == ESP_ERR_NO_MEM && !repair_task);
+    job = device_storage_config_repair_status();
+    assert(job.job == 2 && !job.running && job.result == ESP_ERR_NO_MEM);
+    no_task_memory = false;
+    fail_config_open = true;
+    started = device_storage_config_repair_start(3, false, repair_finished);
+    assert(started == ESP_OK);
+    repair_task(NULL);
+    job = device_storage_config_repair_status();
+    assert(job.job == 3 && !job.running && job.result == ESP_FAIL && config_opens == 2);
+    puts("PASS: configuration repair queues work, excludes shutdown and volume readers, reports success and failure");
+}
+
+static void test_restart_latch(void)
+{
+    extended_config = true;
+    BaseType_t acquired = xSemaphoreTakeRecursive(s_storage_gate, portMAX_DELAY);
+    assert(acquired == pdTRUE);
+    init_storage();
+    xSemaphoreGiveRecursive(s_storage_gate);
+    assert(s_config_state == DEVICE_CONFIG_UNAVAILABLE && s_cfg_partition_bytes == 0);
+    bool extended = device_storage_config_select_boot_geometry();
+    assert(!extended);
+    fail_config_open = false;
+    esp_err_t started = device_storage_config_repair_start(4, false, NULL);
+    assert(started == ESP_OK);
+    esp_err_t lease = device_storage_config_begin(0);
+    assert(lease == ESP_ERR_INVALID_STATE);
+    repair_task(NULL);
+    device_config_repair_t job = device_storage_config_repair_status();
+    assert(!job.running && job.result == ESP_ERR_INVALID_STATE && s_config_state == DEVICE_CONFIG_RESTART_REQUIRED);
+    lease = device_storage_config_begin(0);
+    assert(lease == ESP_ERR_INVALID_STATE && !cfg_locked);
+    started = device_storage_config_repair_start(5, false, NULL);
+    assert(started == ESP_ERR_INVALID_STATE);
+    unsigned before = config_opens;
+    esp_err_t stopped = device_storage_stop();
+    assert(stopped == ESP_OK && s_config_state == DEVICE_CONFIG_RESTART_REQUIRED);
+    acquired = xSemaphoreTakeRecursive(s_storage_gate, portMAX_DELAY);
+    assert(acquired == pdTRUE);
+    init_storage();
+    xSemaphoreGiveRecursive(s_storage_gate);
+    assert(s_storage_enabled && config_opens == before && s_config_state == DEVICE_CONFIG_RESTART_REQUIRED);
+    lease = device_storage_config_begin(0);
+    assert(lease == ESP_ERR_INVALID_STATE);
+    puts("PASS: recovered extended configuration geometry stays blocked through stop and resume");
+}
+
+static void detect(device_sd_state_t expected)
+{
+    esp_err_t queued = device_storage_sd_request_detect();
+    assert(queued == ESP_OK);
+    device_sd_status_t status = device_storage_sd_status();
+    assert(status.busy);
+    service_sd_request();
+    status = device_storage_sd_status();
+    assert(!status.busy && status.state == expected);
+}
+
+static void eject(device_sd_state_t expected)
+{
+    esp_err_t queued = device_storage_sd_request_eject();
+    assert(queued == ESP_OK);
+    device_sd_status_t status = device_storage_sd_status();
+    assert(status.busy);
+    service_sd_request();
+    status = device_storage_sd_status();
+    assert(!status.busy && status.state == expected);
+}
+
+int main(void)
+{
+    device_sd_status_t status = device_storage_sd_status();
+    assert(status.state == DEVICE_SD_UNCHECKED && !status.busy);
+    esp_err_t queued = device_storage_sd_request_detect();
+    assert(queued == ESP_ERR_INVALID_STATE);
+    s_sd_gate = &sd_locked;
+    s_storage_enabled = true;
+    queued = device_storage_sd_request_detect();
+    assert(queued == ESP_ERR_INVALID_STATE);
+    s_sd_worker = &notices;
+
+    init_failure = ESP_ERR_TIMEOUT;
+    mock_deep_sleep = true;
+    request_boot_sd_probe();
+    assert(notices == 0);
+    s_sd_boot_decided = false;
+    mock_power_key = true;
+    request_boot_sd_probe();
+    request_boot_sd_probe();
+    assert(notices == 1);
+    queued = device_storage_sd_request_detect();
+    assert(queued == ESP_ERR_INVALID_STATE);
+    service_sd_request();
+    status = device_storage_sd_status();
+    assert(status.state == DEVICE_SD_NO_RESPONSE && !status.busy && !host_on && probes == 1 && mounts == 0);
+    service_sd_request();
+    request_boot_sd_probe();
+    assert(notices == 1 && ui_events == 1 && probes == 1);
+
+    slot_init_fail = true;
+    detect(DEVICE_SD_ERROR);
+    assert(!host_on && probes == 1 && mounts == 0);
+    slot_init_fail = false;
+
+    init_response = true;
+    detect(DEVICE_SD_MOUNT_FAILED);
+    assert(!host_on && probes == 2 && mounts == 0);
+    init_failure = ESP_OK;
+    mount_result = FR_NO_FILESYSTEM;
+    detect(DEVICE_SD_MOUNT_FAILED);
+    assert(!host_on && !disk_registered && !path_registered && probes == 3 && mounts == 1 && unmounts == 1);
+
+    mount_result = FR_OK;
+    detect(DEVICE_SD_MOUNTED);
+    status = device_storage_sd_status();
+    assert(status.capacity_valid && status.total_bytes == 59999989760ULL && status.free_bytes == 33500000256ULL);
+    assert(s_wl_handle == WL_INVALID_HANDLE && fat_mounted);
+    queued = device_storage_sd_request_detect();
+    assert(queued == ESP_ERR_INVALID_STATE && mounts == 2);
+
+    detach_fail = true;
+    eject(DEVICE_SD_MOUNTED);
+    status = device_storage_sd_status();
+    assert(status.error == ESP_FAIL && status.capacity_valid && fat_mounted && host_on && unmounts == 1);
+    detach_fail = false;
+
+    unregister_fail = true;
+    eject(DEVICE_SD_ERROR);
+    status = device_storage_sd_status();
+    assert(status.error == ESP_FAIL && !status.capacity_valid);
+    assert(!host_on && !disk_registered && !path_registered && unmounts == 2);
+    unregister_fail = false;
+
+    capacity_fail = true;
+    detect(DEVICE_SD_MOUNTED);
+    status = device_storage_sd_status();
+    assert(!status.capacity_valid && status.error == ESP_OK && fat_mounted);
+    eject(DEVICE_SD_EJECTED);
+    assert(!host_on && !path_registered && unmounts == 3);
+    service_sd_request();
+    request_boot_sd_probe();
+    assert(!host_on && probes == 5 && mounts == 3);
+
+    queued = device_storage_sd_request_detect();
+    assert(queued == ESP_OK);
+    s_storage_enabled = false;
+    sd_locked = true;
+    cfg_locked = true;
+    esp_err_t closed = cleanup_storage();
+    assert(closed == ESP_OK);
+    cfg_locked = false;
+    sd_locked = false;
+    service_sd_request();
+    s_storage_enabled = true;
+    request_boot_sd_probe();
+    status = device_storage_sd_status();
+    assert(!status.busy && status.state == DEVICE_SD_EJECTED && probes == 5 && ui_events == 9);
+
+    puts("PASS: SD boot and manual requests, protocol versus FAT errors, capacity, eject, shutdown cancellation");
+    test_config_repair();
+    test_restart_latch();
+    return 0;
+}

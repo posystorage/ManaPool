@@ -1,0 +1,56 @@
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#define ST7305_WIDTH 400
+#define ST7305_HEIGHT 300
+typedef struct
+{
+    int x1, y1, x2, y2;
+} lv_area_t;
+static bool s_frame_pending, s_frame_paced;
+static uint32_t s_submitted_request, s_submitted_epoch;
+static _Atomic(uint32_t) s_completed_request, s_failed_request;
+static int64_t s_retry_publish_at;
+static unsigned advances, dirty;
+static void mark_dirty(const lv_area_t *area)
+{
+    assert(area->x1 == 0 && area->y1 == 0 && area->x2 == 399 &&
+           area->y2 == 299);
+    dirty++;
+}
+static int64_t esp_timer_get_time(void)
+{
+    return 100;
+}
+static uint32_t aqm_ui_frame_epoch(void)
+{
+    return 9;
+}
+static void aqm_ui_frame_advance(void)
+{
+    advances++;
+}
+/* INSERT_FRAME */
+int main(void)
+{
+    s_frame_pending = s_frame_paced = true;
+    s_submitted_request = 1;
+    s_submitted_epoch = 9;
+    assert(wait_for_pending_frame());
+    assert(advances == 0 && dirty == 0);
+    atomic_store(&s_failed_request, 1);
+    assert(!wait_for_pending_frame());
+    assert(!s_frame_pending && advances == 0 && dirty == 1 &&
+           s_retry_publish_at == 1000100);
+    s_frame_pending = true;
+    s_submitted_request = 2;
+    assert(wait_for_pending_frame());
+    atomic_store(&s_completed_request, 2);
+    assert(!wait_for_pending_frame());
+    assert(!s_frame_pending && advances == 1 && dirty == 1);
+    puts("PASS: failed animation frame retries without success; a later "
+         "delivered frame advances animation");
+    return 0;
+}

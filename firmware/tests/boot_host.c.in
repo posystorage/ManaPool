@@ -1,0 +1,254 @@
+/* Compile the complete real app_main, not a copy of its health predicate.
+ * Peripheral calls are fakes; the verdict observed at the OTA boundary is real. */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_STATE 259
+#define ESP_LOGE(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGI(...) ((void)0)
+#define ESP_ERROR_CHECK(value) assert((value)==ESP_OK)
+#define pdMS_TO_TICKS(value) (value)
+#define BOARD_BUTTON_RIGHT 1
+enum { MALLOC_CAP_SPIRAM = 1, MALLOC_CAP_8BIT = 2 };
+typedef struct { void *(*malloc_fn)(size_t); void (*free_fn)(void *); } cJSON_Hooks;
+static void *heap_caps_malloc(size_t size, unsigned caps)
+{
+    assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    void *memory = malloc(size);
+    return memory;
+}
+static void heap_caps_free(void *memory)
+{
+    free(memory);
+}
+static void cJSON_InitHooks(cJSON_Hooks *hooks)
+{
+    assert(hooks->malloc_fn && hooks->free_fn);
+}
+enum {NET_UNCONFIGURED,NET_CONNECTING,NET_CONNECTED};
+typedef struct {bool portal_active,saved;int state;} network_snapshot_t;
+typedef struct {bool valid;int input_mv;int64_t sampled_us;} board_voltage_t;
+typedef int device_config_state_t;
+static esp_err_t usb_result;
+static bool font_ok,resource_ok,storage_ok,ui_ok;
+static uint32_t failed_checks;
+static unsigned heap_size,checks,usb_calls;
+static int64_t now;
+static network_snapshot_t network_state;
+static board_voltage_t battery;
+static int64_t battery_requested;
+static bool publish_battery_sample;
+static bool vbus_fresh, vbus_present;
+static unsigned fresh_after_reads, vbus_reads;
+static esp_err_t query_result, audio_result, config_result;
+static unsigned query_calls, audio_calls, config_calls, query_resumes, audio_resumes, config_ends;
+static network_snapshot_t network_snapshot(void){return network_state;}
+static board_voltage_t board_battery_voltage(void)
+{
+    if (publish_battery_sample && battery_requested && now - battery_requested >= 40000)
+    {
+        battery.sampled_us = now;
+    }
+    return battery;
+}
+static int64_t board_battery_request_sample(void)
+{
+    battery_requested = now;
+    return battery_requested;
+}
+static bool board_vbus_read_present(bool *present)
+{
+    vbus_reads++;
+    *present = vbus_present;
+    return vbus_fresh || (fresh_after_reads && vbus_reads >= fresh_after_reads);
+}
+static esp_err_t query_quiesce(void){query_calls++;return query_result;}
+static esp_err_t audio_quiesce(void){audio_calls++;return audio_result;}
+static void audio_resume(void){audio_resumes++;}
+static void query_resume(void){query_resumes++;}
+static esp_err_t device_storage_config_begin(unsigned timeout){(void)timeout;config_calls++;return config_result;}
+static void device_storage_config_end(void){config_ends++;}
+static device_config_state_t device_storage_config_state(void){return 0;}
+static int64_t esp_timer_get_time(void){return now;}
+static void vTaskDelay(unsigned ms){now+=(int64_t)ms*1000;}
+static bool ui_running(void){return ui_ok;}
+static bool ui_fonts_ready(void){return font_ok;}
+static bool aqm_resources_ready(void){return resource_ok;}
+static bool management_settings_load(bool *vertical){*vertical=false;return storage_ok;}
+static unsigned esp_get_free_heap_size(void){return heap_size;}
+enum { OTA_BOOT_UI=1, OTA_BOOT_FONTS=2, OTA_BOOT_RESOURCES=4, OTA_BOOT_SETTINGS=8, OTA_BOOT_MANAGEMENT=16, OTA_BOOT_HEAP=32 };
+static esp_err_t ota_service_boot_check_report(uint32_t failed){checks++;failed_checks=failed;return failed?ESP_FAIL:ESP_OK;}
+static const char *esp_err_to_name(esp_err_t e){(void)e;return "fake";}
+static esp_err_t management_entropy_bootstrap(void){return ESP_OK;}
+static bool security_started, storage_started;
+static esp_err_t management_security_init(void)
+{
+    security_started = true;
+    return ESP_OK;
+}
+static esp_err_t board_init(void){return ESP_OK;}
+static bool ui_consume_raw_boot_request(void){return false;}
+static bool board_button_pressed(int key){(void)key;return false;}
+static bool ota_service_pending_verify(void){return true;}
+static esp_err_t aqm_resources_init(void){return resource_ok?ESP_OK:ESP_FAIL;}
+static const char *aqm_resources_hash(void){return "test-resource";}
+static esp_err_t st7305_init(void){return ESP_OK;}
+static void st7305_draw_test_pattern(void){}
+static esp_err_t st7305_refresh(unsigned timeout){(void)timeout;return ESP_OK;}
+static esp_err_t i2c_bus_init(void){return ESP_OK;}
+static esp_err_t touch_init(void){return ESP_OK;}
+static esp_err_t management_init(void)
+{
+    assert(security_started && storage_started);
+    return ESP_OK;
+}
+static bool management_random(void *data,size_t size){(void)data;(void)size;return true;}
+static esp_err_t ota_service_init(const char *hash,esp_err_t (*pause)(const char **),void (*resume)(void),bool (*random)(void *,size_t)){
+    assert(hash&&pause&&resume&&random);return ESP_OK;
+}
+static esp_err_t usb_device_init(void){usb_calls++;return usb_result;}
+static void ota_service_bind_usb(void){}
+static esp_err_t device_storage_init(void)
+{
+    assert(security_started);
+    storage_started = true;
+    return ESP_OK;
+}
+static esp_err_t audio_init(void){return ESP_OK;}
+static esp_err_t network_init(void){return ESP_OK;}
+static esp_err_t query_service_init(void){return ESP_OK;}
+static esp_err_t lan_service_init(void){return ESP_OK;}
+static esp_err_t lvgl_port_init(void){return ESP_OK;}
+static void lvgl_port_start_frames(void)
+{
+}
+static void ui_post_input(int input){(void)input;}
+static esp_err_t input_init(void (*callback)(int),void *arg){(void)callback;(void)arg;return ESP_OK;}
+@APP_MAIN@
+static void reset(void){
+    usb_result=ESP_OK;font_ok=resource_ok=storage_ok=ui_ok=true;
+    security_started = storage_started = false;
+    heap_size=30000;checks=usb_calls=0;now=1000;failed_checks=UINT32_MAX;
+    network_state = (network_snapshot_t){.state = NET_UNCONFIGURED};
+    battery = (board_voltage_t){.valid = true, .input_mv = 4000};
+    battery_requested = 0;
+    publish_battery_sample = true;
+    vbus_fresh = true;
+    vbus_present = true;
+    fresh_after_reads = vbus_reads = 0;
+    query_result = audio_result = config_result = ESP_OK;
+    query_calls = audio_calls = config_calls = query_resumes = audio_resumes = config_ends = 0;
+}
+static void run(uint32_t expected){app_main();assert(checks==1&&usb_calls==1&&failed_checks==expected);}
+static void test_ota_quiesce(void)
+{
+    reset();
+    const char *stage = NULL;
+    esp_err_t result = ota_pause(&stage);
+    assert(result == ESP_OK && query_calls == 1 && audio_calls == 1 && config_ends == 1);
+    ota_resume();
+    assert(query_resumes == 1 && audio_resumes == 1);
+
+    /* The next attempt observes a stale VBUS sample followed by a fresh one. */
+    vbus_fresh = false;
+    vbus_present = true;
+    battery.valid = false;
+    vbus_reads = 0;
+    fresh_after_reads = 3;
+    stage = NULL;
+    result = ota_pause(&stage);
+    assert(result == ESP_OK && vbus_reads >= 3 && query_calls == 2 && config_ends == 2);
+    ota_resume();
+
+    reset();
+    vbus_present = false;
+    battery.valid = true;
+    battery.input_mv = 3599;
+    stage = NULL;
+    result = ota_pause(&stage);
+    assert(result == ESP_ERR_INVALID_STATE && stage && !strcmp(stage, "QUIESCE_POWER"));
+    assert(query_calls == 0);
+
+    reset();
+    vbus_present = false;
+    publish_battery_sample = false;
+    result = ota_pause(&stage);
+    assert(result == ESP_ERR_INVALID_STATE && query_calls == 0);
+    publish_battery_sample = true;
+    result = ota_pause(&stage);
+    assert(result == ESP_OK && query_calls == 1);
+    ota_resume();
+
+    reset();
+    network_state.portal_active = true;
+    stage = NULL;
+    result = ota_pause(&stage);
+    assert(result == ESP_ERR_INVALID_STATE && stage && !strcmp(stage, "QUIESCE_PORTAL"));
+    assert(query_calls == 0);
+
+    reset();
+    network_state.state = NET_CONNECTING;
+    stage = NULL;
+    result = ota_pause(&stage);
+    assert(result == ESP_ERR_INVALID_STATE && stage && !strcmp(stage, "QUIESCE_WIFI_CONNECT"));
+    assert(query_calls == 0);
+
+    reset();
+    network_state.state = NET_CONNECTED;
+    network_state.saved = false;
+    stage = NULL;
+    result = ota_pause(&stage);
+    assert(result == ESP_ERR_INVALID_STATE && stage && !strcmp(stage, "QUIESCE_WIFI_SAVE"));
+    assert(query_calls == 0);
+
+    reset();
+    query_result = ESP_FAIL;
+    stage = NULL;
+    result = ota_pause(&stage);
+    assert(result == ESP_FAIL && stage && !strcmp(stage, "QUIESCE_QUERY"));
+    assert(audio_calls == 0);
+
+    reset();
+    audio_result = ESP_FAIL;
+    stage = NULL;
+    result = ota_pause(&stage);
+    assert(result == ESP_FAIL && stage && !strcmp(stage, "QUIESCE_AUDIO"));
+    assert(audio_resumes == 1 && query_resumes == 1 && config_calls == 0);
+    audio_result = ESP_OK;
+    result = ota_pause(&stage);
+    assert(result == ESP_OK && config_ends == 1);
+    ota_resume();
+
+    reset();
+    config_result = ESP_ERR_INVALID_STATE;
+    stage = NULL;
+    result = ota_pause(&stage);
+    assert(result == ESP_ERR_INVALID_STATE && stage && !strcmp(stage, "QUIESCE_CONFIG"));
+    assert(audio_resumes == 1 && query_resumes == 1 && config_ends == 0);
+    config_result = ESP_OK;
+    result = ota_pause(&stage);
+    assert(result == ESP_OK && config_ends == 1);
+    ota_resume();
+}
+int main(void){
+    reset();run(0);
+    reset();usb_result=ESP_FAIL;run(OTA_BOOT_MANAGEMENT);
+    reset();font_ok=false;run(OTA_BOOT_FONTS);
+    reset();resource_ok=false;run(OTA_BOOT_RESOURCES);
+    reset();storage_ok=false;run(OTA_BOOT_SETTINGS);
+    reset();heap_size=24000;run(OTA_BOOT_HEAP);
+    reset();ui_ok=false;storage_ok=false;run(OTA_BOOT_UI | OTA_BOOT_SETTINGS);assert(now>=8000000);
+    reset();run(0);
+    test_ota_quiesce();
+    puts("PASS real app_main boot health: successful startup, USB failure, resources/fonts/storage/heap failure and UI timeout; failed entry never confirms OTA");
+    puts("PASS real OTA pause: repeated attempts, VBUS recovery, power/network gates and failure cleanup");
+    return 0;
+}

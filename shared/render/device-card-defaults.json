@@ -1,0 +1,197 @@
+{
+  "geometry": {
+    "schema": "aqm.card/v3",
+    "side": {
+      "width": 186,
+      "height": 211
+    },
+    "stack": {
+      "width": 382,
+      "height": 101
+    },
+    "page": {
+      "width": 400,
+      "height": 300
+    },
+    "border": 1,
+    "home": {
+      "left": 8,
+      "top": 42,
+      "sideGap": 8,
+      "stackGap": 7
+    }
+  },
+  "header": {
+    "side": [
+      ["provider", "text", 18, 9, 155, 24, 18, "provider_name", ""],
+      ["identity", "text", 10, 35, 104, 18, 12, "display_name", ""],
+      ["plan", "badge", 117, 36, 59, 16, 10, "plan_name", ""],
+      ["divider", "line", 10, 57, 166, 1, 10, "", ""]
+    ],
+    "stack": [
+      ["provider", "text", 18, 15, 119, 24, 18, "provider_name", ""],
+      ["identity", "text", 10, 44, 127, 18, 12, "display_name", ""],
+      ["plan", "badge", 10, 68, 92, 16, 10, "plan_name", ""],
+      ["divider", "line", 141, 12, 1, 77, 10, "", ""]
+    ]
+  },
+  "bodies": {
+    "waiting": {
+      "side": [
+        ["waiting", "text", 10, 116, 166, 20, 14, "", "等待查询"]
+      ],
+      "stack": [
+        ["waiting", "text", 155, 41, 213, 20, 14, "", "等待查询"]
+      ]
+    },
+    "balance": {
+      "side": [
+        ["balance_label", "text", 10, 92, 166, 20, 14, "", "可用余额"],
+        ["balance", "value", 10, 115, 166, 32, 24, "value_unit", "", 0]
+      ],
+      "stack": [
+        ["balance_label", "text", 155, 19, 213, 20, 14, "", "可用余额"],
+        ["balance", "value", 155, 43, 213, 32, 24, "value_unit", "", 0]
+      ]
+    },
+    "windows": {
+      "side": [
+        ["q0_label", "text", 10, 64, 166, 20, 14, "", "$label0"],
+        ["q0_value", "value", 10, 84, 166, 24, 18, "value_unit", "", 0],
+        ["q0_bar", "bar", 10, 109, 166, 6, 10, "remaining_percent", "", 0],
+        ["q0_reset", "text", 10, 116, 166, 18, 12, "reset_in", "", 0],
+        ["q1_label", "text", 10, 136, 166, 20, 14, "", "$label1"],
+        ["q1_value", "value", 10, 156, 166, 24, 18, "value_unit", "", 1],
+        ["q1_bar", "bar", 10, 181, 166, 6, 10, "remaining_percent", "", 1],
+        ["q1_reset", "text", 10, 188, 166, 18, 12, "reset_in", "", 1]
+      ],
+      "stack": [
+        ["q0_label", "text", 153, 21, 105, 20, 14, "", "$label0"],
+        ["q0_value", "value", 153, 41, 105, 24, 18, "value_unit", "", 0],
+        ["q0_bar", "bar", 153, 66, 105, 6, 10, "remaining_percent", "", 0],
+        ["q0_reset", "text", 153, 75, 105, 18, 12, "reset_in", "", 0],
+        ["q1_label", "text", 266, 21, 106, 20, 14, "", "$label1"],
+        ["q1_value", "value", 266, 41, 106, 24, 18, "value_unit", "", 1],
+        ["q1_bar", "bar", 266, 66, 106, 6, 10, "remaining_percent", "", 1],
+        ["q1_reset", "text", 266, 75, 106, 18, 12, "reset_in", "", 1]
+      ]
+    },
+    "fourWindows": {
+      "side": [
+        ["q0_label", "text", 10, 60, 121, 18, 12, "", "$label0"],
+        ["q0_value", "value", 133, 60, 43, 18, 12, "value_unit", "", 0],
+        ["q0_bar", "bar", 111, 84, 65, 5, 10, "remaining_percent", "", 0],
+        ["q0_reset", "text", 10, 78, 97, 18, 12, "reset_in", "", 0],
+        ["q1_label", "text", 10, 97, 121, 18, 12, "", "$label1"],
+        ["q1_value", "value", 133, 97, 43, 18, 12, "value_unit", "", 1],
+        ["q1_bar", "bar", 111, 121, 65, 5, 10, "remaining_percent", "", 1],
+        ["q1_reset", "text", 10, 115, 97, 18, 12, "reset_in", "", 1],
+        ["q2_label", "text", 10, 134, 121, 18, 12, "", "$label2"],
+        ["q2_value", "value", 133, 134, 43, 18, 12, "value_unit", "", 2],
+        ["q2_bar", "bar", 111, 158, 65, 5, 10, "remaining_percent", "", 2],
+        ["q2_reset", "text", 10, 152, 97, 18, 12, "reset_in", "", 2],
+        ["q3_label", "text", 10, 171, 121, 18, 12, "", "$label3"],
+        ["q3_value", "value", 133, 171, 43, 18, 12, "value_unit", "", 3],
+        ["q3_bar", "bar", 111, 195, 65, 5, 10, "remaining_percent", "", 3],
+        ["q3_reset", "text", 10, 189, 97, 18, 12, "reset_in", "", 3]
+      ],
+      "stack": [
+        ["q0_label", "text", 153, 7, 61, 18, 12, "", "$label0"],
+        ["q0_value", "value", 216, 7, 43, 18, 12, "value_unit", "", 0],
+        ["q0_bar", "bar", 228, 31, 31, 5, 10, "remaining_percent", "", 0],
+        ["q0_reset", "text", 153, 25, 71, 18, 12, "reset_in", "", 0],
+        ["q1_label", "text", 153, 54, 61, 18, 12, "", "$label1"],
+        ["q1_value", "value", 216, 54, 43, 18, 12, "value_unit", "", 1],
+        ["q1_bar", "bar", 228, 78, 31, 5, 10, "remaining_percent", "", 1],
+        ["q1_reset", "text", 153, 72, 71, 18, 12, "reset_in", "", 1],
+        ["q2_label", "text", 265, 7, 61, 18, 12, "", "$label2"],
+        ["q2_value", "value", 328, 7, 43, 18, 12, "value_unit", "", 2],
+        ["q2_bar", "bar", 340, 31, 31, 5, 10, "remaining_percent", "", 2],
+        ["q2_reset", "text", 265, 25, 71, 18, 12, "reset_in", "", 2],
+        ["q3_label", "text", 265, 54, 61, 18, 12, "", "$label3"],
+        ["q3_value", "value", 328, 54, 43, 18, 12, "value_unit", "", 3],
+        ["q3_bar", "bar", 340, 78, 31, 5, 10, "remaining_percent", "", 3],
+        ["q3_reset", "text", 265, 72, 71, 18, 12, "reset_in", "", 3]
+      ]
+    }
+  },
+  "providers": {
+    "deepseek": {
+      "body": "balance",
+      "metrics": ["aqm:balance:total"]
+    },
+    "codex": {
+      "body": "windows",
+      "metrics": ["general.primary_window", "general.secondary_window"],
+      "labels": ["主要窗口", "次要窗口"]
+    },
+    "claude": {
+      "body": "windows",
+      "metrics": ["five_hour", "seven_day"],
+      "labels": ["5 小时", "每周"]
+    },
+    "antigravity": {
+      "body": "fourWindows",
+      "metrics": ["quota.gemini-5h", "quota.gemini-weekly", "aqm:antigravity:claude-5h", "aqm:antigravity:claude-week"],
+      "labels": ["Gemini 5H", "Gemini 周", "Claude 5H", "Claude 周"]
+    },
+    "newapi": {
+      "body": "balance",
+      "metrics": ["aqm:balance:total"]
+    },
+    "sub2api": {
+      "body": "balance",
+      "metrics": ["aqm:balance:total"]
+    },
+    "kimi-code": {
+      "body": "windows",
+      "metrics": ["window.18000", "usage"],
+      "labels": ["5 小时", "订阅额度"]
+    },
+    "kimi-api": {
+      "body": "balance",
+      "metrics": ["aqm:balance:total"]
+    },
+    "glm-coding-plan": {
+      "body": "windows",
+      "metrics": ["aqm:glm:5h", "aqm:glm:week"],
+      "labels": ["5 小时", "每周"]
+    },
+    "fallback": {
+      "body": "waiting"
+    }
+  },
+  "aliases": {
+    "aqm:balance:total": {
+      "preferred": ["balance.CNY.total_balance"],
+      "prefix": "balance.",
+      "suffix": ".total_balance"
+    },
+    "aqm:antigravity:claude-5h": {
+      "preferred": ["quota.3p-5h", "quota.3p_3a5h", "quota.claude-5h", "quota.claude_3a5h"]
+    },
+    "aqm:antigravity:claude-week": {
+      "preferred": ["quota.3p-weekly", "quota.3p_3aweekly", "quota.claude-weekly", "quota.claude_3aweekly"]
+    },
+    "aqm:antigravity:gemini-5h": {
+      "preferred": ["quota.gemini-5h", "quota.gemini_3a5h"]
+    },
+    "aqm:antigravity:gemini-week": {
+      "preferred": ["quota.gemini-weekly", "quota.gemini_3aweekly"]
+    },
+    "aqm:codex:5h": {
+      "preferred": ["general.primary_window", "general.secondary_window", "general.5h"],
+      "period": 18000
+    },
+    "aqm:codex:week": {
+      "preferred": ["general.primary_window", "general.secondary_window", "general.week"],
+      "period": 604800
+    },
+    "aqm:glm:5h": {
+      "preferred": ["credits.5h", "tokens.5h"]
+    },
+    "aqm:glm:week": {
+      "preferred": ["credits.week", "tokens.week"]
+    }
+  }
+}

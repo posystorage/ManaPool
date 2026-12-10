@@ -1,0 +1,87 @@
+#define _CRT_SECURE_NO_WARNINGS
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <time.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <io.h>
+#include <direct.h>
+#define fsync _commit
+#define fileno _fileno
+#define mkdir(p,m) _mkdir(p)
+#endif
+#include "network_policy.h"
+#include "st7305_pack.h"
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_STATE -2
+#define ESP_ERR_NOT_FOUND -3
+#define ESP_ERR_INVALID_ARG -4
+#define NETWORK_CONFIG_DIR "config-test"
+static bool usb_busy;static int leases;static bool fail_promotion;
+static int device_storage_config_begin(unsigned timeout){if(usb_busy)return ESP_ERR_INVALID_STATE;leases++;return ESP_OK;}
+static void device_storage_config_end(void){assert(leases==1);leases--;}
+static int fault_rename(const char *a,const char *b){if(fail_promotion&&strstr(a,".tmp")){errno=EIO;return -1;}return rename(a,b);}
+#define rename fault_rename
+/* INSERT_STORE */
+#undef rename
+static void reference(uint8_t *dst,const uint8_t *src,size_t stride)
+{
+ memset(dst,0,15000);for(unsigned y=0;y<300;y++)for(unsigned x=0;x<400;x++){
+  unsigned iy=299-y,index=(x>>1)*75+(iy>>2),bit=7-((iy&3)*2+(x&1));
+  if(src[y*stride+(x>>3)]&(0x80>>(x&7)))dst[index]|=1U<<bit;
+ }
+}
+int main(void)
+{
+ network_credentials_t a={0},b={0};char encoded[384];
+ const char *form="ssid=%E5%AE%B6%E5%BA%AD+WiFi%26x&password=a%2Bb%25c12345";
+ assert(net_parse_credentials(form,strlen(form),&a));assert(!strcmp(a.password,"a+b%c12345"));
+ assert(net_encode_credentials(&a,encoded,sizeof(encoded)));assert(net_parse_credentials(encoded,strlen(encoded),&b));assert(!memcmp(&a,&b,sizeof(a)));
+ const char *bad[]={"ssid=x&password=123","ssid=x&ssid=y&password=12345678","ssid=%00x&password=12345678","ssid=%ff&password=12345678","ssid=%QZ&password=12345678","ssid=x&password=12345678&version=2","ssid=x"};
+ for(unsigned i=0;i<sizeof(bad)/sizeof(bad[0]);i++)assert(!net_parse_credentials(bad[i],strlen(bad[i]),&b));
+ assert(net_parse_credentials("ssid=open&password=",19,&b));
+ memset(&b,0,sizeof(b));memset(b.ssid,'s',32);memset(b.password,'a',64);assert(net_credentials_valid(&b));b.password[10]='Z';assert(!net_credentials_valid(&b));
+ assert(net_token_equal("01234567890123456789012345678901","01234567890123456789012345678901"));
+ assert(!net_token_equal("01234567890123456789012345678901","01234567890123456789012345678900"));
+ assert(!net_token_equal("",""));assert(net_retry_delay_ms(0)==1000&&net_retry_delay_ms(2)==4000);
+ mkdir(NETWORK_CONFIG_DIR,0700);remove(CURRENT);remove(BACKUP);remove(TEMP);
+ bool confirmed_missing = false;
+ assert(network_store_load_status(&b, &confirmed_missing) == ESP_ERR_NOT_FOUND && confirmed_missing);
+ usb_busy = true;
+ assert(network_store_load_status(&b, &confirmed_missing) == ESP_ERR_INVALID_STATE && !confirmed_missing);
+ usb_busy = false;
+ FILE *damaged = fopen(CURRENT, "wb");
+ assert(damaged);
+ fputs("invalid", damaged);
+ fclose(damaged);
+ assert(network_store_load_status(&b, &confirmed_missing) == ESP_ERR_NOT_FOUND && !confirmed_missing);
+ remove(CURRENT);
+ assert(network_store_save(&a)==ESP_OK&&leases==0);assert(network_store_load(&b)==ESP_OK&&!memcmp(&a,&b,sizeof(a)));
+ network_credentials_t replacement=a;strcpy(replacement.ssid,"replacement");
+ usb_busy=true;assert(network_store_save(&replacement)==ESP_ERR_INVALID_STATE&&leases==0);usb_busy=false;
+ assert(network_store_load(&b)==ESP_OK&&!strcmp(b.ssid,a.ssid));
+ fail_promotion=true;assert(network_store_save(&replacement)==ESP_FAIL&&leases==0);fail_promotion=false;
+ assert(network_store_load(&b)==ESP_OK&&!strcmp(b.ssid,a.ssid));
+ assert(network_store_save(&replacement)==ESP_OK);FILE *f=fopen(CURRENT,"wb");assert(f);fputs("torn-write",f);fclose(f);
+ assert(network_store_load(&b)==ESP_OK&&!strcmp(b.ssid,a.ssid));assert(leases==0);
+ assert(network_store_load_status(&b, &confirmed_missing) == ESP_OK && !confirmed_missing);
+ puts("PASS: real config store, USB busy, rollback, torn file fallback, UTF-8/length/encoding and tokens");
+ static uint8_t src[300*64],old[15000],fast[15000];unsigned seed=7;
+ for(unsigned stride=50;stride<=64;stride+=14){
+  for(unsigned pattern=0;pattern<8;pattern++){for(unsigned i=0;i<sizeof(src);i++){seed=1664525U*seed+1013904223U;src[i]=pattern==0?0:pattern==1?255:(uint8_t)(seed>>24);}
+   reference(old,src,stride);st7305_pack_i1(fast,src,stride);assert(!memcmp(old,fast,15000));
+  }
+ }
+ volatile unsigned checksum=0;clock_t t=clock();
+ for(unsigned i=0;i<400;i++){src[i]^=1;reference(old,src,50);checksum+=old[i%15000];}
+ double old_ms=1000.0*(clock()-t)/CLOCKS_PER_SEC;t=clock();
+ for(unsigned i=0;i<400;i++){src[i]^=1;st7305_pack_i1(fast,src,50);checksum+=fast[i%15000];}
+ double fast_ms=1000.0*(clock()-t)/CLOCKS_PER_SEC;
+ printf("PASS: bit-exact tile conversion (50/64 byte stride). Host 400 frames: reference=%.1fms optimized=%.1fms checksum=%u; NOT ESP32 timing.\n",old_ms,fast_ms,checksum);
+ remove(CURRENT);remove(BACKUP);remove(TEMP);return 0;
+}

@@ -1,0 +1,64 @@
+.studio-shell .studio-breadcrumb #nav-location {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.studio-breadcrumb #nav-location li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.studio-breadcrumb #nav-location .breadcrumb-account {
+  flex: 0 3 auto;
+}
+
+.studio-shell .studio-breadcrumb #nav-location li > button,
+.studio-breadcrumb #nav-location li > span:not(.breadcrumb-separator) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.studio-shell .studio-breadcrumb #nav-location li > button {
+  padding: 4px 2px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+}
+
+.studio-shell .studio-breadcrumb #nav-location li > button:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+.studio-breadcrumb #nav-location [aria-current='page'] {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.studio-shell .diagnostics-account-scope {
+  margin: 14px 0;
+}
+
+.diagnostics-account-scope .toolbar {
+  margin: 0;
+  align-items: end;
+}
+
+.diagnostics-account-scope .toolbar > label {
+  min-width: 0;
+}
+
+.diagnostics-account-scope select {
+  max-width: 100%;
+}

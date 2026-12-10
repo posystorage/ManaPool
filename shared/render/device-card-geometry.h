@@ -1,0 +1,15 @@
+#pragma once
+/* Generated from device-card-defaults.json. */
+#define AQM_CARD_NARROW_WIDTH 186
+#define AQM_CARD_NARROW_HEIGHT 211
+#define AQM_CARD_WIDE_WIDTH 382
+#define AQM_CARD_WIDE_HEIGHT 101
+#define AQM_CARD_PAGE_WIDTH 400
+#define AQM_CARD_PAGE_HEIGHT 300
+#define AQM_CARD_BORDER 1
+#define AQM_CARD_HOME_LEFT 8
+#define AQM_CARD_HOME_TOP 42
+#define AQM_CARD_HOME_SIDE_GAP 8
+#define AQM_CARD_HOME_STACK_GAP 7
+#define AQM_CARD_DEVICE_SCHEMA "aqm.card/v3"
+#define AQM_CARD_DEVICE_SCHEMA_VERSION 3

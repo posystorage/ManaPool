@@ -1,0 +1,35 @@
+# ManaPool 固件
+
+主工程面向带 8 MiB PSRAM 的 ESP32-S3，支持 16 MiB 和 32 MiB Flash。两种容量使用同一分区表、启动加载器、应用和资源镜像。双应用槽各 4 MiB，资源分区 7 MiB。配置卷从 0xF20000 到物理 Flash 末尾，扣除 FAT 和磨损均衡开销后用于保存设备配置。
+
+## 开发构建
+
+在仓库根目录执行以下命令。脚本使用 ESP-IDF 6.1.0 和 ESP32-S3 工具链，在 workspace 中准备源码副本、组件缓存和编译输出。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build\firmware.ps1
+```
+
+可传入 `-IdfPath` 和 `-IdfToolsPath` 选择本机工具链。应用镜像为 `workspace/build/firmware-build/manapool.bin`。使用 `-Verify` 时，源码副本和编译输出均位于 `workspace/build/verify/`。
+
+使用 `-OtaPublicKeyFile` 可将发行公钥编入固件。公钥文件应包含 130 个十六进制字符，表示 SEC1 未压缩 P-256 公钥。
+
+合成主机测试使用 Visual Studio C++ 和 Python。主机测试只验证软件行为，电气参数、设备时序和断电后的回滚需要在硬件上验证。
+
+## 板级接线
+
+| 功能 | ESP32-S3 接线 |
+| --- | --- |
+| 按键 | LEFT GPIO0 低电平，RIGHT GPIO46 高电平，POWER GPIO4 低电平 |
+| ST7305 LCD | SCK11、MOSI12、DC5、CS40、TE6、复位41 |
+| I2C0 与 CST836U 触控 | SDA38、SCL39、触控中断17 |
+| 4 位 SDMMC | CLK13、CMD21、D0=14、D1=9、D2=10、D3=15 |
+| 音频 | PDM CLK47/DATA48，I2S BCLK42/WS7/DATA8，功放 EN45 |
+| 电源检测 | EN/HOLD3、电池 ADC1_CH1 GPIO2、充电18、VBUS ADC1_CH0 GPIO1 |
+| USB / UART0 | USB GPIO19/20，UART TX43/RX44 |
+
+LCD 为 400×300 单色面板。GPIO41 复位 LCD，触控芯片的复位依赖板上的 RC 电路。SD 卡状态由最近一次探测或弹出结果决定。采样后的 VBUS 电压通过软件控制 USB PHY 的 BVALID。
+
+复位期间按住 RIGHT 可进入面板诊断。保持 RIGHT 释放并按住 LEFT 可进入 ROM 下载模式。首次初始化需要核对 Flash 型号及初始化清单，整片擦除会清除设备配置。
+
+中文显示字库基于 OFL 授权，详见[字库许可](components/ui/fonts/OFL.txt)与[重新生成说明](components/ui/fonts/README.md)。

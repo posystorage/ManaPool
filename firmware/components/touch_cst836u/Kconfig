@@ -1,0 +1,19 @@
+menu "CST836U touch"
+config TOUCH_RAW_X_MAX
+    int "Raw X maximum before rotation"
+    range 1 4095
+    default 399
+config TOUCH_RAW_Y_MAX
+    int "Raw Y maximum before rotation"
+    range 1 4095
+    default 299
+config TOUCH_SWAP_XY
+    bool "Swap touch X and Y"
+    default n
+config TOUCH_INVERT_X
+    bool "Invert logical X"
+    default n
+config TOUCH_INVERT_Y
+    bool "Invert logical Y"
+    default n
+endmenu

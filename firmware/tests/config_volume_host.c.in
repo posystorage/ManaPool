@@ -1,0 +1,463 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int esp_err_t;
+typedef int wl_handle_t;
+typedef int nvs_handle_t;
+typedef int FRESULT;
+typedef unsigned char BYTE;
+typedef struct { int unused; } FATFS;
+typedef struct { uint32_t address, size; bool readonly; } esp_partition_t;
+typedef struct
+{
+    bool format_if_mount_failed;
+    int max_files;
+    size_t allocation_unit_size;
+} esp_vfs_fat_mount_config_t;
+
+#define ESP_OK 0
+#define ESP_FAIL 1
+#define ESP_ERR_INVALID_STATE 2
+#define ESP_ERR_NOT_FOUND 3
+#define ESP_ERR_NOT_ALLOWED 4
+#define ESP_ERR_NO_MEM 5
+#define ESP_ERR_NVS_NOT_FOUND 6
+#define ESP_ERR_INVALID_SIZE 7
+#define ESP_PARTITION_TYPE_DATA 1
+#define ESP_PARTITION_SUBTYPE_DATA_FAT 2
+#define NVS_READONLY 0
+#define NVS_READWRITE 1
+#define FR_OK 0
+#define FR_NO_FILESYSTEM 1
+#define FR_DISK_ERR 2
+#define FF_DRV_NOT_USED 255
+#define WL_INVALID_HANDLE (-1)
+#define CONFIG_VOLUME_PATH "/cfg"
+#define ESP_LOGW(tag, format, error) ((void)(tag), (void)(error))
+
+/* INSERT_CONFIG_STATE */
+
+esp_err_t config_volume_close(wl_handle_t handle);
+
+static uint8_t flash[0x10E0000];
+static esp_partition_t partition;
+static uint8_t committed_phase, requested_phase, fail_phase;
+static uint32_t committed_size, requested_size;
+static uint32_t physical_size, accessible_size, reported_physical_size, reported_partition_size;
+static esp_err_t read_error, wl_error, erase_error, format_error;
+static esp_err_t physical_size_error, registration_error, nvs_read_error;
+static size_t read_error_at;
+static FRESULT fat_probe_result;
+static unsigned erases, formats, rw_mounts, ro_probes, vfs_closes, registrations, raw_reads;
+
+static void reset(void)
+{
+    memset(flash, 0xff, sizeof(flash));
+    partition = (esp_partition_t){0};
+    committed_phase = requested_phase = fail_phase = 0;
+    committed_size = requested_size = 0;
+    physical_size = accessible_size = 0x1000000;
+    reported_physical_size = reported_partition_size = 0;
+    read_error = wl_error = erase_error = format_error = ESP_OK;
+    physical_size_error = registration_error = nvs_read_error = ESP_OK;
+    read_error_at = sizeof(flash);
+    fat_probe_result = FR_OK;
+    erases = formats = rw_mounts = ro_probes = vfs_closes = registrations = raw_reads = 0;
+}
+
+static const char *esp_err_to_name(esp_err_t ret)
+{
+    (void)ret;
+    return "mock error";
+}
+
+static const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *label)
+{
+    assert(type == ESP_PARTITION_TYPE_DATA && subtype == ESP_PARTITION_SUBTYPE_DATA_FAT);
+    int name = strcmp(label, "storage");
+    assert(name == 0);
+    if (partition.size == 0)
+    {
+        return NULL;
+    }
+    return &partition;
+}
+
+static esp_err_t esp_flash_get_physical_size(void *chip, uint32_t *size)
+{
+    assert(chip == NULL);
+    *size = physical_size;
+    return physical_size_error;
+}
+
+static esp_err_t esp_flash_get_size(void *chip, uint32_t *size)
+{
+    assert(chip == NULL);
+    *size = accessible_size;
+    return ESP_OK;
+}
+
+static esp_err_t esp_partition_register_external(void *chip, size_t offset, size_t size,
+                                                 const char *label, int type, int subtype,
+                                                 const esp_partition_t **out_partition)
+{
+    int name = strcmp(label, "storage");
+    assert(chip == NULL && name == 0 && offset == 0xF20000 && offset + size <= accessible_size);
+    assert(partition.size == 0 && size <= sizeof(flash));
+    assert(type == ESP_PARTITION_TYPE_DATA && subtype == ESP_PARTITION_SUBTYPE_DATA_FAT);
+    ++registrations;
+    if (registration_error == ESP_OK)
+    {
+        partition.address = (uint32_t)offset;
+        partition.size = (uint32_t)size;
+        *out_partition = &partition;
+    }
+    return registration_error;
+}
+
+static esp_err_t esp_partition_read_raw(const esp_partition_t *p, size_t offset, void *dest, size_t size)
+{
+    assert(p == &partition && offset + size <= partition.size);
+    ++raw_reads;
+    if (offset >= read_error_at)
+    {
+        return read_error;
+    }
+    memcpy(dest, flash + offset, size);
+    return ESP_OK;
+}
+
+static esp_err_t esp_partition_erase_range(const esp_partition_t *p, size_t offset, size_t size)
+{
+    assert(p == &partition && offset == 0 && size == partition.size);
+    assert(committed_phase == 1 || committed_phase == 3);
+    ++erases;
+    if (erase_error == ESP_OK)
+    {
+        memset(flash, 0xff, size);
+    }
+    return erase_error;
+}
+
+static esp_err_t nvs_open(const char *space, int mode, nvs_handle_t *handle)
+{
+    int name = strcmp(space, "aqm_cfg");
+    assert(name == 0);
+    *handle = mode;
+    return ESP_OK;
+}
+
+static esp_err_t nvs_get_u32(nvs_handle_t handle, const char *key, uint32_t *layout)
+{
+    int name = strcmp(key, "init_layout");
+    assert(handle == NVS_READONLY && name == 0);
+    if (nvs_read_error != ESP_OK)
+    {
+        return nvs_read_error;
+    }
+    if (committed_phase == 0)
+    {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    *layout = committed_size | committed_phase;
+    return ESP_OK;
+}
+
+static esp_err_t nvs_set_u32(nvs_handle_t handle, const char *key, uint32_t layout)
+{
+    int name = strcmp(key, "init_layout");
+    assert(handle == NVS_READWRITE && name == 0);
+    requested_phase = (uint8_t)layout;
+    requested_size = layout & ~UINT32_C(0xff);
+    assert(requested_size == partition.size);
+    return ESP_OK;
+}
+
+static esp_err_t nvs_commit(nvs_handle_t handle)
+{
+    assert(handle == NVS_READWRITE);
+    if (requested_phase == fail_phase)
+    {
+        return ESP_FAIL;
+    }
+    committed_phase = requested_phase;
+    committed_size = requested_size;
+    return ESP_OK;
+}
+
+static void nvs_close(nvs_handle_t handle)
+{
+    (void)handle;
+}
+
+static esp_err_t wl_mount(const esp_partition_t *p, wl_handle_t *handle)
+{
+    assert(p != &partition && p->readonly && p->size == partition.size);
+    ++ro_probes;
+    if (wl_error == ESP_OK)
+    {
+        *handle = 0;
+    }
+    return wl_error;
+}
+
+static esp_err_t wl_unmount(wl_handle_t handle)
+{
+    assert(handle == 0 || handle == 1);
+    return ESP_OK;
+}
+
+static esp_err_t ff_diskio_get_drive(BYTE *drive)
+{
+    *drive = 0;
+    return ESP_OK;
+}
+
+static esp_err_t ff_diskio_register_wl_partition(BYTE drive, wl_handle_t handle)
+{
+    assert(drive == 0 && handle == 0);
+    return ESP_OK;
+}
+
+static void ff_diskio_unregister(BYTE drive)
+{
+    assert(drive == 0);
+}
+
+static void ff_diskio_clear_pdrv_wl(wl_handle_t handle)
+{
+    assert(handle == 0);
+}
+
+static FRESULT f_mount(FATFS *fs, const char *path, BYTE immediate)
+{
+    int name = strcmp(path, "0:");
+    assert(name == 0 && (fs != NULL) == (immediate != 0));
+    if (fs)
+    {
+        return fat_probe_result;
+    }
+    return FR_OK;
+}
+
+static esp_err_t esp_vfs_fat_spiflash_mount_rw_wl(const char *path, const char *label,
+                                                 const esp_vfs_fat_mount_config_t *cfg,
+                                                 wl_handle_t *handle)
+{
+    int config_path = strcmp(path, "/cfg");
+    int config_label = strcmp(label, "storage");
+    assert(config_path == 0 && config_label == 0);
+    *handle = 1;
+    ++rw_mounts;
+    if (cfg->format_if_mount_failed)
+    {
+        assert(committed_phase == 1 || committed_phase == 3);
+        assert(flash[0] == 0xff);
+        ++formats;
+        flash[0] = 0x00;
+        return format_error;
+    }
+    assert(ro_probes != 0 && fat_probe_result == FR_OK);
+    return ESP_OK;
+}
+
+static esp_err_t esp_vfs_fat_spiflash_unmount_rw_wl(const char *path, wl_handle_t handle)
+{
+    int name = strcmp(path, "/cfg");
+    assert(name == 0 && handle == 1);
+    ++vfs_closes;
+    return ESP_OK;
+}
+
+/* INSERT_CONFIG_VOLUME */
+
+static void expect_open_with_geometry(bool rebuild, uint32_t expected_size, esp_err_t result,
+                                      device_config_state_t expected)
+{
+    wl_handle_t handle = WL_INVALID_HANDLE;
+    device_config_state_t state;
+    esp_err_t ret = config_volume_open(&handle, &state, rebuild, expected_size,
+                                      &reported_physical_size, &reported_partition_size);
+    assert(ret == result && state == expected);
+    assert((handle != WL_INVALID_HANDLE) == (state == DEVICE_CONFIG_READY));
+}
+
+static void expect_open(bool rebuild, esp_err_t result, device_config_state_t expected)
+{
+    expect_open_with_geometry(rebuild, 0, result, expected);
+}
+
+static void test_geometry_restart(void)
+{
+    reset();
+    physical_size = accessible_size = FLASH_SIZE_32_MIB;
+    committed_phase = CONFIG_PHASE_COMPLETE;
+    committed_size = CONFIG_PARTITION_32_MIB_BOARD;
+    flash[0] = 0;
+    nvs_read_error = ESP_FAIL;
+    expect_open(false, ESP_FAIL, DEVICE_CONFIG_UNAVAILABLE);
+    assert(reported_partition_size == 0 && raw_reads == 0);
+
+    nvs_read_error = ESP_OK;
+    uint32_t fallback_size = config_volume_standard_partition_size();
+    expect_open_with_geometry(false, fallback_size, ESP_ERR_INVALID_STATE, DEVICE_CONFIG_RESTART_REQUIRED);
+    expect_open_with_geometry(true, fallback_size, ESP_ERR_INVALID_STATE, DEVICE_CONFIG_RESTART_REQUIRED);
+    assert(reported_partition_size == CONFIG_PARTITION_32_MIB_BOARD && raw_reads == 0 && ro_probes == 0 &&
+           rw_mounts == 0 && erases == 0 && formats == 0 && requested_phase == CONFIG_PHASE_NONE);
+    expect_open(false, ESP_OK, DEVICE_CONFIG_READY);
+    expect_open_with_geometry(false, CONFIG_PARTITION_32_MIB_BOARD, ESP_OK, DEVICE_CONFIG_READY);
+    assert(rw_mounts == 2 && erases == 0 && formats == 0);
+
+    reset();
+    physical_size = accessible_size = FLASH_SIZE_32_MIB;
+    committed_phase = CONFIG_PHASE_COMPLETE;
+    committed_size = CONFIG_PARTITION_16_MIB_BOARD;
+    flash[0] = 0;
+    nvs_read_error = ESP_FAIL;
+    expect_open(false, ESP_FAIL, DEVICE_CONFIG_UNAVAILABLE);
+    nvs_read_error = ESP_OK;
+    expect_open_with_geometry(false, fallback_size, ESP_OK, DEVICE_CONFIG_READY);
+    assert(reported_partition_size == fallback_size && rw_mounts == 1 && erases == 0 && formats == 0);
+    puts("PASS late configuration geometry mismatch requires restart before any volume I/O");
+}
+
+int main(void)
+{
+    reset();
+    expect_open(false, ESP_OK, DEVICE_CONFIG_READY);
+    assert(committed_phase == CONFIG_PHASE_COMPLETE && formats == 1 && erases == 0);
+    assert(reported_physical_size == FLASH_SIZE_16_MIB && reported_partition_size == CONFIG_PARTITION_16_MIB_BOARD);
+    bool extended = config_volume_extended(reported_physical_size, reported_partition_size);
+    assert(!extended);
+
+    reset();
+    fail_phase = CONFIG_PHASE_INITIALIZING;
+    expect_open(false, ESP_FAIL, DEVICE_CONFIG_UNAVAILABLE);
+    assert(formats == 0 && erases == 0 && flash[0] == 0xff);
+
+    reset();
+    format_error = ESP_FAIL;
+    expect_open(false, ESP_FAIL, DEVICE_CONFIG_INITIALIZATION_PENDING);
+    assert(committed_phase == CONFIG_PHASE_INITIALIZING && flash[0] == 0);
+    format_error = ESP_OK;
+    expect_open(false, ESP_OK, DEVICE_CONFIG_READY);
+    assert(committed_phase == CONFIG_PHASE_COMPLETE && formats == 2 && erases == 1);
+    assert(registrations == 1);
+
+    reset();
+    fail_phase = CONFIG_PHASE_COMPLETE;
+    expect_open(false, ESP_FAIL, DEVICE_CONFIG_INITIALIZATION_PENDING);
+    assert(committed_phase == CONFIG_PHASE_INITIALIZING && vfs_closes == 1);
+
+    reset();
+    flash[0] = 0x42;
+    read_error = ESP_FAIL;
+    read_error_at = 1024;
+    expect_open(false, ESP_OK, DEVICE_CONFIG_READY);
+    assert(committed_phase == CONFIG_PHASE_COMPLETE && ro_probes == 1 && formats == 0);
+    assert(erases == 0 && flash[0] == 0x42);
+
+    reset();
+    flash[0] = 0x42;
+    fat_probe_result = FR_NO_FILESYSTEM;
+    expect_open(false, ESP_ERR_INVALID_STATE, DEVICE_CONFIG_RECOVERY_REQUIRED);
+    assert(ro_probes == 1 && rw_mounts == 0 && erases == 0 && flash[0] == 0x42);
+    fail_phase = CONFIG_PHASE_REBUILDING;
+    expect_open(true, ESP_FAIL, DEVICE_CONFIG_RECOVERY_REQUIRED);
+    assert(erases == 0 && formats == 0 && flash[0] == 0x42);
+    fail_phase = 0;
+    erase_error = ESP_FAIL;
+    expect_open(true, ESP_FAIL, DEVICE_CONFIG_INITIALIZATION_PENDING);
+    assert(committed_phase == CONFIG_PHASE_REBUILDING && erases == 1 && formats == 0);
+    erase_error = ESP_OK;
+    expect_open(false, ESP_OK, DEVICE_CONFIG_READY);
+    assert(committed_phase == CONFIG_PHASE_COMPLETE && erases == 2 && formats == 1);
+
+    reset();
+    flash[0] = 0x42;
+    wl_error = ESP_ERR_NOT_ALLOWED;
+    expect_open(false, ESP_ERR_INVALID_STATE, DEVICE_CONFIG_RECOVERY_REQUIRED);
+    assert(rw_mounts == 0 && erases == 0 && flash[0] == 0x42);
+
+    reset();
+    flash[0] = 0x42;
+    fat_probe_result = FR_DISK_ERR;
+    expect_open(true, ESP_FAIL, DEVICE_CONFIG_UNAVAILABLE);
+    assert(rw_mounts == 0 && erases == 0 && flash[0] == 0x42);
+    read_error = ESP_FAIL;
+    read_error_at = 1024;
+    expect_open(true, ESP_FAIL, DEVICE_CONFIG_UNAVAILABLE);
+    assert(ro_probes == 1 && rw_mounts == 0 && erases == 0);
+
+    reset();
+    committed_phase = CONFIG_PHASE_COMPLETE;
+    committed_size = CONFIG_PARTITION_16_MIB_BOARD;
+    expect_open(false, ESP_ERR_INVALID_STATE, DEVICE_CONFIG_RECOVERY_REQUIRED);
+    assert(formats == 0 && erases == 0);
+
+    reset();
+    flash[0] = 0x42;
+    expect_open(true, ESP_ERR_INVALID_STATE, DEVICE_CONFIG_READY);
+    assert(formats == 0 && erases == 0 && flash[0] == 0x42);
+
+    reset();
+    registration_error = ESP_ERR_NOT_FOUND;
+    expect_open(true, ESP_ERR_NOT_FOUND, DEVICE_CONFIG_UNAVAILABLE);
+    assert(ro_probes == 0 && rw_mounts == 0 && erases == 0);
+    registration_error = ESP_OK;
+    expect_open(false, ESP_OK, DEVICE_CONFIG_READY);
+    assert(registrations == 2);
+
+    reset();
+    physical_size = accessible_size = FLASH_SIZE_32_MIB;
+    format_error = ESP_FAIL;
+    expect_open(false, ESP_FAIL, DEVICE_CONFIG_INITIALIZATION_PENDING);
+    assert(committed_size == CONFIG_PARTITION_32_MIB_BOARD && registrations == 1);
+    assert(reported_physical_size == FLASH_SIZE_32_MIB && reported_partition_size == CONFIG_PARTITION_32_MIB_BOARD);
+    partition.size = 0;
+    accessible_size = FLASH_SIZE_16_MIB;
+    expect_open(false, ESP_ERR_INVALID_SIZE, DEVICE_CONFIG_UNAVAILABLE);
+    assert(registrations == 1 && erases == 0 && reported_partition_size == 0);
+    extended = config_volume_extended(reported_physical_size, reported_partition_size);
+    assert(!extended);
+    accessible_size = FLASH_SIZE_32_MIB;
+    format_error = ESP_OK;
+    expect_open(false, ESP_OK, DEVICE_CONFIG_READY);
+    assert(registrations == 2 && erases == 1 && committed_phase == CONFIG_PHASE_COMPLETE);
+    extended = config_volume_extended(reported_physical_size, reported_partition_size);
+    assert(extended);
+
+    reset();
+    physical_size_error = ESP_FAIL;
+    expect_open(false, ESP_OK, DEVICE_CONFIG_READY);
+    assert(reported_physical_size == 0 && committed_size == CONFIG_PARTITION_16_MIB_BOARD);
+    extended = config_volume_extended(reported_physical_size, reported_partition_size);
+    assert(!extended);
+    physical_size_error = ESP_OK;
+    physical_size = accessible_size = FLASH_SIZE_32_MIB;
+    partition.size = 0;
+    expect_open(false, ESP_OK, DEVICE_CONFIG_READY);
+    assert(reported_physical_size == FLASH_SIZE_32_MIB && reported_partition_size == CONFIG_PARTITION_16_MIB_BOARD);
+    assert(formats == 1 && erases == 0);
+    extended = config_volume_extended(reported_physical_size, reported_partition_size);
+    assert(!extended);
+
+    reset();
+    physical_size = FLASH_SIZE_32_MIB;
+    expect_open(false, ESP_OK, DEVICE_CONFIG_READY);
+    assert(reported_partition_size == CONFIG_PARTITION_16_MIB_BOARD);
+
+    reset();
+    physical_size = accessible_size = 0x800000;
+    expect_open(false, ESP_ERR_INVALID_SIZE, DEVICE_CONFIG_UNAVAILABLE);
+    assert(registrations == 0);
+
+    test_geometry_restart();
+    puts("PASS: dynamic configuration volume geometry, initialization, interruption and authorized recovery");
+    return 0;
+}

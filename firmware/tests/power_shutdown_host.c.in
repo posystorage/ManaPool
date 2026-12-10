@@ -1,0 +1,504 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <setjmp.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL 1
+#define ESP_ERR_INVALID_STATE 3
+#define ESP_ERR_TIMEOUT 4
+#define ESP_ERR_NO_MEM 5
+typedef enum
+{
+    POWER_STAGE_NONE, POWER_STAGE_INPUT, POWER_STAGE_QUERY, POWER_STAGE_NETWORK,
+    POWER_STAGE_AUDIO, POWER_STAGE_TOUCH, POWER_STAGE_I2C, POWER_STAGE_DISPLAY,
+    POWER_STAGE_STORAGE, POWER_STAGE_SLEEP, POWER_STAGE_USB_RESTORE,
+    POWER_STAGE_DISPLAY_RESTORE, POWER_STAGE_TOUCH_RESTORE
+} power_control_stage_t;
+#define ESP_LOGW(tag, format, stage, error) ((void)(stage), (void)(error))
+#define ESP_LOGE(tag, format, error) ((void)(error))
+#define ESP_LOGI(tag, format, button, state) ((void)(button), (void)(state))
+typedef uint32_t TickType_t;
+#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
+#define portMAX_DELAY UINT32_MAX
+#define pdTRUE 1
+#define pdFALSE 0
+#define pdPASS 1
+#define IRAM_ATTR
+#define portENTER_CRITICAL(lock) ((void)(lock))
+#define portEXIT_CRITICAL(lock) ((void)(lock))
+#define portYIELD_FROM_ISR() ((void)0)
+typedef int gpio_num_t;
+typedef int BaseType_t;
+typedef void *TaskHandle_t;
+typedef void (*gpio_isr_t)(void *);
+enum { BOARD_KEY_LEFT_GPIO = 0, BOARD_KEY_POWER_GPIO = 4, BOARD_KEY_RIGHT_GPIO = 46 };
+enum { GPIO_INTR_ANYEDGE = 3, ESP_INTR_FLAG_IRAM = 1 };
+typedef enum { BOARD_BUTTON_POWER, BOARD_BUTTON_LEFT, BOARD_BUTTON_RIGHT } board_button_t;
+/* INSERT_TOUCH_TYPE */
+/* INSERT_INPUT_TYPES */
+static char trace[64];
+static unsigned cursor;
+static char fail_stage;
+static bool wake_fails, mic_release_fails;
+static TickType_t elapsed_ms, key_release_ms, touch_release_ms;
+static jmp_buf input_finished;
+static input_event_t input_events[4];
+static TickType_t input_times[4];
+static unsigned input_count;
+static unsigned key_waits, idle_waits;
+static TickType_t last_activity_ms;
+static bool power_held_at_boot = true;
+static bool held_values[10];
+static TickType_t held_times[10];
+static unsigned held_count;
+enum { TOUCH_INPUT_CAPACITY = 12, UI_EVENT_INPUT = 1, UI_EVENT_DATA = 2 };
+static int s_lock;
+static touch_snapshot_t s_state, s_input[TOUCH_INPUT_CAPACITY];
+static unsigned s_input_head, s_input_count, touch_notifications;
+static bool s_input_overrun;
+static TickType_t key_wake_times[4];
+static unsigned key_wake_commands[4], key_wake_count;
+static bool latched_gpio_wake;
+static gpio_isr_t gpio_handlers[49];
+static gpio_num_t fail_gpio = -1;
+static bool fail_task_create;
+static unsigned installed_handlers, removed_handlers, task_notifications;
+static int task_marker;
+
+static esp_err_t call(char stage)
+{
+    trace[cursor++] = stage;
+    trace[cursor] = 0;
+    return stage == fail_stage ? ESP_FAIL : ESP_OK;
+}
+static int64_t esp_timer_get_time(void)
+{
+    return (int64_t)elapsed_ms * 1000;
+}
+static TickType_t xTaskGetTickCount(void)
+{
+    return elapsed_ms;
+}
+static void vTaskDelay(TickType_t delay)
+{
+    elapsed_ms += delay;
+}
+static uint32_t ulTaskNotifyTake(int clear, TickType_t wait)
+{
+    (void)clear;
+    static const TickType_t edges[] = {1800, 1850, 1858, 1900, 3500, 3600, 3705, 3750, 3830, 3900};
+    key_waits++;
+    if (wait == portMAX_DELAY)
+    {
+        idle_waits++;
+    }
+    for (unsigned i = 0; i < sizeof(edges) / sizeof(edges[0]); i++)
+    {
+        TickType_t edge = edges[i];
+        if (edge > elapsed_ms)
+        {
+            if (wait < edge - elapsed_ms)
+            {
+                elapsed_ms += wait;
+                return 0;
+            }
+            elapsed_ms = edge;
+            if (edge == 3900)
+            {
+                longjmp(input_finished, 1);
+            }
+            return 1;
+        }
+    }
+    /* A test that asks for another edge past the script has an invalid clock. */
+    if (elapsed_ms >= 3900)
+    {
+        longjmp(input_finished, 1);
+    }
+    return 0;
+}
+static bool board_button_pressed(board_button_t key)
+{
+    if (key == BOARD_BUTTON_LEFT)
+    {
+        return elapsed_ms >= 3500 && elapsed_ms < 3705;
+    }
+    return key == BOARD_BUTTON_POWER &&
+        ((power_held_at_boot && elapsed_ms < 1800) || (elapsed_ms >= 1850 && elapsed_ms < 1858) ||
+        (elapsed_ms >= 1900 && elapsed_ms < 3600) ||
+        (elapsed_ms >= 3750 && elapsed_ms < 3830));
+}
+static bool board_keys_released(void)
+{
+    return elapsed_ms >= key_release_ms;
+}
+static void board_note_activity(void)
+{
+    last_activity_ms = elapsed_ms;
+}
+
+static bool board_cpu_take_gpio_wake(void)
+{
+    bool wake = latched_gpio_wake;
+    latched_gpio_wake = false;
+    return wake;
+}
+
+static void board_set_keys_held(bool held)
+{
+    assert(held_count < sizeof(held_values) / sizeof(held_values[0]));
+    held_values[held_count] = held;
+    held_times[held_count] = elapsed_ms;
+    held_count++;
+}
+
+static esp_err_t gpio_install_isr_service(int flags)
+{
+    assert(flags == ESP_INTR_FLAG_IRAM);
+    return ESP_ERR_INVALID_STATE;
+}
+static esp_err_t gpio_set_intr_type(gpio_num_t pin, int type)
+{
+    assert(pin >= 0 && pin < 49 && type == GPIO_INTR_ANYEDGE);
+    return ESP_OK;
+}
+static esp_err_t gpio_isr_handler_add(gpio_num_t pin, gpio_isr_t handler, void *arg)
+{
+    (void)arg;
+    if (pin == fail_gpio)
+    {
+        return ESP_FAIL;
+    }
+    assert(gpio_handlers[pin] == NULL);
+    gpio_handlers[pin] = handler;
+    installed_handlers++;
+    return ESP_OK;
+}
+static esp_err_t gpio_isr_handler_remove(gpio_num_t pin)
+{
+    assert(gpio_handlers[pin]);
+    gpio_handlers[pin] = NULL;
+    removed_handlers++;
+    return ESP_OK;
+}
+static BaseType_t xTaskCreate(void (*task_fn)(void *), const char *name, unsigned stack_size,
+                              void *arg, unsigned priority, TaskHandle_t *task)
+{
+    assert(task_fn && name && stack_size && !arg && priority);
+    if (fail_task_create)
+    {
+        return pdFALSE;
+    }
+    *task = &task_marker;
+    return pdPASS;
+}
+static BaseType_t xTaskNotifyGive(TaskHandle_t task)
+{
+    assert(task == &task_marker);
+    task_notifications++;
+    return pdPASS;
+}
+static void vTaskNotifyGiveFromISR(TaskHandle_t task, BaseType_t *woken)
+{
+    assert(task == &task_marker);
+    task_notifications++;
+    *woken = pdTRUE;
+}
+static touch_snapshot_t touch_snapshot(void)
+{
+    if (cursor == 0)
+    {
+        esp_err_t result = call('R');
+        (void)result;
+    }
+    touch_snapshot_t touch = {.pressed = elapsed_ms < touch_release_ms};
+    return touch;
+}
+static void ui_events_post(unsigned flags)
+{
+    if (flags == UI_EVENT_INPUT)
+    {
+        touch_notifications++;
+        return;
+    }
+    assert(flags == UI_EVENT_DATA && key_wake_count < sizeof(key_wake_times) / sizeof(key_wake_times[0]));
+    key_wake_times[key_wake_count] = elapsed_ms;
+    key_wake_commands[key_wake_count] = input_count;
+    key_wake_count++;
+}
+/* INSERT_INPUT_DRIVER */
+/* INSERT_TOUCH_QUEUE */
+
+static void exercise_touch_input(void)
+{
+    touch_snapshot_t state = {.online = true};
+    publish(state);
+    bool more = false;
+    touch_snapshot_t sample = touch_read_input(true, &more);
+    assert(!more && !sample.pressed);
+    unsigned before = touch_notifications;
+    publish(state);
+    assert(touch_notifications == before);
+
+    state.pressed = true;
+    state.x = 11;
+    state.y = 17;
+    publish(state);
+    state.x = 22;
+    publish(state);
+    state.pressed = false;
+    publish(state);
+    sample = touch_read_input(false, &more);
+    assert(more && sample.pressed && sample.x == 11 && sample.y == 17);
+    sample = touch_read_input(false, &more);
+    assert(more && sample.pressed && sample.x == 22);
+    sample = touch_read_input(false, &more);
+    assert(!more && !sample.pressed && sample.x == 22);
+    assert(touch_notifications == before + 3);
+
+    state.pressed = true;
+    publish(state);
+    state.pressed = false;
+    publish(state);
+    sample = touch_read_input(true, &more);
+    assert(!more && !sample.pressed && !sample.cancelled);
+    for (unsigned i = 0; i <= TOUCH_INPUT_CAPACITY; i++)
+    {
+        state.pressed = !state.pressed;
+        publish(state);
+    }
+    sample = touch_read_input(false, &more);
+    assert(more && !sample.pressed && sample.cancelled);
+    sample = touch_read_input(false, &more);
+    assert(!more && sample.pressed == state.pressed && !sample.cancelled);
+}
+
+static void remember_input(input_event_t event, void *arg)
+{
+    (void)arg;
+    assert(input_count < sizeof(input_events) / sizeof(input_events[0]));
+    input_events[input_count] = event;
+    input_times[input_count] = elapsed_ms;
+    input_count++;
+}
+
+static void exercise_input(void)
+{
+    elapsed_ms = 0;
+    fail_gpio = BOARD_KEY_RIGHT_GPIO;
+    esp_err_t result = input_init(remember_input, NULL);
+    assert(result == ESP_FAIL && installed_handlers == 2 && removed_handlers == 2);
+    fail_gpio = -1;
+    fail_task_create = true;
+    result = input_init(remember_input, NULL);
+    assert(result == ESP_ERR_NO_MEM && installed_handlers == 5 && removed_handlers == 5);
+    fail_task_create = false;
+    result = input_init(remember_input, NULL);
+    assert(result == ESP_OK && installed_handlers == 8 && removed_handlers == 5);
+    gpio_handlers[BOARD_KEY_POWER_GPIO](NULL);
+    assert(task_notifications == 2);
+    result = input_init(remember_input, NULL);
+    assert(result == ESP_ERR_INVALID_STATE);
+    if (setjmp(input_finished) == 0)
+    {
+        input_task(NULL);
+    }
+    assert(input_count == 3);
+    assert(input_events[0] == INPUT_EVENT_POWER_LONG && input_times[0] == 3430);
+    assert(input_events[1] == INPUT_EVENT_LEFT_SHORT && input_times[1] == 3735);
+    assert(input_events[2] == INPUT_EVENT_POWER_SHORT && input_times[2] == 3860);
+    assert(last_activity_ms == 3860 && idle_waits >= 3 && key_waits < 25);
+    assert(key_wake_count == 3);
+    assert(key_wake_times[0] == 1850 && key_wake_commands[0] == 0);
+    assert(key_wake_times[1] == 1900 && key_wake_commands[1] == 0);
+    assert(key_wake_times[2] == 3750 && key_wake_commands[2] == 2);
+    const TickType_t expected_times[] = {0, 1830, 1850, 1858, 1900, 3735, 3750, 3860};
+    assert(held_count == sizeof(expected_times) / sizeof(expected_times[0]));
+    for (unsigned i = 0; i < held_count; i++)
+    {
+        assert(held_times[i] == expected_times[i]);
+        assert(held_values[i] == (i % 2 == 0));
+    }
+
+    power_held_at_boot = false;
+    elapsed_ms = 0;
+    held_count = 0;
+    input_count = 0;
+    key_wake_count = 0;
+    latched_gpio_wake = true;
+    if (setjmp(input_finished) == 0)
+    {
+        input_task(NULL);
+    }
+    assert(held_count == 7 && !held_values[0] && held_times[0] == 0);
+    assert(key_wake_count == 4 && key_wake_times[0] == 0 && key_wake_commands[0] == 0);
+    assert(key_wake_times[1] == 1850);
+}
+static esp_err_t query_quiesce(void)
+{
+    esp_err_t result = call('Q');
+    return result;
+}
+static esp_err_t network_quiesce(void)
+{
+    esp_err_t result = call('N');
+    return result;
+}
+static esp_err_t audio_quiesce(void)
+{
+    esp_err_t result = call('A');
+    return result;
+}
+static esp_err_t audio_shutdown_hold(void)
+{
+    esp_err_t result = call('H');
+    return result;
+}
+static esp_err_t audio_shutdown_release(void)
+{
+    esp_err_t result = call('h');
+    if (mic_release_fails)
+    {
+        result = 3;
+    }
+    return result;
+}
+static esp_err_t touch_pause(void)
+{
+    esp_err_t result = call('T');
+    return result;
+}
+static esp_err_t i2c_bus_pause(void)
+{
+    esp_err_t result = call('I');
+    return result;
+}
+static esp_err_t st7305_set_sleep(bool asleep)
+{
+    esp_err_t result = call(asleep ? 'D' : 'd');
+    if (!asleep && wake_fails)
+    {
+        result = 2;
+    }
+    return result;
+}
+static esp_err_t usb_device_prepare_shutdown(void)
+{
+    esp_err_t result = call('U');
+    return result;
+}
+static esp_err_t device_storage_stop(void)
+{
+    esp_err_t result = call('S');
+    return result;
+}
+static esp_err_t device_storage_init(void)
+{
+    esp_err_t result = call('s');
+    return result;
+}
+static esp_err_t board_power_off(void)
+{
+    esp_err_t result = call('B');
+    return result;
+}
+static esp_err_t usb_device_init(void)
+{
+    esp_err_t result = call('u');
+    return result;
+}
+static void i2c_bus_resume(void)
+{
+    esp_err_t result = call('i');
+    (void)result;
+}
+static esp_err_t touch_resume(void)
+{
+    esp_err_t result = call('t');
+    return result;
+}
+static void audio_resume(void)
+{
+    esp_err_t result = call('a');
+    (void)result;
+}
+static void network_resume(void)
+{
+    esp_err_t result = call('n');
+    (void)result;
+}
+static void query_resume(void)
+{
+    esp_err_t result = call('q');
+    (void)result;
+}
+static const char *esp_err_to_name(esp_err_t error)
+{
+    (void)error;
+    return "fault";
+}
+/* INSERT_SHUTDOWN */
+static void run_case(char failure, const char *expected, power_control_stage_t expected_stage)
+{
+    cursor = 0;
+    trace[0] = 0;
+    elapsed_ms = 0;
+    key_release_ms = failure == 'R' ? 6000 : 0;
+    touch_release_ms = 0;
+    fail_stage = failure;
+    wake_fails = false;
+    mic_release_fails = false;
+    power_control_stage_t stage = POWER_STAGE_NONE;
+    esp_err_t result = shutdown_peripherals(&stage);
+    assert(result == (failure == 'R' ? ESP_ERR_TIMEOUT : ESP_FAIL));
+    assert(stage == expected_stage);
+    int comparison = strcmp(trace, expected);
+    assert(comparison == 0);
+}
+int main(void)
+{
+    exercise_input();
+    exercise_touch_input();
+    cursor = 0;
+    elapsed_ms = 0;
+    key_release_ms = 90;
+    touch_release_ms = 135;
+    esp_err_t release = wait_for_release();
+    assert(release == ESP_OK && elapsed_ms == 185);
+    run_case('R', "R", POWER_STAGE_INPUT);
+    run_case('Q', "RQ", POWER_STAGE_QUERY);
+    run_case('N', "RQNq", POWER_STAGE_NETWORK);
+    run_case('A', "RQNAanq", POWER_STAGE_AUDIO);
+    run_case('H', "RQNAHanq", POWER_STAGE_AUDIO);
+    run_case('T', "RQNAHThanq", POWER_STAGE_TOUCH);
+    run_case('I', "RQNAHTIthanq", POWER_STAGE_I2C);
+    run_case('D', "RQNAHTIDdithanq", POWER_STAGE_DISPLAY);
+    run_case('U', "RQNAHTIDUudithanq", POWER_STAGE_STORAGE);
+    run_case('S', "RQNAHTIDUSsudithanq", POWER_STAGE_STORAGE);
+    run_case('B', "RQNAHTIDUSBsudithanq", POWER_STAGE_SLEEP);
+    cursor = 0;
+    trace[0] = 0;
+    fail_stage = 'B';
+    wake_fails = true;
+    power_control_stage_t stage = POWER_STAGE_NONE;
+    esp_err_t result = shutdown_peripherals(&stage);
+    assert(result == 2);
+    assert(stage == POWER_STAGE_DISPLAY_RESTORE);
+    int comparison = strcmp(trace, "RQNAHTIDUSBsudithanq");
+    assert(comparison == 0);
+    cursor = 0;
+    trace[0] = 0;
+    wake_fails = false;
+    mic_release_fails = true;
+    stage = POWER_STAGE_NONE;
+    result = shutdown_peripherals(&stage);
+    assert(result == 3 && stage == POWER_STAGE_AUDIO);
+    comparison = strcmp(trace, "RQNAHTIDUSBsudithnq");
+    assert(comparison == 0);
+    puts("PASS: shared GPIO ISR, immediate press wake with unchanged command timing, touch FIFO and shutdown rollback");
+    return 0;
+}

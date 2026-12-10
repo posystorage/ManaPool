@@ -1,0 +1,342 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int esp_err_t;
+typedef int httpd_err_code_t;
+typedef struct
+{
+    const char *host;
+    char status[40];
+    char type[80];
+    char location[100];
+    char body[512];
+} httpd_req_t;
+
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_STATE -2
+#define ESP_ERR_TIMEOUT -3
+#define HTTPD_RESP_USE_STRLEN (-1)
+#define HTTP_GET 1
+#define HTTP_POST 2
+#define HTTPD_404_NOT_FOUND 404
+#define AF_INET 2
+#define SOCK_DGRAM 2
+#define IPPROTO_UDP 17
+#define F_SETFL 1
+#define O_NONBLOCK 1
+#define ESP_LOGE(...) ((void)0)
+#define pdMS_TO_TICKS(ms) (ms)
+
+struct ifreq
+{
+    char ifr_name[16];
+};
+struct sockaddr
+{
+    unsigned short family;
+};
+struct sockaddr_in
+{
+    unsigned short sin_family;
+    unsigned short sin_port;
+    struct
+    {
+        unsigned int s_addr;
+    } sin_addr;
+};
+
+typedef int esp_netif_t;
+typedef void *httpd_handle_t;
+typedef struct
+{
+    struct ifreq *if_name;
+    size_t max_req_hdr_len;
+    int stack_size, max_uri_handlers, max_open_sockets, lru_purge_enable, recv_wait_timeout;
+} httpd_config_t;
+typedef struct
+{
+    const char *uri;
+    int method;
+    esp_err_t (*handler)(httpd_req_t *);
+} httpd_uri_t;
+#define HTTPD_DEFAULT_CONFIG() ((httpd_config_t){0})
+
+static httpd_handle_t s_http;
+static int s_dns = -1;
+static struct ifreq s_ap_interface;
+static int fake_netif;
+static bool netif_missing;
+static bool empty_name;
+static int ready_after, delay_calls;
+static int fail_step, http_started, http_stopped, dns_closed, registered;
+
+typedef struct
+{
+    bool portal_active;
+} network_snapshot_t;
+
+static bool active;
+static const unsigned char portal_html_start[] = "<html>setup</html>";
+static const unsigned char *portal_html_end = portal_html_start + sizeof(portal_html_start);
+
+static network_snapshot_t network_snapshot(void)
+{
+    network_snapshot_t snapshot = {active};
+    return snapshot;
+}
+
+static int httpd_req_get_hdr_value_len(httpd_req_t *req, const char *name)
+{
+    if (!strcmp(name, "Host") && req->host != NULL)
+    {
+        return (int)strlen(req->host);
+    }
+    return 0;
+}
+
+static int httpd_req_get_hdr_value_str(httpd_req_t *req, const char *name, char *out, size_t cap)
+{
+    if (strcmp(name, "Host") || req->host == NULL || strlen(req->host) >= cap)
+    {
+        return ESP_FAIL;
+    }
+    strcpy(out, req->host);
+    return ESP_OK;
+}
+
+static int httpd_resp_set_status(httpd_req_t *req, const char *status)
+{
+    snprintf(req->status, sizeof(req->status), "%s", status);
+    return ESP_OK;
+}
+
+static int httpd_resp_set_type(httpd_req_t *req, const char *type)
+{
+    snprintf(req->type, sizeof(req->type), "%s", type);
+    return ESP_OK;
+}
+
+static int httpd_resp_set_hdr(httpd_req_t *req, const char *name, const char *value)
+{
+    if (!strcmp(name, "Location"))
+    {
+        snprintf(req->location, sizeof(req->location), "%s", value);
+    }
+    return ESP_OK;
+}
+
+static int httpd_resp_send(httpd_req_t *req, const char *body, ptrdiff_t length)
+{
+    size_t n = length == HTTPD_RESP_USE_STRLEN ? strlen(body) : (size_t)length;
+    assert(n < sizeof(req->body));
+    memcpy(req->body, body, n);
+    req->body[n] = 0;
+    return ESP_OK;
+}
+
+/* INSERT_ACTUAL_FUNCTIONS */
+
+static esp_err_t session_handler(httpd_req_t *req)
+{
+    (void)req;
+    return ESP_OK;
+}
+static esp_err_t status_handler(httpd_req_t *req)
+{
+    (void)req;
+    return ESP_OK;
+}
+static esp_err_t scan_get(httpd_req_t *req)
+{
+    (void)req;
+    return ESP_OK;
+}
+static esp_err_t scan_post(httpd_req_t *req)
+{
+    (void)req;
+    return ESP_OK;
+}
+static esp_err_t config_post(httpd_req_t *req)
+{
+    (void)req;
+    return ESP_OK;
+}
+static esp_err_t save_post(httpd_req_t *req)
+{
+    (void)req;
+    return ESP_OK;
+}
+
+static esp_netif_t *esp_netif_get_handle_from_ifkey(const char *key)
+{
+    assert(!strcmp(key, "WIFI_AP_DEF"));
+    return netif_missing ? NULL : &fake_netif;
+}
+
+static int esp_netif_get_netif_impl_name(esp_netif_t *netif, char *name)
+{
+    assert(netif == &fake_netif);
+    if (!empty_name)
+    {
+        strcpy(name, "ap1");
+    }
+    return ESP_OK;
+}
+
+static bool esp_netif_is_netif_up(esp_netif_t *netif)
+{
+    assert(netif == &fake_netif);
+    return delay_calls >= ready_after;
+}
+
+static void vTaskDelay(unsigned ticks)
+{
+    assert(ticks == 20);
+    ++delay_calls;
+}
+
+static int httpd_start(httpd_handle_t *out, const httpd_config_t *config)
+{
+    assert(config->if_name && !strcmp(config->if_name->ifr_name, "ap1"));
+    ++http_started;
+    *out = &fake_netif;
+    return ESP_OK;
+}
+
+static int httpd_stop(httpd_handle_t handle)
+{
+    assert(handle == &fake_netif);
+    ++http_stopped;
+    return ESP_OK;
+}
+
+static int httpd_register_uri_handler(httpd_handle_t handle, const httpd_uri_t *route)
+{
+    assert(handle == &fake_netif && route->uri && route->handler);
+    ++registered;
+    return ESP_OK;
+}
+
+static int httpd_register_err_handler(httpd_handle_t handle, int code,
+                                      esp_err_t (*handler)(httpd_req_t *, httpd_err_code_t))
+{
+    assert(handle == &fake_netif && code == 404 && handler == not_found);
+    return ESP_OK;
+}
+
+static int socket(int family, int type, int protocol)
+{
+    assert(family == AF_INET && type == SOCK_DGRAM && protocol == IPPROTO_UDP);
+    return fail_step == 1 ? -1 : 7;
+}
+
+static unsigned short htons(unsigned short n)
+{
+    return n;
+}
+
+static unsigned int inet_addr(const char *value)
+{
+    assert(!strcmp(value, "192.168.4.1"));
+    return 0x0104a8c0;
+}
+
+static int bind(int fd, const struct sockaddr *addr, size_t size)
+{
+    const struct sockaddr_in *local = (const struct sockaddr_in *)addr;
+    assert(fd == 7 && size == sizeof(*local));
+    assert(local->sin_family == AF_INET && local->sin_port == 53 && local->sin_addr.s_addr == 0x0104a8c0);
+    return fail_step == 2 ? -1 : 0;
+}
+
+static int fcntl(int fd, int action, int flags)
+{
+    assert(fd == 7 && action == F_SETFL && flags == O_NONBLOCK);
+    return fail_step == 3 ? -1 : 0;
+}
+
+static int close(int fd)
+{
+    assert(fd == 7);
+    ++dns_closed;
+    return 0;
+}
+
+/* INSERT_START_AND_STOP */
+
+static void expect_root_page(const char *host)
+{
+    httpd_req_t req = {.host = host};
+    esp_err_t result = index_handler(&req);
+    assert(result == ESP_OK);
+    assert(!strcmp(req.type, "text/html; charset=utf-8"));
+    assert(!strcmp(req.body, "<html>setup</html>"));
+}
+
+static void expect_root_redirect(const char *host)
+{
+    httpd_req_t req = {.host = host};
+    esp_err_t result = index_handler(&req);
+    assert(result == ESP_OK);
+    assert(!strcmp(req.status, "302 Found"));
+    assert(!strcmp(req.location, "http://192.168.4.1/"));
+}
+
+int main(void)
+{
+    netif_missing = true;
+    esp_err_t result = network_portal_start();
+    assert(result == ESP_ERR_INVALID_STATE && http_started == 0);
+    netif_missing = false;
+    ready_after = 101;
+    delay_calls = 0;
+    result = network_portal_start();
+    assert(result == ESP_ERR_TIMEOUT && delay_calls == 100 && http_started == 0);
+    ready_after = 0;
+    empty_name = true;
+    result = network_portal_start();
+    assert(result == ESP_ERR_INVALID_STATE && http_started == 0);
+    empty_name = false;
+    for (fail_step = 1; fail_step <= 3; ++fail_step)
+    {
+        int starts = http_started, stops = http_stopped, closes = dns_closed;
+        result = network_portal_start();
+        assert(result == ESP_FAIL && s_http == NULL && s_dns == -1);
+        assert(http_started == starts + 1 && http_stopped == stops + 1);
+        assert(dns_closed == closes + (fail_step == 1 ? 0 : 1));
+    }
+    fail_step = 0;
+    delay_calls = 0;
+    ready_after = 3;
+    result = network_portal_start();
+    assert(result == ESP_OK && s_http != NULL && s_dns == 7);
+    assert(delay_calls == 3);
+    assert(registered == 28);
+    active = true;
+    expect_root_page("192.168.4.1");
+    expect_root_page("192.168.4.1:80");
+    expect_root_redirect("connectivitycheck.gstatic.com");
+    expect_root_redirect("captive.apple.com");
+    httpd_req_t probe = {.host = "connectivitycheck.gstatic.com"};
+    result = not_found(&probe, 404);
+    assert(result == ESP_OK);
+    assert(!strcmp(probe.status, "302 Found"));
+    assert(!strcmp(probe.location, "http://192.168.4.1/"));
+    active = false;
+    httpd_req_t closed = {.host = "192.168.4.1"};
+    result = index_handler(&closed);
+    assert(result == ESP_OK);
+    assert(!strcmp(closed.status, "403 Forbidden"));
+    httpd_req_t closed_probe = {.host = "captive.apple.com"};
+    result = not_found(&closed_probe, 404);
+    assert(result == ESP_OK);
+    assert(!strcmp(closed_probe.status, "403 Forbidden"));
+    network_portal_stop();
+    assert(s_http == NULL && s_dns == -1 && http_started == http_stopped);
+    puts("PASS: AP-bound listener, DNS startup failures, manual URL, system probes and closed portal");
+    return 0;
+}

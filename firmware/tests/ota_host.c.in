@@ -1,0 +1,1002 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <setjmp.h>
+#include "cJSON.h"
+#include "psa/crypto.h"
+#undef JOB_WRITE
+
+typedef int esp_err_t;
+typedef int BaseType_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_NO_MEM 257
+#define ESP_ERR_INVALID_STATE 259
+#define ESP_ERR_INVALID_SIZE 260
+#define ESP_OTA_IMG_PENDING_VERIFY 1
+#define ESP_IMAGE_VERIFY_SILENT 1
+#define ESP_IMAGE_HEADER_MAGIC 0xe9
+#define ESP_CHIP_ID_ESP32S3 9
+#define ESP_APP_DESC_MAGIC_WORD 0xabcd5432
+#define pdTRUE 1
+#define ESP_ERROR_CHECK(err) assert((err) == ESP_OK)
+#define UI_EVENT_DATA 2u
+static unsigned ui_events;
+static void ui_events_post(unsigned flags) { ui_events |= flags; }
+#define pdPASS 1
+#define portMAX_DELAY 0xffffffff
+#define pdMS_TO_TICKS(v) (v)
+typedef int *SemaphoreHandle_t;
+typedef int *QueueHandle_t;
+typedef int esp_ota_handle_t;
+typedef int esp_ota_img_states_t;
+typedef int nvs_handle_t;
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(p) ((void)(p))
+#define portEXIT_CRITICAL(p) ((void)(p))
+typedef void *esp_timer_handle_t;
+typedef struct {void (*callback)(void *);const char *name;} esp_timer_create_args_t;
+static int esp_timer_create(const esp_timer_create_args_t *args,esp_timer_handle_t *out){(void)args;*out=(void *)1;return 0;}
+static bool watchdog_armed;
+static int esp_timer_start_periodic(esp_timer_handle_t timer,int64_t time){assert(timer && time > 0 && !watchdog_armed);watchdog_armed=true;return ESP_OK;}
+static int esp_timer_stop(esp_timer_handle_t timer){assert(timer && watchdog_armed);watchdog_armed=false;return ESP_OK;}
+#define NVS_READWRITE 1
+#define NVS_READONLY 0
+typedef struct { uint8_t magic;uint8_t pad[11];uint16_t chip_id;uint8_t rest[10]; } esp_image_header_t;
+typedef struct {uint32_t load_addr,data_len;} esp_image_segment_header_t;
+typedef struct {uint32_t magic_word;char version[32],project_name[32];uint8_t pad[188];} esp_app_desc_t;
+typedef struct {char label[16];uint32_t address,size;} esp_partition_t;
+typedef struct {uint32_t offset,size;} esp_partition_pos_t;
+typedef struct {uint32_t image_len;} esp_image_metadata_t;
+static int64_t fake_time=1;
+static int64_t fake_flash_us, fake_hash_us;
+static int mutex,queued=-1,empty_returns;
+static void (*delay_hook)(void);
+static jmp_buf yield_worker;
+static bool live_handle,fail_malloc;
+static int begin_calls,write_calls,end_calls,abort_calls,activate_calls,resume_calls;
+static int fail_begin,fail_write,fail_end,fail_activate,fail_pause;
+static bool fail_mark_valid;
+static bool pending_verify, rebooted;
+static uint8_t flash_image[65536], input_image[8192];
+static uint32_t flash_used,verified_length;
+static esp_partition_t running={"ota_0",0x20000,0x400000},other={"ota_1",0x420000,0x400000};
+static const esp_partition_t *boot=&running;
+static esp_app_desc_t description={ESP_APP_DESC_MAGIC_WORD,"0.13.0","manapool"};
+static char nvs_target[65],nvs_result[24];
+static void *test_malloc(size_t size){if(fail_malloc){fail_malloc=false;return NULL;}return malloc(size);}
+static SemaphoreHandle_t xSemaphoreCreateMutex(void){return &mutex;}
+static int session_signal;
+static SemaphoreHandle_t xSemaphoreCreateBinary(void){return &session_signal;}
+static int xSemaphoreTake(SemaphoreHandle_t m,unsigned t){if(m==&session_signal){assert(t==portMAX_DELAY);if(!*m)longjmp(yield_worker,1);*m=0;return 1;}assert(!*m);*m=1;return 1;}
+static int xSemaphoreGive(SemaphoreHandle_t m){if(m==&session_signal){*m=1;return 1;}assert(*m);*m=0;return 1;}
+static QueueHandle_t xQueueCreate(int n,size_t size){(void)n;(void)size;return &queued;}
+static int xQueueSend(QueueHandle_t q,const void *job,unsigned timeout){(void)timeout;if(*q>=0)return 0;memcpy(q,job,sizeof(int));return 1;}
+static int xQueueReceive(QueueHandle_t q,void *job,unsigned timeout){(void)timeout;if(*q<0){if(empty_returns){empty_returns--;return 0;}longjmp(yield_worker,1);}memcpy(job,q,sizeof(int));*q=-1;return 1;}
+static int xTaskCreate(void (*fn)(void *),const char *name,int stack,void *arg,int priority,void *handle){(void)fn;(void)name;(void)stack;(void)arg;(void)priority;(void)handle;return 1;}
+static void vTaskDelay(unsigned n)
+{
+    fake_time += n * 1000;
+    if (delay_hook)
+    {
+        delay_hook();
+    }
+}
+static uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t *data, uint32_t len)
+{
+    crc = ~crc;
+    for (uint32_t i = 0; i < len; i++)
+    {
+        crc ^= data[i];
+        for (unsigned bit = 0; bit < 8; bit++)
+        {
+            uint32_t mask = 0U - (crc & 1U);
+            crc = (crc >> 1U) ^ (UINT32_C(0xedb88320) & mask);
+        }
+    }
+    return ~crc;
+}
+static int64_t esp_timer_get_time(void){return fake_time;}
+static const char *esp_err_to_name(int e){return e?"INJECTED":"ESP_OK";}
+static bool screen_blanked;
+static int st7305_blank_for_restart(void)
+{
+    assert(!mutex && boot == &other);
+    screen_blanked = true;
+    return ESP_OK;
+}
+static void esp_restart(void)
+{
+    assert(screen_blanked == (boot == &other));
+    screen_blanked = false;
+    rebooted = true;
+    longjmp(yield_worker, 2);
+}
+#define ESP_LOGW(...) ((void)0)
+static const esp_partition_t *esp_ota_get_running_partition(void){return &running;}
+static const esp_partition_t *esp_ota_get_boot_partition(void){return boot;}
+static const esp_partition_t *esp_ota_get_next_update_partition(const void *p){(void)p;return &other;}
+static int esp_ota_get_state_partition(const esp_partition_t *p,int *s){(void)p;*s=pending_verify?1:2;return 0;}
+#define OTA_WITH_SEQUENTIAL_WRITES UINT32_C(0xfffffffe)
+#define PSA_ERROR_INVALID_ARGUMENT (-135)
+#define ESP_LOGI(...) ((void)0)
+static int esp_ota_begin(const esp_partition_t *p,uint32_t size,int *h){assert(p==&other&&size==OTA_WITH_SEQUENTIAL_WRITES);assert(!live_handle);begin_calls++;if(fail_begin)return ESP_FAIL;live_handle=true;flash_used=0;*h=1;return 0;}
+static int esp_ota_write(int h, const void *data, size_t len)
+{
+    assert(live_handle && h == 1);
+    write_calls++;
+    if (fail_write)
+    {
+        return ESP_FAIL;
+    }
+    assert(flash_used + len <= sizeof(flash_image));
+    memcpy(flash_image + flash_used, data, len);
+    flash_used += (uint32_t)len;
+    fake_time += fake_flash_us;
+    return ESP_OK;
+}
+static int esp_ota_end(int h){assert(live_handle&&h==1);live_handle=false;end_calls++;return fail_end?ESP_FAIL:0;}
+static int esp_ota_abort(int h){assert(live_handle&&h==1);live_handle=false;abort_calls++;return 0;}
+static int esp_ota_set_boot_partition(const esp_partition_t *p){activate_calls++;if(fail_activate)return ESP_FAIL;boot=p;return 0;}
+static int esp_ota_get_partition_description(const esp_partition_t *p,esp_app_desc_t *out){(void)p;*out=description;return 0;}
+static const esp_app_desc_t *esp_app_get_description(void){return &description;}
+static int esp_partition_get_sha256(const esp_partition_t *p,uint8_t *out){memset(out,p==&running?1:2,32);return 0;}
+static int esp_image_verify(int mode,const esp_partition_pos_t *pos,esp_image_metadata_t *m){(void)mode;assert(pos->offset==other.address);m->image_len=verified_length;return 0;}
+static int esp_ota_mark_app_valid_cancel_rollback(void)
+{
+    if(fail_mark_valid)
+    {
+        return ESP_FAIL;
+    }
+    pending_verify = false;
+    return ESP_OK;
+}
+static bool esp_ota_check_rollback_is_possible(void){return true;}
+static int esp_ota_mark_app_invalid_rollback_and_reboot(void){pending_verify=false;return ESP_FAIL;}
+static int nvs_open(const char *space,int mode,nvs_handle_t *n){(void)space;(void)mode;*n=1;return 0;}
+static int nvs_set_str(nvs_handle_t n,const char *key,const char *value){(void)n;strcpy(!strcmp(key,"target")?nvs_target:nvs_result,value);return 0;}
+static int nvs_get_str(nvs_handle_t n,const char *key,char *out,size_t *len){(void)n;const char *value=!strcmp(key,"target")?nvs_target:nvs_result;if(!*value)return -1;assert(strlen(value)<*len);strcpy(out,value);*len=strlen(value)+1;return 0;}
+static int nvs_commit(nvs_handle_t n){(void)n;return 0;}
+static void nvs_close(nvs_handle_t n){(void)n;}
+typedef struct {BCRYPT_ALG_HANDLE alg;BCRYPT_HASH_HANDLE hash;} psa_hash_operation_t;
+#define PSA_HASH_OPERATION_INIT {0}
+static psa_hash_operation_t psa_hash_operation_init(void){psa_hash_operation_t o={0};return o;}
+static int psa_hash_setup(psa_hash_operation_t *o,int alg){(void)alg;assert(!o->hash);if(BCryptOpenAlgorithmProvider(&o->alg,BCRYPT_SHA256_ALGORITHM,NULL,0))return -1;return BCryptCreateHash(o->alg,&o->hash,NULL,0,NULL,0,0);}
+static int psa_hash_update(psa_hash_operation_t *o, const void *data, size_t len)
+{
+    fake_time += fake_hash_us;
+    int result = BCryptHashData(o->hash, (PUCHAR)data, (ULONG)len, 0);
+    return result;
+}
+static int psa_hash_abort(psa_hash_operation_t *o){if(o->hash)BCryptDestroyHash(o->hash);if(o->alg)BCryptCloseAlgorithmProvider(o->alg,0);memset(o,0,sizeof(*o));return 0;}
+static int psa_hash_finish(psa_hash_operation_t *o,uint8_t *out,size_t cap,size_t *len){assert(cap>=32);int e=BCryptFinishHash(o->hash,out,32,0);*len=32;psa_hash_abort(o);return e;}
+@HEADER@
+#define MANAPOOL_OTA_PUBLIC_KEY_HEX ""
+#define malloc test_malloc
+@SERVICE@
+#undef malloc
+
+static int pause_fake(const char **stage)
+{
+    *stage = "QUIESCE_CONFIG";
+    return fail_pause ? ESP_FAIL : ESP_OK;
+}
+static void resume_fake(void){resume_calls++;}
+static bool random_fake(void *p,size_t n){static uint8_t seq;memset(p,++seq,n);return true;}
+static void step(void){if(!setjmp(yield_worker))worker(NULL);assert(mutex==0);}
+static const ota_source_t usb={true,7},wifi={false,0};
+static const char *resource_hash="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static char whole_hash[65];
+static cJSON *dispatch(cJSON *q,ota_source_t source,const char *expected){const char *error=NULL;cJSON *r=ota_service_command(q,source,&error);if(expected){assert(error&&strcmp(error,expected)==0);assert(!r);}else{if(error)printf("Unexpected error: %s\n",error);assert(!error&&r);}cJSON_Delete(q);return r;}
+static cJSON *request(const char *op){cJSON *q=cJSON_CreateObject();cJSON_AddStringToObject(q,"op",op);cJSON_AddStringToObject(q,"session",session);return q;}
+static BCRYPT_ALG_HANDLE test_signing_provider;
+static BCRYPT_KEY_HANDLE test_signer;
+
+static BCRYPT_KEY_HANDLE create_test_signer(void)
+{
+    BCRYPT_KEY_HANDLE key;
+    NTSTATUS result = BCryptGenerateKeyPair(test_signing_provider, &key, 256, 0);
+    assert(result == 0);
+    result = BCryptFinalizeKeyPair(key, 0);
+    assert(result == 0);
+    return key;
+}
+
+static void export_test_public_key(BCRYPT_KEY_HANDLE key, uint8_t out[65])
+{
+    uint8_t blob[sizeof(BCRYPT_ECCKEY_BLOB) + 64];
+    ULONG length;
+    NTSTATUS result = BCryptExportKey(key, NULL, BCRYPT_ECCPUBLIC_BLOB, blob, sizeof(blob), &length, 0);
+    assert(result == 0 && length == sizeof(blob));
+    out[0] = 4;
+    memcpy(out + 1, blob + sizeof(BCRYPT_ECCKEY_BLOB), 64);
+}
+
+/* Serialize the external package format independently of the OTA service. */
+static void sign_manifest(cJSON *manifest, BCRYPT_KEY_HANDLE key)
+{
+    uint8_t header[184] = "MNPOTA2";
+    uint32_t size;
+    uint32_t config;
+    uint32_t protocol;
+    bool valid = integer(manifest, "size", &size);
+    assert(valid);
+    valid = integer(manifest, "config_schema", &config);
+    assert(valid && config <= UINT16_MAX);
+    valid = integer(manifest, "ota_protocol", &protocol);
+    assert(valid && protocol <= UINT16_MAX);
+    for (size_t i = 0; i < 4; i++)
+    {
+        header[8 + i] = (uint8_t)(size >> (8 * i));
+    }
+    const char *version = str(manifest, "version");
+    const char *board = str(manifest, "board_id");
+    const char *target = str(manifest, "target");
+    const char *baseline = str(manifest, "baseline_id");
+    const char *layout = str(manifest, "layout_id");
+    const char *image_hash = str(manifest, "sha256");
+    const char *resource = str(manifest, "resource_sha256");
+    size_t version_length = strlen(version);
+    size_t board_length = strlen(board);
+    size_t target_length = strlen(target);
+    size_t baseline_length = strlen(baseline);
+    size_t layout_length = strlen(layout);
+    assert(version_length < 32 && board_length < 16 && target_length < 8 &&
+           baseline_length < 16 && layout_length < 32);
+    memcpy(header + 12, version, version_length);
+    memcpy(header + 108, board, board_length);
+    memcpy(header + 124, target, target_length);
+    memcpy(header + 132, baseline, baseline_length);
+    memcpy(header + 148, layout, layout_length);
+    valid = unhex(image_hash, header + 44, 32);
+    assert(valid);
+    valid = unhex(resource, header + 76, 32);
+    assert(valid);
+    header[180] = (uint8_t)config;
+    header[181] = (uint8_t)(config >> 8);
+    header[182] = (uint8_t)protocol;
+    header[183] = (uint8_t)(protocol >> 8);
+
+    uint8_t digest[32];
+    size_t digest_length;
+    int hashed = psa_hash_compute(PSA_ALG_SHA_256, header, sizeof(header), digest,
+                                  sizeof(digest), &digest_length);
+    assert(hashed == PSA_SUCCESS && digest_length == sizeof(digest));
+    uint8_t signature[64];
+    ULONG length;
+    NTSTATUS signed_status = BCryptSignHash(key, NULL, digest, sizeof(digest),
+                                          signature, sizeof(signature), &length, 0);
+    assert(signed_status == 0 && length == sizeof(signature));
+    char signature_text[129];
+    hex(signature, sizeof(signature), signature_text);
+    cJSON_DeleteItemFromObjectCaseSensitive(manifest, "signature");
+    cJSON_AddStringToObject(manifest, "signature", signature_text);
+}
+
+static cJSON *make_begin(void)
+{
+    cJSON *q = request("ota.begin");
+    cJSON *manifest = cJSON_AddObjectToObject(q, "manifest");
+    cJSON_AddStringToObject(q, "client_request_id", "client-1");
+    cJSON_AddNumberToObject(manifest, "schema", 2);
+    cJSON_AddNumberToObject(manifest, "config_schema", 1);
+    cJSON_AddNumberToObject(manifest, "ota_protocol", 2);
+    cJSON_AddNumberToObject(manifest, "size", sizeof(input_image));
+    cJSON_AddStringToObject(manifest, "product", "manapool");
+    cJSON_AddStringToObject(manifest, "board_id", "esp32s3-monitor");
+    cJSON_AddStringToObject(manifest, "target", "esp32s3");
+    cJSON_AddStringToObject(manifest, "baseline_id", AQM_OTA_BASELINE);
+    cJSON_AddStringToObject(manifest, "layout_id", AQM_OTA_LAYOUT);
+    cJSON_AddStringToObject(manifest, "resource_sha256", resource_hash);
+    cJSON_AddStringToObject(manifest, "version", "0.13.0");
+    cJSON_AddStringToObject(manifest, "sha256", whole_hash);
+    cJSON_AddStringToObject(manifest, "signature_algorithm", "ecdsa-p256-sha256");
+    cJSON_AddStringToObject(manifest, "signing_key_sha256", publisher_key_sha256);
+    sign_manifest(manifest, test_signer);
+    return q;
+}
+static cJSON *make_desktop_begin(void)
+{
+    cJSON *q = make_begin();
+    cJSON_AddBoolToObject(q, "confirmation", true);
+    return q;
+}
+static cJSON *chunk(uint32_t offset,uint32_t length){cJSON *q=request("ota.write");uint8_t digest[32];size_t written;char hash[65];char *data=malloc(length*2+1);psa_hash_compute(PSA_ALG_SHA_256,input_image+offset,length,digest,32,&written);hex(digest,32,hash);hex(input_image+offset,length,data);cJSON_AddNumberToObject(q,"offset",offset);cJSON_AddNumberToObject(q,"length",length);cJSON_AddStringToObject(q,"sha256",hash);cJSON_AddStringToObject(q,"data",data);free(data);return q;}
+static void reset(void){if(reserved)cleanup();state=IDLE;session[0]=0;request_id[0]=0;pending=false;queued=-1;boot=&running;fail_begin=fail_write=fail_end=fail_activate=fail_pause=0;pending_verify=false;power_reserved=false;verified_length=sizeof(input_image);begin_calls=write_calls=end_calls=abort_calls=activate_calls=resume_calls=0;flash_used=0;rebooted=false;}
+static void start(void){assert(ota_service_open_window()==0);cJSON_Delete(dispatch(make_begin(),usb,NULL));assert(state==WAITING&&begin_calls==0);assert(ota_service_confirm()==0);step();assert(state==RECEIVING);}
+static void transfer(void){cJSON_Delete(dispatch(chunk(0,4096),usb,NULL));assert(pending&&committed==0);step();assert(committed==4096);cJSON_Delete(dispatch(chunk(4096,4096),usb,NULL));step();assert(committed==8192);}
+static void test_desktop_confirmation(ota_source_t source)
+{
+    reset();
+    assert(window_until == 0);
+    cJSON *q = make_begin();
+    cJSON_AddStringToObject(q, "confirmation", "true");
+    cJSON *r = dispatch(q, source, "PHYSICAL_WINDOW_REQUIRED");
+    cJSON_Delete(r);
+
+    queued = JOB_ABORT;
+    q = make_desktop_begin();
+    r = dispatch(q, source, "OTA_BUSY");
+    cJSON_Delete(r);
+    assert(state == IDLE && !reserved && !pending && !*session && begin_calls == 0);
+    queued = -1;
+
+    q = make_desktop_begin();
+    r = dispatch(q, source, NULL);
+    assert(state == PREPARING && reserved && pending && begin_calls == 0);
+    assert(watchdog_armed && (ui_events & UI_EVENT_DATA));
+    const char *reply_state = str(r, "state");
+    assert(strcmp(reply_state, "preparing") == 0);
+    cJSON_Delete(r);
+    esp_err_t confirm_result = ota_service_confirm();
+    assert(confirm_result == ESP_ERR_INVALID_STATE);
+    q = make_desktop_begin();
+    r = dispatch(q, source, NULL);
+    const char *reply_session = str(r, "session");
+    assert(strcmp(reply_session, session) == 0 && queued == JOB_PREPARE);
+    cJSON_Delete(r);
+    q = make_begin();
+    r = dispatch(q, source, "OTA_REQUEST_ID_CONFLICT");
+    cJSON_Delete(r);
+
+    step();
+    assert(state == RECEIVING && begin_calls == 1);
+    q = chunk(0, CHUNK);
+    r = dispatch(q, source, NULL);
+    cJSON_Delete(r);
+    step();
+    assert(committed == CHUNK && write_calls == 1);
+    q = chunk(CHUNK, CHUNK);
+    r = dispatch(q, source, NULL);
+    cJSON_Delete(r);
+    step();
+    q = request("ota.finalize");
+    r = dispatch(q, source, NULL);
+    cJSON_Delete(r);
+    step();
+    assert(state == READY && end_calls == 1);
+
+    q = request("ota.activate");
+    cJSON_AddBoolToObject(q, "confirmation", true);
+    r = dispatch(q, source, NULL);
+    cJSON_Delete(r);
+    step();
+    assert(rebooted && boot == &other && activate_calls == 1);
+}
+
+static void test_boot_health_report(void)
+{
+    cJSON *identity = cJSON_CreateObject();
+    ota_service_add_identity(identity);
+    const cJSON *capability = cJSON_GetObjectItemCaseSensitive(identity, "desktop_confirmation");
+    bool supported = cJSON_IsTrue(capability);
+    assert(supported);
+    const char *reported_state = str(identity, "boot_state");
+    assert(strcmp(reported_state, "local_check") == 0);
+    const cJSON *failed = cJSON_GetObjectItemCaseSensitive(identity, "boot_failed_checks");
+    bool has_array = cJSON_IsArray(failed);
+    int count = cJSON_GetArraySize(failed);
+    assert(has_array && count == 0);
+    cJSON_Delete(identity);
+
+    cJSON *q = make_desktop_begin();
+    cJSON *r = dispatch(q, usb, "LOCAL_SELF_TEST_REQUIRED");
+    cJSON_Delete(r);
+    esp_err_t result = ota_service_boot_check_report(OTA_BOOT_FONTS | OTA_BOOT_SETTINGS | OTA_BOOT_HEAP);
+    assert(result == ESP_ERR_INVALID_STATE && !local_healthy);
+    identity = cJSON_CreateObject();
+    ota_service_add_identity(identity);
+    reported_state = str(identity, "boot_state");
+    assert(strcmp(reported_state, "failed") == 0);
+    failed = cJSON_GetObjectItemCaseSensitive(identity, "boot_failed_checks");
+    count = cJSON_GetArraySize(failed);
+    assert(count == 3);
+    const cJSON *first = cJSON_GetArrayItem(failed, 0);
+    const cJSON *second = cJSON_GetArrayItem(failed, 1);
+    const cJSON *third = cJSON_GetArrayItem(failed, 2);
+    assert(strcmp(first->valuestring, "fonts") == 0);
+    assert(strcmp(second->valuestring, "settings") == 0);
+    assert(strcmp(third->valuestring, "heap") == 0);
+    cJSON_Delete(identity);
+
+    pending_verify = true;
+    fail_mark_valid = true;
+    result = ota_service_boot_check_report(0);
+    assert(result == ESP_FAIL && pending_verify && !local_healthy);
+    q = make_desktop_begin();
+    r = dispatch(q, usb, "LOCAL_SELF_TEST_REQUIRED");
+    cJSON_Delete(r);
+    fail_mark_valid = false;
+    result = ota_service_boot_check_report(0);
+    assert(result == ESP_OK && !pending_verify && local_healthy);
+    identity = cJSON_CreateObject();
+    ota_service_add_identity(identity);
+    reported_state = str(identity, "boot_state");
+    assert(strcmp(reported_state, "confirmed") == 0);
+    failed = cJSON_GetObjectItemCaseSensitive(identity, "boot_failed_checks");
+    count = cJSON_GetArraySize(failed);
+    assert(count == 0);
+    cJSON_Delete(identity);
+}
+
+static cJSON *make_stream_begin(uint32_t size)
+{
+    cJSON *q = make_desktop_begin();
+    cJSON *manifest = cJSON_GetObjectItemCaseSensitive(q, "manifest");
+    cJSON *size_item = cJSON_CreateNumber(size);
+    cJSON_ReplaceItemInObjectCaseSensitive(manifest, "size", size_item);
+    sign_manifest(manifest, test_signer);
+    cJSON_AddBoolToObject(q, "usb_stream", true);
+    return q;
+}
+
+static void start_stream(uint32_t size)
+{
+    cJSON *q = make_stream_begin(size);
+    cJSON *result = dispatch(q, usb, NULL);
+    const cJSON *window = cJSON_GetObjectItemCaseSensitive(result, "write_window");
+    assert(window->valueint == 1);
+    cJSON_Delete(result);
+    step();
+    assert(state == RECEIVING);
+}
+
+static void stream_frames(uint16_t index, uint16_t length, uint32_t generation)
+{
+    uint32_t offset = (uint32_t)index * CHUNK;
+    uint8_t frame_index = 0;
+    for (uint32_t sent = 0; sent < length; sent += USB_FRAME_PAYLOAD)
+    {
+        uint32_t remaining = length - sent;
+        uint8_t frame_length = remaining < USB_FRAME_PAYLOAD ? (uint8_t)remaining : USB_FRAME_PAYLOAD;
+        ota_service_usb_data(index, frame_index, input_image + offset + sent, frame_length, generation);
+        frame_index++;
+    }
+}
+
+static void run_delayed_write(void)
+{
+    delay_hook = NULL;
+    assert(pending && queued == JOB_WRITE && write_calls == 0 && committed == 0);
+    step();
+}
+
+static void test_usb_stream(void)
+{
+    const uint8_t known_crc_text[] = "123456789";
+    uint32_t crc = esp_rom_crc32_le(0, known_crc_text, sizeof(known_crc_text) - 1);
+    assert(crc == UINT32_C(0xcbf43926));
+    crc = esp_rom_crc32_le(0, input_image, CHUNK);
+    uint32_t generation = usb.generation;
+    uint16_t tail = 117;
+    uint32_t next_offset = UINT32_MAX;
+    uint32_t image_size = CHUNK + tail;
+    uint8_t digest[32];
+    size_t hash_length = 0;
+    char saved_hash[65];
+
+    reset();
+    cJSON *q = make_stream_begin(image_size);
+    cJSON *result = dispatch(q, wifi, "OTA_USB_STREAM_MODE");
+    cJSON_Delete(result);
+    memcpy(saved_hash, whole_hash, sizeof(saved_hash));
+    int hashed = psa_hash_compute(PSA_ALG_SHA_256, input_image, image_size, digest, sizeof(digest), &hash_length);
+    assert(hashed == PSA_SUCCESS && hash_length == sizeof(digest));
+    hex(digest, sizeof(digest), whole_hash);
+    start_stream(image_size);
+    memcpy(whole_hash, saved_hash, sizeof(whole_hash));
+    verified_length = image_size;
+    q = make_desktop_begin();
+    result = dispatch(q, usb, "OTA_REQUEST_ID_CONFLICT");
+    cJSON_Delete(result);
+    q = chunk(0, CHUNK);
+    result = dispatch(q, usb, "OTA_USB_STREAM_MODE");
+    cJSON_Delete(result);
+
+    bool opened = ota_service_usb_block_begin(session, 1, 0, CHUNK, crc, generation);
+    assert(!opened);
+    opened = ota_service_usb_block_begin("wrong-token", 0, 0, CHUNK, crc, generation);
+    assert(!opened);
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc, generation + 1);
+    assert(!opened);
+    fail_malloc = true;
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc, generation);
+    assert(!opened);
+    ota_usb_block_result_t block_result = ota_service_usb_block_end(session, 0, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_BUSY && write_calls == 0);
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc, generation);
+    assert(opened);
+    ota_service_usb_data(0, 0, input_image, USB_FRAME_PAYLOAD, generation + 1);
+    assert(usb_block_received == 0);
+    ota_service_usb_data(0, 1, input_image, USB_FRAME_PAYLOAD, generation);
+    block_result = ota_service_usb_block_end(session, 0, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_DATA && next_offset == 0 && write_calls == 0);
+
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc, generation);
+    assert(opened);
+    ota_service_usb_data(0, 0, input_image, USB_FRAME_PAYLOAD, generation);
+    q = request("ota.status");
+    result = dispatch(q, usb, NULL);
+    const cJSON *write_pending = cJSON_GetObjectItemCaseSensitive(result, "pending");
+    const cJSON *accepted_bytes = cJSON_GetObjectItemCaseSensitive(result, "accepted_bytes");
+    bool idle = cJSON_IsFalse(write_pending);
+    assert(idle && accepted_bytes->valueint == 0);
+    cJSON_Delete(result);
+    block_result = ota_service_usb_block_end(session, 0, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_DATA && next_offset == 0 && !usb_block.data && write_calls == 0);
+
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc ^ 1U, generation);
+    assert(opened);
+    stream_frames(0, CHUNK, generation);
+    block_result = ota_service_usb_block_end(session, 0, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_CRC && next_offset == 0 && write_calls == 0);
+
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc, generation);
+    assert(opened);
+    ota_service_usb_data(0, 0, input_image, USB_FRAME_PAYLOAD, generation);
+    opened = ota_service_usb_block_begin("wrong-token", 0, 0, CHUNK, crc, generation);
+    assert(!opened && !usb_block.data);
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc, generation);
+    assert(opened);
+    ota_service_usb_data(0, 0, input_image, USB_FRAME_PAYLOAD, generation);
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc, generation);
+    assert(opened && usb_block_received == 0);
+    stream_frames(0, CHUNK, generation);
+    ota_service_usb_data(0, 0, input_image, USB_FRAME_PAYLOAD, generation);
+    block_result = ota_service_usb_block_end(session, 0, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_DATA && next_offset == 0 && write_calls == 0);
+
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc, generation);
+    assert(opened);
+    stream_frames(0, CHUNK, generation);
+    delay_hook = run_delayed_write;
+    block_result = ota_service_usb_block_end(session, 0, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_OK && !pending && next_offset == CHUNK && write_calls == 1);
+
+    uint32_t tail_crc = esp_rom_crc32_le(0, input_image + CHUNK, tail);
+    opened = ota_service_usb_block_begin(session, 1, CHUNK, tail, tail_crc, generation);
+    assert(opened);
+    ota_service_usb_data(1, 0, input_image + CHUNK, USB_FRAME_PAYLOAD, generation);
+    block_result = ota_service_usb_block_end(session, 0, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_OK && next_offset == CHUNK && write_calls == 1);
+    assert(usb_block.data && usb_block_received == USB_FRAME_PAYLOAD);
+    block_result = ota_service_usb_block_end(session, 1, generation + 1, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_SESSION && usb_block_received == USB_FRAME_PAYLOAD);
+    ota_service_usb_data(1, 1, input_image + CHUNK + USB_FRAME_PAYLOAD, USB_FRAME_PAYLOAD, generation);
+    ota_service_usb_data(1, 2, input_image + CHUNK + 2 * USB_FRAME_PAYLOAD, 5, generation);
+    block_result = ota_service_usb_block_end("wrong-token", 1, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_SESSION && !usb_block.data && write_calls == 1);
+    block_result = ota_service_usb_block_end(session, 1, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_DATA && write_calls == 1);
+
+    opened = ota_service_usb_block_begin(session, 1, CHUNK, tail, tail_crc, generation);
+    assert(opened);
+    stream_frames(1, tail, generation);
+    block_result = ota_service_usb_block_end(session, 0, generation, false, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_MALFORMED_END && !usb_block.data && write_calls == 1);
+
+    opened = ota_service_usb_block_begin(session, 1, CHUNK, tail, tail_crc, generation);
+    assert(opened);
+    stream_frames(1, tail, generation);
+    block_result = ota_service_usb_block_end(session, 2, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_INVALID && !usb_block.data && write_calls == 1);
+
+    opened = ota_service_usb_block_begin(session, 1, CHUNK, tail, tail_crc, generation);
+    assert(opened);
+    stream_frames(1, tail, generation);
+    ota_service_usb_invalidate(generation + 1);
+    assert(usb_block.data && usb_block_received == tail);
+    ota_service_usb_invalidate(generation);
+    block_result = ota_service_usb_block_end(session, 1, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_DATA && write_calls == 1);
+
+    opened = ota_service_usb_block_begin(session, 1, CHUNK, tail, tail_crc, generation);
+    assert(opened);
+    ota_service_usb_data(1, 0, input_image + CHUNK, USB_FRAME_PAYLOAD, generation);
+    block_result = ota_service_usb_block_end(session, 0, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_OK && next_offset == CHUNK && write_calls == 1);
+    ota_service_usb_data(1, 1, input_image + CHUNK + USB_FRAME_PAYLOAD, USB_FRAME_PAYLOAD, generation);
+    ota_service_usb_data(1, 2, input_image + CHUNK + 2 * USB_FRAME_PAYLOAD, 5, generation);
+    block_result = ota_service_usb_block_end(session, 1, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_TIMEOUT && pending && next_offset == CHUNK && write_calls == 1);
+    step();
+    block_result = ota_service_usb_block_end(session, 1, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_OK && !pending && next_offset == image_size && write_calls == 2);
+    block_result = ota_service_usb_block_end(session, 0, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_OK && next_offset == CHUNK && write_calls == 2);
+    int difference = memcmp(flash_image, input_image, image_size);
+    assert(difference == 0);
+    q = request("ota.finalize");
+    result = dispatch(q, usb, NULL);
+    cJSON_Delete(result);
+    step();
+    assert(state == READY && end_calls == 1);
+
+    reset();
+    start_stream(CHUNK);
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc, generation);
+    assert(opened);
+    ota_service_usb_data(0, 0, input_image, USB_FRAME_PAYLOAD, generation);
+    ota_service_cancel_local();
+    step();
+    assert(state == ABORTED && !reserved && !usb_block.data && write_calls == 0);
+
+    reset();
+    start_stream(CHUNK);
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc, generation);
+    assert(opened);
+    stream_frames(0, CHUNK, generation);
+    fail_write = 1;
+    delay_hook = run_delayed_write;
+    block_result = ota_service_usb_block_end(session, 0, generation, true, &next_offset);
+    assert(block_result == OTA_USB_BLOCK_FLASH && !pending && next_offset == 0 && state == FAILED && write_calls == 1);
+
+    reset();
+    start_stream(CHUNK);
+    opened = ota_service_usb_block_begin(session, 0, 0, CHUNK, crc, generation);
+    assert(opened);
+    ota_service_usb_disconnected(generation + 1);
+    assert(!usb_disconnected && usb_block.data);
+    ota_service_usb_disconnected(generation);
+    assert(usb_disconnected && !usb_block.data);
+    empty_returns = 1;
+    step();
+    assert(state == ABORTED && !reserved && !live_handle && write_calls == 0);
+    puts("OTA USB stream PASS: ownership, rejected END and replay, frame order and size, CRC, retries, durable result, finalization, cancellation, disconnect and flash faults.");
+}
+
+static cJSON *lan_test_block(const char *token, const uint8_t *image, uint32_t offset,
+                             size_t length, bool corrupt, bool consumed, const char *expected)
+{
+    uint8_t *data = malloc(length);
+    assert(data);
+    memcpy(data, image + offset, length);
+    uint32_t crc = esp_rom_crc32_le(0, data, (uint32_t)length);
+    if (corrupt)
+    {
+        crc ^= 1;
+    }
+    const char *error = NULL;
+    cJSON *result = ota_service_lan_block(token, offset, crc, &data, length, &error);
+    assert((data == NULL) == consumed);
+    free(data);
+    if (expected)
+    {
+        assert(error && !result);
+        int difference = strcmp(error, expected);
+        assert(difference == 0);
+    }
+    else
+    {
+        assert(!error && result);
+    }
+    return result;
+}
+
+static unsigned reply_allocations;
+
+static void *fail_one_reply_field(size_t size)
+{
+    ++reply_allocations;
+    if (reply_allocations == 2)
+    {
+        return NULL;
+    }
+    void *memory = malloc(size);
+    return memory;
+}
+
+static void test_lan_binary(void)
+{
+    reset();
+    static uint8_t image[2 * AQM_OTA_LAN_BLOCK_SIZE + 37];
+    memset(image, 0x35, sizeof(image));
+    memcpy(image, input_image, sizeof(input_image));
+    uint8_t digest[32];
+    size_t hash_length = 0;
+    int hashed = psa_hash_compute(PSA_ALG_SHA_256, image, sizeof(image), digest, sizeof(digest), &hash_length);
+    assert(hashed == 0 && hash_length == sizeof(digest));
+    char image_hash[65];
+    hex(digest, sizeof(digest), image_hash);
+    verified_length = sizeof(image);
+
+    cJSON *q = make_desktop_begin();
+    cJSON *m = cJSON_GetObjectItemCaseSensitive(q, "manifest");
+    cJSON *image_size = cJSON_CreateNumber(sizeof(image));
+    cJSON *image_digest = cJSON_CreateString(image_hash);
+    cJSON_ReplaceItemInObjectCaseSensitive(m, "size", image_size);
+    cJSON_ReplaceItemInObjectCaseSensitive(m, "sha256", image_digest);
+    sign_manifest(m, test_signer);
+    cJSON_AddBoolToObject(q, "lan_binary", true);
+    cJSON *copy = cJSON_Duplicate(q, true);
+    cJSON *reply = dispatch(copy, usb, "OTA_LAN_BINARY_MODE");
+    cJSON_Delete(reply);
+    copy = cJSON_Duplicate(q, true);
+    reply = dispatch(copy, wifi, NULL);
+    const cJSON *chunk_size = cJSON_GetObjectItemCaseSensitive(reply, "chunk_size");
+    assert(chunk_size->valueint == AQM_OTA_LAN_BLOCK_SIZE);
+    cJSON_Delete(reply);
+    reply = dispatch(q, wifi, NULL);
+    cJSON_Delete(reply);
+    step();
+    assert(state == RECEIVING && begin_calls == 1);
+
+    reply = dispatch(make_desktop_begin(), wifi, "OTA_REQUEST_ID_CONFLICT");
+    cJSON_Delete(reply);
+    q = chunk(0, 4096);
+    reply = dispatch(q, wifi, "OTA_LAN_BINARY_MODE");
+    cJSON_Delete(reply);
+    reply = lan_test_block("wrong-token", image, 0, AQM_OTA_LAN_BLOCK_SIZE, false, false, "OTA_SESSION_OR_SOURCE");
+    cJSON_Delete(reply);
+    reply = lan_test_block(session, image, 0, 4096, false, false, "CHUNK_OFFSET_OR_LENGTH");
+    cJSON_Delete(reply);
+    reply = lan_test_block(session, image, AQM_OTA_LAN_BLOCK_SIZE, AQM_OTA_LAN_BLOCK_SIZE, false, false, "CHUNK_OFFSET_OR_LENGTH");
+    cJSON_Delete(reply);
+    reply = lan_test_block(session, image, 0, AQM_OTA_LAN_BLOCK_SIZE, true, false, "CHUNK_CRC32_MISMATCH");
+    cJSON_Delete(reply);
+
+    int64_t first_accepted_at = fake_time;
+    uint8_t *first = malloc(AQM_OTA_LAN_BLOCK_SIZE);
+    assert(first);
+    memcpy(first, image, AQM_OTA_LAN_BLOCK_SIZE);
+    uint32_t first_crc = esp_rom_crc32_le(0, first, AQM_OTA_LAN_BLOCK_SIZE);
+    const char *error = NULL;
+    cJSON_Hooks reply_memory = {.malloc_fn = fail_one_reply_field, .free_fn = free};
+    reply_allocations = 0;
+    cJSON_InitHooks(&reply_memory);
+    reply = ota_service_lan_block(session, 0, first_crc, &first, AQM_OTA_LAN_BLOCK_SIZE, &error);
+    cJSON_InitHooks(NULL);
+    assert(!reply && !error && !first);
+    reply = lan_test_block(session, image, 0, AQM_OTA_LAN_BLOCK_SIZE, false, false, NULL);
+    const cJSON *completed = cJSON_GetObjectItemCaseSensitive(reply, "completed_blocks");
+    assert(!completed);
+    cJSON_Delete(reply);
+    fake_time += 500;
+    int64_t second_accepted_at = fake_time;
+    reply = lan_test_block(session, image, AQM_OTA_LAN_BLOCK_SIZE, AQM_OTA_LAN_BLOCK_SIZE, false, true, NULL);
+    const cJSON *accepted = cJSON_GetObjectItemCaseSensitive(reply, "accepted_bytes");
+    assert(accepted->valueint == 2 * AQM_OTA_LAN_BLOCK_SIZE && committed == 0);
+    cJSON_Delete(reply);
+    reply = lan_test_block(session, image, 2 * AQM_OTA_LAN_BLOCK_SIZE, 37, false, false, "OTA_BUSY_OR_STATE");
+    cJSON_Delete(reply);
+    fake_time += 300;
+    fake_flash_us = 2200;
+    fake_hash_us = 20;
+    int64_t first_write_at = fake_time;
+    step();
+    assert(committed == 2 * AQM_OTA_LAN_BLOCK_SIZE && write_calls == 2);
+    reply = lan_test_block(session, image, AQM_OTA_LAN_BLOCK_SIZE, AQM_OTA_LAN_BLOCK_SIZE, false, false, NULL);
+    completed = cJSON_GetObjectItemCaseSensitive(reply, "completed_blocks");
+    int count = cJSON_GetArraySize(completed);
+    assert(count == 2);
+    for (int i = 0; i < count; ++i)
+    {
+        const cJSON *item = cJSON_GetArrayItem(completed, i);
+        const cJSON *offset = cJSON_GetObjectItemCaseSensitive(item, "offset");
+        const cJSON *length = cJSON_GetObjectItemCaseSensitive(item, "length");
+        const cJSON *wait = cJSON_GetObjectItemCaseSensitive(item, "wait_us");
+        const cJSON *flash = cJSON_GetObjectItemCaseSensitive(item, "flash_us");
+        const cJSON *hash = cJSON_GetObjectItemCaseSensitive(item, "hash_us");
+        int64_t expected_wait = i ? first_write_at + fake_flash_us + fake_hash_us - second_accepted_at :
+                                   first_write_at - first_accepted_at;
+        assert(offset && offset->valueint == i * AQM_OTA_LAN_BLOCK_SIZE);
+        assert(length && length->valueint == AQM_OTA_LAN_BLOCK_SIZE);
+        assert(wait && wait->valueint == expected_wait);
+        assert(flash && flash->valueint == fake_flash_us);
+        assert(hash && hash->valueint == fake_hash_us);
+    }
+    cJSON_Delete(reply);
+    reply = lan_test_block(session, image, 2 * AQM_OTA_LAN_BLOCK_SIZE, 37, false, true, NULL);
+    cJSON_Delete(reply);
+    step();
+    assert(committed == sizeof(image) && write_calls == 3);
+    q = request("ota.status");
+    reply = dispatch(q, wifi, NULL);
+    completed = cJSON_GetObjectItemCaseSensitive(reply, "completed_blocks");
+    count = cJSON_GetArraySize(completed);
+    assert(count == 2);
+    const cJSON *tail = cJSON_GetArrayItem(completed, 1);
+    const cJSON *tail_offset = cJSON_GetObjectItemCaseSensitive(tail, "offset");
+    const cJSON *tail_length = cJSON_GetObjectItemCaseSensitive(tail, "length");
+    assert(tail_offset && tail_offset->valueint == 2 * AQM_OTA_LAN_BLOCK_SIZE);
+    assert(tail_length && tail_length->valueint == 37);
+    cJSON_Delete(reply);
+    fake_flash_us = 0;
+    fake_hash_us = 0;
+    int difference = memcmp(flash_image, image, sizeof(image));
+    assert(difference == 0);
+    q = request("ota.finalize");
+    reply = dispatch(q, wifi, NULL);
+    cJSON_Delete(reply);
+    step();
+    assert(state == READY && end_calls == 1 && write_calls == 3);
+    puts("OTA LAN binary PASS: CRC32, source and mode, two-block queue, duplicate handling, timing, short tail and image verification.");
+}
+
+static void test_rejected_signatures(void)
+{
+    reset();
+    cJSON *q = make_desktop_begin();
+    cJSON *reply = dispatch(q, usb, "OTA_SIGNING_KEY_UNCONFIGURED");
+    cJSON_Delete(reply);
+    assert(!reserved && !*session && queued == -1 && begin_calls == 0 && boot == &running);
+
+    uint8_t key[65];
+    export_test_public_key(test_signer, key);
+    char public_key[131];
+    hex(key, sizeof(key), public_key);
+    init_publisher_key(public_key);
+    assert(publisher_key && *publisher_key_sha256);
+
+    q = make_desktop_begin();
+    cJSON *manifest = cJSON_GetObjectItemCaseSensitive(q, "manifest");
+    cJSON_DeleteItemFromObjectCaseSensitive(manifest, "signature");
+    reply = dispatch(q, usb, "SIGNED_RELEASE_REQUIRED");
+    cJSON_Delete(reply);
+
+    q = make_desktop_begin();
+    manifest = cJSON_GetObjectItemCaseSensitive(q, "manifest");
+    cJSON *old_algorithm = cJSON_CreateString("unsigned-development");
+    cJSON_ReplaceItemInObjectCaseSensitive(manifest, "signature_algorithm", old_algorithm);
+    reply = dispatch(q, wifi, "SIGNED_RELEASE_REQUIRED");
+    cJSON_Delete(reply);
+
+    q = make_desktop_begin();
+    manifest = cJSON_GetObjectItemCaseSensitive(q, "manifest");
+    cJSON_DeleteItemFromObjectCaseSensitive(manifest, "signing_key_sha256");
+    reply = dispatch(q, wifi, "OTA_SIGNING_KEY_MISMATCH");
+    cJSON_Delete(reply);
+
+    q = make_desktop_begin();
+    manifest = cJSON_GetObjectItemCaseSensitive(q, "manifest");
+    BCRYPT_KEY_HANDLE other_key = create_test_signer();
+    sign_manifest(manifest, other_key);
+    reply = dispatch(q, wifi, "OTA_SIGNATURE_INVALID");
+    cJSON_Delete(reply);
+    BCryptDestroyKey(other_key);
+
+    q = make_desktop_begin();
+    manifest = cJSON_GetObjectItemCaseSensitive(q, "manifest");
+    cJSON *signature = cJSON_GetObjectItemCaseSensitive(manifest, "signature");
+    signature->valuestring[0] = signature->valuestring[0] == '0' ? '1' : '0';
+    reply = dispatch(q, usb, "OTA_SIGNATURE_INVALID");
+    cJSON_Delete(reply);
+
+    q = make_desktop_begin();
+    manifest = cJSON_GetObjectItemCaseSensitive(q, "manifest");
+    cJSON *version = cJSON_CreateString("0.13.1");
+    cJSON_ReplaceItemInObjectCaseSensitive(manifest, "version", version);
+    reply = dispatch(q, usb, "OTA_SIGNATURE_INVALID");
+    cJSON_Delete(reply);
+    assert(!reserved && !*session && queued == -1 && begin_calls == 0 && write_calls == 0 &&
+           activate_calls == 0 && boot == &running);
+
+    q = make_desktop_begin();
+    reply = dispatch(q, wifi, NULL);
+    cJSON_Delete(reply);
+    step();
+    assert(begin_calls == 1 && queued == -1);
+    q = make_desktop_begin();
+    manifest = cJSON_GetObjectItemCaseSensitive(q, "manifest");
+    cJSON_DeleteItemFromObjectCaseSensitive(manifest, "signature");
+    reply = dispatch(q, wifi, "SIGNED_RELEASE_REQUIRED");
+    cJSON_Delete(reply);
+    assert(begin_calls == 1 && queued == -1 && !activate_calls && boot == &running);
+    reset();
+
+    q = make_desktop_begin();
+    reply = dispatch(q, usb, NULL);
+    cJSON_Delete(reply);
+    step();
+    input_image[CHUNK + 17] ^= 1;
+    transfer();
+    input_image[CHUNK + 17] ^= 1;
+    q = request("ota.finalize");
+    reply = dispatch(q, usb, NULL);
+    cJSON_Delete(reply);
+    step();
+    assert(state == FAILED && strcmp(failure, "IMAGE_SHA256_MISMATCH") == 0 &&
+           end_calls == 0 && activate_calls == 0 && boot == &running);
+    reset();
+    puts("OTA signature PASS: absent trust key, unsigned, wrong key, changed signature, metadata and image.");
+}
+
+int main(void){
+    memset(input_image,0x5a,sizeof(input_image));esp_image_header_t *h=(void *)input_image;h->magic=0xe9;h->chip_id=9;esp_app_desc_t *d=(void *)(input_image+sizeof(*h)+sizeof(esp_image_segment_header_t));*d=description;uint8_t digest[32];size_t written;psa_hash_compute(PSA_ALG_SHA_256,input_image,sizeof(input_image),digest,32,&written);hex(digest,32,whole_hash);
+    NTSTATUS signing_status = BCryptOpenAlgorithmProvider(&test_signing_provider, BCRYPT_ECDSA_P256_ALGORITHM,
+                                                            NULL, 0);
+    assert(signing_status == 0);
+    test_signer = create_test_signer();
+    assert(ota_service_init(resource_hash,pause_fake,resume_fake,random_fake)==0);
+    test_boot_health_report();
+    assert(ota_service_boot_check(true)==0);
+    test_rejected_signatures();
+    test_desktop_confirmation(usb);
+    test_desktop_confirmation(wifi);
+    test_usb_stream();
+    test_lan_binary();
+    reset();
+    cJSON_Delete(dispatch(make_begin(),usb,"PHYSICAL_WINDOW_REQUIRED"));
+    reset();start();cJSON_Delete(dispatch(make_begin(),usb,NULL));assert(begin_calls==1);
+    cJSON *q=make_begin();cJSON_ReplaceItemInObject(cJSON_GetObjectItem(q,"manifest"),"size",cJSON_CreateNumber(9000));cJSON_Delete(dispatch(q,usb,"OTA_REQUEST_ID_CONFLICT"));
+    cJSON_Delete(dispatch(request("ota.status"),wifi,"OTA_SESSION_OR_SOURCE"));
+    ota_source_t reconnected={true,8};cJSON_Delete(dispatch(request("ota.status"),reconnected,NULL));
+    cJSON_Delete(dispatch(chunk(0,4096),reconnected,"OTA_SESSION_OR_SOURCE"));
+    cJSON_Delete(dispatch(request("ota.abort"),reconnected,"OTA_SESSION_OR_SOURCE"));
+    cJSON_Delete(dispatch(request("ota.finalize"),reconnected,"OTA_SESSION_OR_SOURCE"));
+    cJSON_Delete(dispatch(request("ota.activate"),reconnected,"OTA_SESSION_OR_SOURCE"));
+    q=request("ota.status");cJSON_ReplaceItemInObject(q,"session",cJSON_CreateString("other-session"));cJSON_Delete(dispatch(q,reconnected,"OTA_SESSION_OR_SOURCE"));
+    q=cJSON_CreateObject();ota_service_add_identity(q);assert(cJSON_IsTrue(cJSON_GetObjectItem(q,"busy")));assert(!strcmp(str(q,"state"),"receiving"));cJSON_Delete(q);
+    q=make_begin();cJSON_ReplaceItemInObject(q,"client_request_id",cJSON_CreateString("another-client"));cJSON_Delete(dispatch(q,usb,"OTA_BUSY"));
+    cJSON_Delete(dispatch(request("ota.finalize"),usb,"OTA_INCOMPLETE_OR_BUSY"));
+    cJSON_Delete(dispatch(chunk(4096,4096),usb,"CHUNK_OFFSET_OR_LENGTH"));
+    q=chunk(0,4096);cJSON_ReplaceItemInObject(q,"offset",cJSON_CreateNumber(0.5));cJSON_Delete(dispatch(q,usb,"CHUNK_FORMAT"));
+    q=chunk(0,4096);cJSON_ReplaceItemInObject(q,"offset",cJSON_CreateNumber(-1));cJSON_Delete(dispatch(q,usb,"CHUNK_FORMAT"));
+    q=chunk(0,4096);cJSON_ReplaceItemInObject(q,"offset",cJSON_CreateNumber(4294967296.0));cJSON_Delete(dispatch(q,usb,"CHUNK_FORMAT"));
+    q=chunk(0,4096);cJSON_ReplaceItemInObject(q,"data",cJSON_CreateString("zz"));cJSON_Delete(dispatch(q,usb,"CHUNK_FORMAT"));
+    cJSON_Delete(dispatch(chunk(0,4096),usb,NULL));cJSON_Delete(dispatch(chunk(0,4096),usb,NULL));assert(committed==0);
+    q=chunk(0,4096);cJSON_GetObjectItem(q,"data")->valuestring[200]='g';cJSON_Delete(dispatch(q,usb,"CHUNK_HEX"));
+    q=chunk(0,4096);char *data=cJSON_GetObjectItem(q,"data")->valuestring;data[200]=data[200]=='0'?'1':'0';cJSON_Delete(dispatch(q,usb,"CHUNK_SHA256_MISMATCH"));assert(write_calls==0);
+    q=chunk(0,4096);cJSON_ReplaceItemInObject(q,"sha256",cJSON_CreateString(resource_hash));cJSON_Delete(dispatch(q,usb,"CHUNK_OFFSET_OR_LENGTH"));
+    q=dispatch(chunk(4096,4096),usb,NULL);
+    assert(cJSON_GetObjectItem(q,"accepted_bytes")->valueint==8192&&cJSON_GetObjectItem(q,"next_offset")->valueint==0);
+    cJSON_Delete(q);
+    cJSON_Delete(dispatch(chunk(4096,4096),usb,NULL));
+    cJSON_Delete(dispatch(request("ota.finalize"),usb,"OTA_INCOMPLETE_OR_BUSY"));
+    assert(write_calls==0);
+    step();
+    assert(write_calls==2&&committed==8192&&memcmp(flash_image,input_image,8192)==0);
+    cJSON_Delete(dispatch(request("ota.finalize"),usb,NULL));assert(state==VERIFYING);cJSON_Delete(dispatch(request("ota.abort"),usb,"OTA_CANNOT_CANCEL"));step();assert(state==READY&&end_calls==1&&!live_handle);
+    cJSON_Delete(dispatch(request("ota.finalize"),usb,NULL));assert(end_calls==1);
+    cJSON_Delete(dispatch(request("ota.activate"),usb,"OTA_READY_CONFIRMATION_REQUIRED"));q=request("ota.activate");cJSON_AddBoolToObject(q,"confirmation",true);cJSON_Delete(dispatch(q,usb,NULL));step();assert(rebooted&&boot==&other&&activate_calls==1);
+    reset();fail_begin=1;assert(ota_service_open_window()==0);cJSON_Delete(dispatch(make_begin(),usb,NULL));assert(ota_service_confirm()==0);step();assert(state==FAILED&&!reserved&&!live_handle&&resume_calls==1&&boot==&running);
+    reset();fail_pause=1;assert(ota_service_open_window()==0);cJSON_Delete(dispatch(make_begin(),usb,NULL));assert(ota_service_confirm()==0);step();assert(state==FAILED&&begin_calls==0);
+    assert(!reserved && !paused && !live_handle);
+    q = request("ota.status");
+    cJSON *status_reply = dispatch(q, usb, NULL);
+    const char *reported = str(status_reply, "error");
+    assert(strcmp(reported, "QUIESCE_CONFIG:INJECTED") == 0);
+    cJSON_Delete(status_reply);
+    /* Reconfirm on the same live USB connection without resetting the service. */
+    fail_pause = 0;
+    q = make_desktop_begin();
+    cJSON_ReplaceItemInObject(q, "client_request_id", cJSON_CreateString("client-retry"));
+    cJSON *retry = dispatch(q, usb, NULL);
+    cJSON_Delete(retry);
+    step();
+    assert(state == RECEIVING && begin_calls == 1);
+    transfer();
+    q = request("ota.finalize");
+    retry = dispatch(q, usb, NULL);
+    cJSON_Delete(retry);
+    step();
+    assert(state == READY);
+    q = request("ota.activate");
+    cJSON_AddBoolToObject(q, "confirmation", true);
+    retry = dispatch(q, usb, NULL);
+    cJSON_Delete(retry);
+    step();
+    assert(rebooted && boot == &other);
+    reset();start();fail_malloc=true;cJSON_Delete(dispatch(chunk(0,4096),usb,"OTA_NO_MEMORY"));assert(!pending&&committed==0);fail_write=1;cJSON_Delete(dispatch(chunk(0,4096),usb,NULL));cJSON_Delete(dispatch(chunk(4096,4096),usb,NULL));step();assert(state==FAILED&&abort_calls==1&&committed==0&&boot==&running&&!block.data&&!queued_block.data&&write_calls==1);
+    reset();start();transfer();verified_length--;cJSON_Delete(dispatch(request("ota.finalize"),usb,NULL));step();assert(state==FAILED&&abort_calls==0&&end_calls==1&&boot==&running);
+    reset();start();transfer();fail_end=1;cJSON_Delete(dispatch(request("ota.finalize"),usb,NULL));step();assert(state==FAILED&&end_calls==1&&abort_calls==0&&!live_handle);
+    reset();start();transfer();strcpy(expected_hash,resource_hash);cJSON_Delete(dispatch(request("ota.finalize"),usb,NULL));step();assert(state==FAILED&&abort_calls==1&&end_calls==0&&boot==&running);
+    reset();start();transfer();cJSON_Delete(dispatch(request("ota.finalize"),usb,NULL));step();fail_activate=1;q=request("ota.activate");cJSON_AddBoolToObject(q,"confirmation",true);cJSON_Delete(dispatch(q,usb,NULL));step();assert(state==FAILED&&boot==&running&&resume_calls==1);
+    reset();start();cJSON_Delete(dispatch(request("ota.abort"),usb,NULL));step();assert(state==ABORTED&&abort_calls==1&&!reserved);cJSON_Delete(dispatch(request("ota.abort"),usb,NULL));
+    reset();start();fake_time+=TIMEOUT_US+1;empty_returns=1;step();assert(state==ABORTED&&!reserved&&abort_calls==1);
+    q=dispatch(request("ota.status"),reconnected,NULL);assert(!strcmp(str(q,"state"),"aborted"));cJSON_Delete(q);
+    q=cJSON_CreateObject();ota_service_add_identity(q);assert(cJSON_IsFalse(cJSON_GetObjectItem(q,"busy")));assert(cJSON_IsFalse(cJSON_GetObjectItem(q,"pending")));assert(!strcmp(str(q,"state"),"aborted"));cJSON_Delete(q);
+    reset();assert(ota_service_power_acquire());assert(ota_service_open_window()==0);cJSON_Delete(dispatch(make_begin(),usb,"OTA_BUSY"));ota_service_power_release();
+    reset();pending_verify=true;assert(ota_service_open_window()==0);cJSON_Delete(dispatch(make_begin(),usb,"IMAGE_SIZE_OR_PENDING_VERIFY"));
+    reset();start();cJSON_Delete(dispatch(chunk(0,4096),usb,NULL));fake_time+=TIMEOUT_US+1;if(!setjmp(yield_worker))watchdog(NULL);assert(rebooted&&boot==&running);
+    psa_destroy_key(publisher_key);
+    BCryptDestroyKey(test_signer);
+    BCryptCloseAlgorithmProvider(test_signing_provider, 0);
+    puts("OTA real-service fake-flash tests PASS: desktop and legacy confirmation, boot health, ownership, retries, strict blocks, allocation, barriers, write/end/activation faults, exact image size, cancellation, timeout, power/pending exclusion.");return 0;
+}

@@ -1,0 +1,574 @@
+#define _CRT_SECURE_NO_WARNINGS
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <setjmp.h>
+#include <windows.h>
+#include <crtdbg.h>
+#include "network_policy.h"
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_STATE -2
+#define ESP_ERR_NOT_FOUND -3
+#define ESP_ERR_INVALID_ARG -4
+#define ESP_ERR_TIMEOUT -5
+#define ESP_ERR_NO_MEM -6
+#define ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED -8
+#define ESP_ERR_WIFI_NOT_CONNECT -7
+#define NETWORK_SCAN_MAX 12
+static bool ota_in_progress;
+static bool ota_service_busy(void){return ota_in_progress;}
+static bool ota_service_network_acquire(void){return true;}
+static void ota_service_network_release(void){}
+enum { UI_EVENT_DATA = 1u << 1 };
+static unsigned data_events;
+static void ui_events_post(unsigned flags)
+{
+    assert(flags == UI_EVENT_DATA);
+    data_events++;
+}
+/* INSERT_NETWORK_TYPES */
+/* INSERT_NETWORK_API */
+typedef void *QueueHandle_t;typedef void *SemaphoreHandle_t;typedef int portMUX_TYPE;typedef void *esp_event_base_t;typedef int esp_netif_t;
+typedef int BaseType_t;
+typedef uint32_t TickType_t;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(x) ((void)0)
+#define portEXIT_CRITICAL(x) ((void)0)
+#define pdTRUE 1
+#define pdPASS 1
+#define pdMS_TO_TICKS(x) (x)
+#define portMAX_DELAY UINT32_MAX
+#define WIFI_EVENT ((void*)1)
+#define IP_EVENT ((void*)2)
+#define ESP_EVENT_ANY_ID -1
+#define WIFI_EVENT_STA_DISCONNECTED 1
+#define WIFI_EVENT_SCAN_DONE 2
+#define IP_EVENT_STA_GOT_IP 3
+#define WIFI_STORAGE_RAM 1
+#define WIFI_MODE_STA 1
+#define WIFI_MODE_APSTA 3
+#define WIFI_IF_AP 1
+#define WIFI_IF_STA 0
+#define ESP_MAC_WIFI_SOFTAP 1
+#define WIFI_AUTH_WPA2_PSK 2
+#define WIFI_AUTH_OPEN 0
+#define WIFI_ALL_CHANNEL_SCAN 1
+#define WIFI_SCAN_TYPE_ACTIVE 1
+#define WIFI_BW20 1
+typedef int wifi_ps_type_t;
+#define WIFI_PS_NONE 0
+#define WIFI_PS_MIN_MODEM 1
+#define CONFIG_FREERTOS_USE_TICKLESS_IDLE 1
+#define SOC_WIFI_HW_TSF 1
+#define SOC_PM_SUPPORT_WIFI_WAKEUP 1
+static bool wifi_wake_enabled;
+static unsigned wifi_wake_pauses, wifi_wake_resumes;
+static esp_err_t esp_sleep_disable_wifi_wakeup(void)
+{
+    assert(wifi_wake_enabled);
+    wifi_wake_enabled = false;
+    wifi_wake_pauses++;
+    return ESP_OK;
+}
+static esp_err_t esp_sleep_enable_wifi_wakeup(void)
+{
+    assert(!wifi_wake_enabled);
+    wifi_wake_enabled = true;
+    wifi_wake_resumes++;
+    return ESP_OK;
+}
+static bool on_battery_standby;
+static bool fail_power_change, skip_query_ack, stale_query_ack;
+static int radio_power_mode;
+static bool board_online_standby(void)
+{
+    return on_battery_standby;
+}
+#define WIFI_REASON_AUTH_FAIL 202
+#define WIFI_REASON_HANDSHAKE_TIMEOUT 204
+#define WIFI_REASON_AUTH_EXPIRE 2
+#define WIFI_REASON_ASSOC_TOOMANY 5
+#define WIFI_REASON_ASSOC_NOT_AUTHED 9
+#define WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT 15
+#define WIFI_REASON_GROUP_CIPHER_INVALID 18
+#define WIFI_REASON_PAIRWISE_CIPHER_INVALID 19
+#define WIFI_REASON_AKMP_INVALID 20
+#define WIFI_REASON_802_1X_AUTH_FAILED 23
+#define WIFI_REASON_CIPHER_SUITE_REJECTED 24
+#define WIFI_REASON_TIMEOUT 39
+#define WIFI_REASON_BEACON_TIMEOUT 200
+#define WIFI_REASON_NO_AP_FOUND 201
+#define WIFI_REASON_ASSOC_FAIL 203
+#define WIFI_REASON_ASSOC_COMEBACK_TIME_TOO_LONG 208
+#define WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY 210
+#define WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD 211
+#define WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD 212
+#define ESP_IPADDR_TYPE_V4 0
+#define ESP_NETIF_OP_SET 0
+#define ESP_NETIF_DOMAIN_NAME_SERVER 0
+#define ESP_NETIF_DNS_MAIN 0
+typedef int esp_netif_dns_type_t;
+#define IPSTR "%u.%u.%u.%u"
+#define IP2STR(p) ((void)(p),192U),168U,1U,20U
+#define IP4_ADDR(p,a,b,c,d) ((p)->addr=(a)|((b)<<8)|((c)<<16)|((unsigned)(d)<<24))
+#define ESP_LOGE(...) ((void)0)
+static void discard_log(const char *tag, const char *format, ...) {(void)tag;(void)format;}
+#define ESP_LOGW(...) discard_log(__VA_ARGS__)
+#define ESP_LOGI(...) discard_log(__VA_ARGS__)
+#define ESP_LOG_INFO 3
+#define ESP_LOG_BUFFER_HEX_LEVEL(tag, bytes, length, level) ((void)(tag), (void)(bytes), (void)(length), (void)(level))
+#define WIFI_INIT_CONFIG_DEFAULT() {1}
+typedef struct {uint32_t addr;} ip4_t;
+typedef struct {ip4_t ip,gw,netmask;} esp_netif_ip_info_t;
+typedef struct {struct {int type;union {ip4_t ip4;} u_addr;} ip;} esp_netif_dns_info_t;
+typedef struct {int reason; uint8_t bssid[6]; int8_t rssi;} wifi_event_sta_disconnected_t;
+typedef struct {esp_netif_ip_info_t ip_info;} ip_event_got_ip_t;
+typedef struct {int nvs_enable;} wifi_init_config_t;
+typedef struct {struct {uint8_t ssid[32],password[64];int ssid_len,channel,max_connection,authmode;} ap;struct {uint8_t ssid[32],password[64];int scan_method;struct {int authmode;} threshold;struct {bool capable,required;} pmf_cfg;} sta;} wifi_config_t;
+typedef struct {bool show_hidden;int scan_type;} wifi_scan_config_t;
+typedef struct {uint8_t ssid[33];int rssi,authmode;} wifi_ap_record_t;
+static int scenario,phase,loops,queued,save_calls,load_calls,connect_calls,scan_stop_calls,wifi_mode;static bool fail_stop;static bool usb_busy,have_file;static network_credentials_t disk;static wifi_config_t wifi_config;static int64_t fake_us;static jmp_buf done;static char queue_bytes[1024];
+static int dhcp_step;
+static int64_t esp_timer_get_time(void){return fake_us;}
+static int nvs_flash_init(void){return 0;}
+static int esp_netif_init(void){return 0;}
+static int esp_event_loop_create_default(void){return 0;}
+static esp_netif_t *esp_netif_create_default_wifi_sta(void){return (esp_netif_t*)1;}
+static esp_netif_t *esp_netif_create_default_wifi_ap(void){return (esp_netif_t*)2;}
+static int esp_netif_dhcps_stop(void *p)
+{
+    assert(p == (void *)2 && dhcp_step == 0);
+    dhcp_step = 1;
+    return ESP_OK;
+}
+static int esp_netif_set_ip_info(void *p, void *data)
+{
+    const esp_netif_ip_info_t *ip = data;
+    assert(p == (void *)2 && dhcp_step == 1);
+    assert(ip->ip.addr == 0x0104A8C0U && ip->gw.addr == ip->ip.addr);
+    assert(ip->netmask.addr == 0x00FFFFFFU);
+    dhcp_step = 2;
+    return ESP_OK;
+}
+static int esp_netif_dhcps_option(void *p, int op, int opt, void *data, size_t size)
+{
+    assert(p == (void *)2 && dhcp_step == 2);
+    assert(op == ESP_NETIF_OP_SET && opt == ESP_NETIF_DOMAIN_NAME_SERVER);
+    assert(size == 1 && *(uint8_t *)data != 0);
+    dhcp_step = 3;
+    return ESP_OK;
+}
+static int esp_netif_set_dns_info(void *p, int op, void *data)
+{
+    const esp_netif_dns_info_t *dns = data;
+    assert(p == (void *)2 && dhcp_step == 3 && op == ESP_NETIF_DNS_MAIN);
+    assert(dns->ip.type == ESP_IPADDR_TYPE_V4);
+    assert(dns->ip.u_addr.ip4.addr == 0x0104A8C0U);
+    dhcp_step = 4;
+    return ESP_OK;
+}
+static int esp_netif_dhcps_start(void *p)
+{
+    assert(p == (void *)2 && dhcp_step == 4);
+    dhcp_step = 5;
+    return ESP_OK;
+}
+static int esp_netif_get_dns_info(void *p,int op,void *data){(void)p;(void)op;(void)data;return 0;}
+static int esp_wifi_init(wifi_init_config_t *config)
+{
+    assert(config->nvs_enable == 0);
+    wifi_wake_enabled = true;
+    return ESP_OK;
+}
+static int esp_wifi_set_storage(int storage){assert(storage==WIFI_STORAGE_RAM);return 0;}
+static int esp_event_handler_register(void *base,int id,void (*fn)(void*,void*,int32_t,void*),void *arg){return 0;}
+static int esp_wifi_set_mode(int mode){wifi_mode=mode;return 0;}
+static int esp_wifi_set_bandwidth(int mode,int bandwidth){assert(mode==WIFI_IF_STA&&bandwidth==WIFI_BW20);return 0;}
+static int esp_wifi_set_ps(int mode)
+{
+    if (fail_power_change)
+    {
+        return ESP_FAIL;
+    }
+    radio_power_mode = mode;
+    return ESP_OK;
+}
+static int esp_wifi_start(void)
+{
+    assert(wifi_wake_enabled);
+    return ESP_OK;
+}
+static int esp_wifi_stop(void){return fail_stop ? ESP_FAIL : ESP_OK;}
+static int esp_wifi_disconnect(void){return ESP_ERR_WIFI_NOT_CONNECT;}
+static int esp_wifi_connect(void);
+static int esp_wifi_set_config(int mode,wifi_config_t *c){if(mode==WIFI_IF_STA)wifi_config=*c;return 0;}
+static int esp_wifi_scan_stop(void){scan_stop_calls++;return 0;}
+static int esp_wifi_scan_start(wifi_scan_config_t *c,bool blocking){assert(!blocking);return 0;}
+static int esp_wifi_scan_get_ap_records(uint16_t *n,wifi_ap_record_t *r){
+ if(scenario==8&&*n){
+  strcpy((char *)r[0].ssid,"new-network");r[0].rssi=-42;r[0].authmode=WIFI_AUTH_WPA2_PSK;*n=1;
+ }else *n=0;
+ return 0;
+}
+static void esp_wifi_clear_ap_list(void){}
+static int esp_read_mac(uint8_t *mac, int kind)
+{
+    memset(mac, 0x12, 6);
+    if (scenario == 1)
+    {
+        mac[5] = 0;
+    }
+    return ESP_OK;
+}
+static void esp_fill_random(void *out, size_t n)
+{
+    memset(out, 0x7b, n);
+}
+static QueueHandle_t xQueueCreate(unsigned n,unsigned size){return (void*)1;}
+static SemaphoreHandle_t xSemaphoreCreateBinary(void)
+{
+    static uintptr_t handles = 1;
+    return (void *)++handles;
+}
+static int xQueueSend(void *q,const void *cmd,unsigned ticks);
+static int xQueueReceive(void *q,void *cmd,unsigned ticks);
+static int xSemaphoreTake(void *s,unsigned ticks);
+static BaseType_t xSemaphoreGive(void *semaphore)
+{
+    (void)semaphore;
+    return pdTRUE;
+}
+static void vQueueDelete(void *q){}
+static void vSemaphoreDelete(void *s){}
+static int xTaskCreate(void (*fn)(void*),const char *name,unsigned stack,void *arg,int priority,void *handle){return 1;}
+static const char *esp_err_to_name(int err){return "mock";}
+static int network_store_load_status(network_credentials_t *out, bool *confirmed_missing)
+{
+    load_calls++;
+    *confirmed_missing = false;
+    if (scenario == 3 && load_calls == 1)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!have_file)
+    {
+        *confirmed_missing = true;
+        return ESP_ERR_NOT_FOUND;
+    }
+    *out = disk;
+    return 0;
+}
+static int network_store_save(const network_credentials_t *in){save_calls++;if(usb_busy)return ESP_ERR_INVALID_STATE;disk=*in;have_file=true;return 0;}
+/* INSERT_NETWORK_SOURCE */
+static int xSemaphoreTake(void *semaphore, unsigned ticks)
+{
+    if (semaphore == s_query_power_ack)
+    {
+        assert(ticks > 0 && ticks <= 1000);
+        if (skip_query_ack)
+        {
+            fake_us += ticks * INT64_C(1000);
+            return 0;
+        }
+        if (stale_query_ack)
+        {
+            stale_query_ack = false;
+            assert(radio_power_mode == WIFI_PS_MIN_MODEM);
+            return pdTRUE;
+        }
+        network_status_t status = read_status();
+        update_station_power(&status, fake_us);
+    }
+    return pdTRUE;
+}
+int network_portal_start(void){return 0;}
+void network_portal_stop(void){}
+void network_portal_poll_dns(void){}
+static int esp_wifi_connect(void){
+ connect_calls++;
+ if ((scenario == 11 || scenario == 12) && connect_calls == 1)
+ {
+     ip_event_got_ip_t got_ip = {0};
+     wifi_event_sta_disconnected_t lost = {WIFI_REASON_BEACON_TIMEOUT};
+     if (scenario == 11)
+     {
+         event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &got_ip);
+         event_handler(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &lost);
+     }
+     else
+     {
+         event_handler(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &lost);
+         event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &got_ip);
+     }
+     return ESP_OK;
+ }
+ if(scenario==2)return 0;
+ if(scenario==6&&connect_calls<=4){wifi_event_sta_disconnected_t e={WIFI_REASON_AUTH_FAIL};event_handler(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&e);return 0;}
+ if((scenario==1||scenario==9)&&!strcmp((char*)wifi_config.sta.ssid,"bad-network")){wifi_event_sta_disconnected_t e={WIFI_REASON_AUTH_FAIL};event_handler(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&e);}
+ else {ip_event_got_ip_t e={0};event_handler(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&e);}return 0;
+}
+static bool wake_queued;
+static unsigned wake_count;
+static int xQueueSend(void *q,const void *cmd,unsigned ticks)
+{
+    const command_t *command = cmd;
+    if (command->kind == CMD_WAKE)
+    {
+        wake_queued = true;
+        wake_count++;
+        return pdTRUE;
+    }
+    if (queued)
+    {
+        return 0;
+    }
+    memcpy(queue_bytes, cmd, sizeof(command_t));
+    queued = 1;
+    return pdTRUE;
+}
+static int xQueueReceive(void *q,void *cmd,unsigned ticks){
+ fake_us+=500000;assert(++loops<160);network_snapshot_t s=network_snapshot();
+ network_credentials_t proposed={0};strcpy(proposed.ssid,scenario==1||scenario==9?"bad-network":"new-network");strcpy(proposed.password,"password123");
+ if (scenario == 11 || scenario == 12)
+ {
+     if (phase == 0)
+     {
+         assert(s.state == NET_UNCONFIGURED && network_offline_activation_available());
+         assert(network_start_setup() == ESP_OK);
+         phase++;
+     }
+     else if (phase == 1)
+     {
+         assert(s.state == NET_SETUP && s.portal_active);
+         assert(network_submit_credentials(&proposed) == ESP_OK);
+         phase++;
+     }
+     else if (scenario == 12)
+     {
+         assert(network_query_ready() && s.saved && connect_calls == 1 && save_calls == 1);
+         longjmp(done, 1);
+     }
+     else if (phase == 2)
+     {
+         assert(s.state == NET_CONNECTING && !network_query_ready() && !save_calls && s_retry_at);
+         phase++;
+     }
+     else if (s.state == NET_CONNECTED)
+     {
+         assert(network_query_ready() && s.saved && connect_calls == 2 && save_calls == 1);
+         longjmp(done, 1);
+     }
+ }
+ else if(scenario==8){
+  if(phase==0){
+   assert(s.state==NET_UNCONFIGURED&&wifi_mode==WIFI_MODE_STA);
+   assert(network_offline_activation_available());
+   assert(network_wired_scan()==ESP_OK&&network_snapshot().scan_state==NET_SCAN_QUEUED);
+   assert(network_wired_scan()==ESP_ERR_INVALID_STATE);phase++;
+  }else if(phase==1){
+   assert(s.scan_busy&&s.scan_state==NET_SCAN_SCANNING&&!s.portal_active);
+   event_handler(NULL,WIFI_EVENT,WIFI_EVENT_SCAN_DONE,NULL);phase++;
+  }else if(phase==2){
+   assert(s.scan_state==NET_SCAN_DONE&&!s.scan_busy&&s.scan_count==1);
+   assert(!strcmp(s.scan[0].ssid,proposed.ssid)&&s.scan[0].rssi==-42&&s.scan[0].secured);
+   usb_busy=true;
+   assert(network_wired_connect(&proposed)==ESP_OK&&network_snapshot().connect_pending);
+   assert(!network_offline_activation_available());
+   assert(network_wired_connect(&proposed)==ESP_ERR_INVALID_STATE);phase++;
+  }else if(phase==3){
+   assert(s.state==NET_CONNECTED&&s.ip[0]&&s.wired_candidate&&!s.saved&&!s.connect_pending);
+   assert(!network_offline_activation_available());
+   assert(!s.portal_active&&wifi_mode==WIFI_MODE_STA&&!have_file);
+   usb_busy=false;assert(network_wired_save()==ESP_OK);phase++;
+  }else if(phase==4){
+   assert(s.saved&&!s.wired_candidate&&have_file&&!strcmp(disk.ssid,proposed.ssid));
+   assert(network_start_setup()==ESP_OK);phase++;
+  }else{
+   assert(s.portal_active&&wifi_mode==WIFI_MODE_APSTA);
+   assert(network_wired_scan()==ESP_ERR_INVALID_STATE&&network_wired_connect(&proposed)==ESP_ERR_INVALID_STATE);
+   longjmp(done,1);
+  }
+ }else if(scenario==10){
+    if (phase == 0 && s.state == NET_CONNECTED)
+    {
+        on_battery_standby = true;
+        ++phase;
+    }
+    else if (phase == 1 && radio_power_mode == WIFI_PS_MIN_MODEM)
+    {
+        assert(s.state == NET_CONNECTED && s.ip[0] && connect_calls == 1);
+         assert(ticks == portMAX_DELAY);
+         unsigned prior = wake_count;
+         ip_event_got_ip_t event = {0};
+         event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &event);
+         event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &event);
+         assert(wake_count == prior + 1);
+         ++phase;
+     }
+     else if (phase == 2)
+     {
+         assert(ticks == portMAX_DELAY);
+         ota_in_progress = true;
+         network_power_policy_changed();
+         assert(wake_queued);
+         ++phase;
+     }
+     else if (phase == 3 && radio_power_mode == WIFI_PS_NONE)
+     {
+         assert(ticks == 100);
+         ota_in_progress = false;
+         network_power_policy_changed();
+         ++phase;
+     }
+     else if (phase == 4 && radio_power_mode == WIFI_PS_MIN_MODEM)
+     {
+        assert(ticks == portMAX_DELAY);
+        fail_power_change = true;
+        esp_err_t failed = network_query_power_acquire();
+        assert(failed == ESP_FAIL && !s_query_power_active);
+        assert(radio_power_mode == WIFI_PS_MIN_MODEM);
+        fail_power_change = false;
+        skip_query_ack = true;
+        esp_err_t timed_out = network_query_power_acquire();
+        assert(timed_out == ESP_ERR_TIMEOUT && !s_query_power_active);
+        skip_query_ack = false;
+        stale_query_ack = true;
+        esp_err_t granted = network_query_power_acquire();
+        assert(granted == ESP_OK && s_query_power_active && !stale_query_ack);
+        assert(radio_power_mode == WIFI_PS_NONE);
+        ++phase;
+    }
+    else if (phase == 5 && radio_power_mode == WIFI_PS_NONE)
+    {
+        assert(s_query_power_active);
+        network_query_power_release();
+        assert(!s_query_power_active);
+        ++phase;
+    }
+    else if (phase == 6 && radio_power_mode == WIFI_PS_MIN_MODEM)
+    {
+        on_battery_standby = false;
+        network_power_policy_changed();
+        ++phase;
+    }
+    else if (phase == 7 && radio_power_mode == WIFI_PS_NONE)
+    {
+        assert(s.state == NET_CONNECTED && connect_calls == 1);
+         assert(ticks == 30);
+        longjmp(done, 1);
+    }
+ }else if(scenario==9){
+  if(phase==0&&s.state==NET_CONNECTED){assert(s.saved);assert(network_wired_connect(&proposed)==ESP_OK);phase++;}
+  else if(phase==1&&s.state==NET_ERROR){
+   assert(s.wired_candidate&&save_calls==0&&!s.portal_active&&!strcmp(disk.ssid,"saved-network"));
+   assert(s.disconnect_reason==WIFI_REASON_AUTH_FAIL);
+   assert(network_wired_cancel()==ESP_OK);phase++;
+  }else if(phase==2&&s.state==NET_CONNECTED){
+   assert(s.saved&&!s.wired_candidate&&!s.portal_active&&!strcmp(s.ssid,"saved-network"));
+   assert(s.disconnect_reason==0);
+   longjmp(done,1);
+  }
+ }else if(scenario==4){
+  if(phase==0){network_start_setup();phase++;}
+  else if(phase==1){usb_busy=true;assert(network_submit_credentials(&proposed)==0);phase++;}
+  else if(phase==2){assert(s.state==NET_CONNECTED&&!s.saved);s_suspending=true;assert(post(CMD_SLEEP,NULL)==0);phase++;}
+  else if(phase==3){assert(s_sleep_result==ESP_ERR_INVALID_STATE&&!s_suspended&&s.portal_active);network_resume();phase++;}
+  else if(phase==4&&!s_suspending){assert(network_stop_setup()==0);phase++;}
+  else if(phase==5){assert(s.state==NET_UNCONFIGURED&&!s.portal_active&&!have_file);longjmp(done,1);}
+ }else if(scenario==5){
+  if(phase==0){network_start_setup();phase++;}
+  else if(phase==1){assert(network_scan()==0);phase++;}
+  else if(phase==2){assert(s.scan_busy);assert(network_submit_credentials(&proposed)==0);phase++;}
+  else {assert(s.state==NET_CONNECTED&&s.saved&&!s.scan_busy&&scan_stop_calls==1);longjmp(done,1);}
+ }else if(scenario==6){
+  if(s.state==NET_CONNECTED){assert(connect_calls==5&&save_calls==0&&s.saved);longjmp(done,1);}
+ }else if(scenario==7){
+  if(phase==0&&s.state==NET_CONNECTED){fail_stop=true;s_suspending=true;assert(post(CMD_SLEEP,NULL)==0);phase++;}
+  else if(phase==1){assert(s_sleep_result==ESP_FAIL&&!s_suspended&&wifi_wake_pauses==0);network_resume();phase++;}
+  else if(phase==2&&!s_suspending){assert(s.state==NET_CONNECTED&&s.ip[0]&&connect_calls==1);longjmp(done,1);}
+ }else if (scenario == 3)
+ {
+    assert(!network_offline_activation_available());
+    if (s.state == NET_CONNECTED)
+    {
+        assert(load_calls >= 2 && !strcmp(s.ssid, "saved-network"));
+        longjmp(done, 1);
+    }
+ }
+ else if(scenario==0){
+  if(phase==0){assert(s.state==NET_UNCONFIGURED);assert(network_start_setup()==0);phase++;}
+  else if (phase == 1)
+  {
+      assert(s.portal_active && !strcmp(s.ap_password, "ESP20389"));
+      assert(network_offline_activation_available());
+      char tok[33];
+      network_portal_token(tok);
+      bool authorized = network_portal_authorize(tok);
+      assert(authorized);
+      usb_busy = true;
+      int submitted = network_submit_credentials(&proposed);
+      assert(submitted == 0);
+      submitted = network_submit_credentials(&proposed);
+      assert(submitted == ESP_ERR_INVALID_STATE);
+      phase++;
+  }
+  else if(phase==2){assert(s.state==NET_CONNECTED&&!s.saved&&save_calls==1);usb_busy=false;assert(network_retry_save()==0);phase++;}
+  else if(phase==3){assert(s.saved&&have_file&&!strcmp(disk.ssid,"new-network"));s_suspending=true;assert(post(CMD_SLEEP,NULL)==0);phase++;}
+  else if (phase == 4)
+  {
+      assert(s.state == NET_PAUSED && !s.portal_active);
+      assert(!wifi_wake_enabled && wifi_wake_pauses == 1 && wifi_wake_resumes == 0);
+      network_resume();
+      phase++;
+  }
+  else
+  {
+      assert(s.state == NET_CONNECTED && s.saved && connect_calls == 2);
+      assert(wifi_wake_enabled && wifi_wake_pauses == 1 && wifi_wake_resumes == 1);
+      longjmp(done, 1);
+  }
+ }else if(scenario==1){
+  if(phase==0&&s.state==NET_CONNECTED){assert(!strcmp(s.ssid,"saved-network"));assert(network_start_setup()==0);phase++;}
+  else if (phase == 1)
+  {
+      assert(s.portal_active && !strcmp(s.ap_password, "ESP07055"));
+      assert(!network_offline_activation_available());
+      int submitted = network_submit_credentials(&proposed);
+      assert(submitted == 0);
+      phase++;
+  }
+  else if(phase==2&&s.state==NET_ERROR){assert(save_calls==0&&!strcmp(disk.ssid,"saved-network"));assert(network_stop_setup()==0);phase++;}
+  else if(phase==3&&s.state==NET_CONNECTED){assert(!strcmp(s.ssid,"saved-network")&&s.saved&&!s.portal_active);longjmp(done,1);}
+ }else if(scenario==2){
+  if(phase==0){network_start_setup();phase++;}
+  else if(phase==1){assert(network_submit_credentials(&proposed)==0);phase++;}
+  else if(phase==2){assert(s.state==NET_CONNECTING);network_stop_setup();phase++;}
+  else {assert(s.state==NET_UNCONFIGURED&&!s.portal_active&&!have_file&&save_calls==0);longjmp(done,1);}
+ }
+  if (queued)
+  {
+      memcpy(cmd, queue_bytes, sizeof(command_t));
+      queued = 0;
+      return pdTRUE;
+  }
+  if (wake_queued)
+  {
+      command_t wake = {.kind = CMD_WAKE};
+      memcpy(cmd, &wake, sizeof(wake));
+      wake_queued = false;
+      return pdTRUE;
+  }
+  return 0;
+}
+int main(int argc,char **argv){
+ SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
+ _set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
+ _CrtSetReportMode(_CRT_ASSERT,_CRTDBG_MODE_FILE);_CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);
+ scenario=argc>1?atoi(argv[1]):0;if(scenario==1||scenario==3||scenario==6||scenario==7||scenario==9||scenario==10){have_file=true;strcpy(disk.ssid,"saved-network");strcpy(disk.password,"password123");}
+ assert(network_init()==0);if(!setjmp(done))task(NULL);printf("PASS: actual network worker scenario %d; RAM-only Wi-Fi config, state transitions and persistence policy",scenario);puts("");return 0;
+}

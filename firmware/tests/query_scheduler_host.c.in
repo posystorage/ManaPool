@@ -1,0 +1,650 @@
+#include <assert.h>
+#include <setjmp.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include "card_model.h"
+
+typedef unsigned TickType_t;
+typedef int BaseType_t;
+typedef int query_transport_diagnostic_t;
+typedef void cJSON;
+typedef int esp_err_t;
+typedef int esp_pm_lock_handle_t;
+enum { ESP_OK, ESP_FAIL, ESP_PM_NO_LIGHT_SLEEP };
+#define CONFIG_PM_ENABLE 1
+#define QUERY_POWER_RETRY_MS 5000
+#define QUERY_PENDING_TIMEOUT_MS 30000
+#define SNTP_OPMODE_POLL 0
+#define ESP_LOGE(tag, message, value) ((void)(value))
+typedef struct
+{
+    uint32_t bundle_revision;
+    cJSON *data;
+} management_cache_snapshot_t;
+struct timeval;
+enum { AQM_ACCOUNT_MAX = 32, QUERY_TRANSPORT_DIAGNOSTIC_NONE = 0, UI_EVENT_DATA = 2 };
+#define pdMS_TO_TICKS(value) ((TickType_t)(value) / 10U)
+#define portMAX_DELAY UINT32_MAX
+#define pdTRUE 1
+
+/* INSERT_SLOT */
+static slot_t s_slots[AQM_ACCOUNT_MAX];
+static unsigned account_limit = 16;
+static const int s_mutex = 1, s_wake = 2;
+static unsigned s_next_account;
+static uint8_t s_home_priority[AQM_ACCOUNT_MAX];
+static uint32_t s_auto_served;
+static int s_priority_lock;
+static bool priority_locked;
+#define portENTER_CRITICAL(lock) priority_enter(lock)
+#define portEXIT_CRITICAL(lock) priority_exit(lock)
+static void priority_enter(int *lock)
+{
+    assert(lock == &s_priority_lock && !priority_locked);
+    priority_locked = true;
+}
+static void priority_exit(int *lock)
+{
+    assert(lock == &s_priority_lock && priority_locked);
+    priority_locked = false;
+}
+static uint32_t s_jobs;
+static uint32_t s_network_generation;
+static bool s_paused, s_busy, network_ready;
+static unsigned notifications, ui_events;
+static uint64_t monotonic_ms;
+static time_t wall_time;
+static TickType_t waiting_ticks;
+static int selected;
+static bool selected_candidate, selected_automatic;
+static int storage_account;
+static bool storage_read;
+static bool storage_display_only;
+static jmp_buf worker_exit;
+static bool worker_running;
+static esp_pm_lock_handle_t s_query_power;
+static bool pm_held, wifi_held, fail_pm_create, fail_pm_acquire, fail_wifi_acquire;
+static unsigned pm_acquires, pm_releases, wifi_acquires, wifi_releases;
+static unsigned report_job;
+static bool report_has_job;
+static bool report_candidate;
+static bool report_pending;
+static const char *report_error, *report_wait;
+static unsigned sntp_start_count, sntp_restart_count;
+static bool sntp_started;
+static const unsigned *inflight_order;
+static unsigned inflight_count, inflight_page;
+
+void query_set_home_priority(const unsigned *slots, unsigned count, unsigned page);
+
+static unsigned management_account_limit(void)
+{
+    return account_limit;
+}
+
+static void card_compact_expand(const card_compact_t *source, card_data_t *out)
+{
+    out->data = source->data;
+}
+
+static bool esp_sntp_enabled(void)
+{
+    return sntp_started;
+}
+static bool esp_sntp_restart(void)
+{
+    assert(sntp_started && network_ready);
+    sntp_restart_count++;
+    return true;
+}
+static void esp_sntp_setoperatingmode(int mode)
+{
+    assert(mode == SNTP_OPMODE_POLL);
+}
+static void esp_sntp_setservername(int index, const char *name)
+{
+    assert(index == 0 && !strcmp(name, "pool.ntp.org"));
+}
+static void esp_sntp_init(void)
+{
+    assert(network_ready);
+    sntp_started = true;
+    sntp_start_count++;
+}
+
+static esp_err_t esp_pm_lock_create(int type, int arg, const char *name, esp_pm_lock_handle_t *handle)
+{
+    assert(type == ESP_PM_NO_LIGHT_SLEEP && arg == 0 && !strcmp(name, "query"));
+    if (fail_pm_create)
+    {
+        return ESP_FAIL;
+    }
+    *handle = 3;
+    return ESP_OK;
+}
+static esp_err_t esp_pm_lock_acquire(esp_pm_lock_handle_t handle)
+{
+    assert(handle == 3 && !pm_held && s_busy);
+    if (fail_pm_acquire)
+    {
+        return ESP_FAIL;
+    }
+    pm_held = true;
+    pm_acquires++;
+    return ESP_OK;
+}
+static esp_err_t esp_pm_lock_release(esp_pm_lock_handle_t handle)
+{
+    assert(handle == 3 && pm_held && !wifi_held && s_busy);
+    pm_held = false;
+    pm_releases++;
+    return ESP_OK;
+}
+static esp_err_t network_query_power_acquire(void)
+{
+    assert(pm_held && !wifi_held && s_busy);
+    if (fail_wifi_acquire)
+    {
+        return ESP_FAIL;
+    }
+    wifi_held = true;
+    wifi_acquires++;
+    return ESP_OK;
+}
+static void network_query_power_release(void)
+{
+    assert(pm_held && wifi_held && s_busy);
+    wifi_held = false;
+    wifi_releases++;
+}
+static cJSON *cJSON_CreateObject(void)
+{
+    report_has_job = false;
+    report_pending = false;
+    report_error = NULL;
+    report_wait = NULL;
+    return &report_job;
+}
+static void cJSON_free(void *object)
+{
+    (void)object;
+}
+static void cJSON_Delete(cJSON *object)
+{
+    (void)object;
+}
+static cJSON *cJSON_Parse(const char *json)
+{
+    assert(!json);
+    return NULL;
+}
+static cJSON *cJSON_Duplicate(const cJSON *item, bool recursive)
+{
+    assert(!item && recursive);
+    return NULL;
+}
+static char *cJSON_PrintUnformatted(const cJSON *item)
+{
+    assert(item == &report_job);
+    return NULL;
+}
+static void cJSON_AddBoolToObject(cJSON *object, const char *key, bool value)
+{
+    assert(object == &report_job);
+    if (!strcmp(key, "ok"))
+    {
+        assert(!value);
+    }
+    else if (!strcmp(key, "candidate"))
+    {
+        report_candidate = value;
+    }
+    else
+    {
+        assert(!strcmp(key, "running") || !strcmp(key, "pending") ||
+               !strcmp(key, "cache_checkpoint_pending") || !strcmp(key, "cache_checkpoint_saved") ||
+               !strcmp(key, "cache_checkpoint_preserved"));
+        if (!strcmp(key, "pending"))
+        {
+            report_pending = value;
+        }
+    }
+}
+static void cJSON_AddStringToObject(cJSON *object, const char *key, const char *value)
+{
+    assert(object == &report_job);
+    if (!strcmp(key, "error"))
+    {
+        report_error = value;
+    }
+    if (!strcmp(key, "wait_reason"))
+    {
+        report_wait = value;
+    }
+}
+static void cJSON_AddNumberToObject(cJSON *object, const char *key, double value)
+{
+    assert(object == &report_job);
+    if (!strcmp(key, "http_attempts"))
+    {
+        assert(value == 0);
+    }
+    else if (!strcmp(key, "job"))
+    {
+        report_has_job = true;
+        assert(value > 0.0 && value <= UINT32_MAX);
+        report_job = (unsigned)value;
+    }
+    else
+    {
+        assert(!strcmp(key, "requested_job") || !strcmp(key, "retry_in_ms"));
+    }
+}
+
+static BaseType_t xSemaphoreTake(int handle, TickType_t ticks)
+{
+    if (handle == s_wake)
+    {
+        assert(!pm_held && !wifi_held && !s_busy);
+        waiting_ticks = ticks;
+        longjmp(worker_exit, 1);
+    }
+    assert(handle == s_mutex && (ticks == 0 || ticks == portMAX_DELAY));
+    return 1;
+}
+static BaseType_t xSemaphoreGive(int handle)
+{
+    if (handle == s_wake)
+    {
+        notifications++;
+    }
+    return 1;
+}
+static bool network_query_ready(void)
+{
+    return network_ready;
+}
+static void ui_events_post(unsigned events)
+{
+    assert(events == UI_EVENT_DATA);
+    ui_events++;
+    if (worker_running && selected >= 0 && !s_busy)
+    {
+        assert(!pm_held && !wifi_held && !s_slots[selected].running);
+        longjmp(worker_exit, 1);
+    }
+}
+static uint64_t clock_ms(void *context)
+{
+    (void)context;
+    return monotonic_ms;
+}
+static time_t device_time(time_t *value)
+{
+    (void)value;
+    return wall_time;
+}
+#define time(value) device_time(value)
+static void restore_cache(unsigned account)
+{
+    assert(pm_held && !wifi_held && s_busy && !s_slots[account].running);
+    storage_account = (int)account;
+    storage_read = true;
+    storage_display_only = false;
+    s_slots[account].cache_restore = false;
+    s_slots[account].cache_freshness_pending = false;
+}
+static void restore_cache_display(unsigned account)
+{
+    restore_cache(account);
+    storage_display_only = true;
+}
+static bool flush_cache(unsigned account)
+{
+    assert(pm_held && !wifi_held && s_busy && !s_slots[account].running);
+    storage_account = (int)account;
+    storage_read = false;
+    s_slots[account].checkpoint.bundle_revision = 0;
+    s_slots[account].checkpoint.data = NULL;
+    return true;
+}
+static void store_query_report(slot_t *slot, cJSON *report);
+static void run(int account, bool candidate, bool capture, uint32_t job, bool automatic,
+                query_transport_diagnostic_t diagnostic, unsigned max_http_requests)
+{
+    (void)diagnostic;
+    (void)max_http_requests;
+    assert(!capture && job && pm_held && wifi_held && s_busy && s_slots[account].running);
+    if (inflight_order)
+    {
+        uint32_t running_job = s_slots[account].job;
+        const unsigned *order = inflight_order;
+        inflight_order = NULL;
+        query_set_home_priority(order, inflight_count, inflight_page);
+        assert(s_busy && s_slots[account].running && s_slots[account].job == running_job && running_job == job);
+    }
+    selected = account;
+    selected_candidate = candidate;
+    selected_automatic = automatic;
+    slot_t *slot = &s_slots[account];
+    cJSON *report = cJSON_CreateObject();
+    store_query_report(slot, report);
+    if (!candidate)
+    {
+        slot->card.data.caption[0] = '\0';
+    }
+}
+
+/* INSERT_QUERY_SCHEDULER */
+
+static void step(void)
+{
+    waiting_ticks = 0;
+    selected = -1;
+    storage_account = -1;
+    worker_running = true;
+    if (setjmp(worker_exit) == 0)
+    {
+        worker(NULL);
+    }
+    worker_running = false;
+}
+
+/* INSERT_FIRST_WIFI_CASES */
+
+static void home_priority_cases(void)
+{
+    const unsigned order[] = {5, 2, 8, 1, 7};
+    const unsigned reordered[] = {8, 5, 7, 2, 1};
+    uint32_t job = 0;
+    bool queued;
+
+    memset(s_slots, 0, sizeof(s_slots));
+    s_auto_served = 0;
+    account_limit = 16;
+    s_next_account = 0;
+    s_paused = false;
+    network_ready = true;
+    wall_time = 1700000000;
+    monotonic_ms = 100000;
+    for (unsigned i = 0; i < 5; i++)
+    {
+        s_slots[order[i]].enabled = true;
+    }
+
+    query_set_home_priority(order, 5, 0);
+    step();
+    assert(selected == 5 && selected_automatic);
+    s_slots[5].due = monotonic_ms + 60000;
+    step();
+    assert(selected == 2 && selected_automatic);
+    s_slots[2].due = monotonic_ms + 60000;
+
+    query_set_home_priority(order, 5, 1);
+    step();
+    assert(selected == 8 && selected_automatic);
+    s_slots[8].due = monotonic_ms + 60000;
+    step();
+    assert(selected == 1 && selected_automatic);
+    s_slots[1].due = monotonic_ms + 60000;
+
+    query_set_home_priority(order, 5, 2);
+    s_slots[5].due = 0;
+    step();
+    assert(selected == 7 && selected_automatic);
+    s_slots[7].due = monotonic_ms + 60000;
+    step();
+    assert(selected == 5 && selected_automatic);
+
+    s_slots[5].due = 0;
+    s_slots[8].due = 0;
+    query_set_home_priority(reordered, 5, 0);
+    queued = query_schedule_capture(1, false, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &job);
+    assert(queued && job);
+    step();
+    assert(selected == 1 && !selected_automatic);
+    step();
+    assert(selected == 8 && selected_automatic);
+    s_slots[8].due = monotonic_ms + 60000;
+    step();
+    assert(selected == 5 && selected_automatic);
+
+    memset(s_slots, 0, sizeof(s_slots));
+    s_auto_served = 0;
+    s_next_account = 0;
+    for (unsigned i = 0; i < 5; i++)
+    {
+        s_slots[order[i]].enabled = true;
+    }
+    query_set_home_priority(order, 5, 0);
+    for (unsigned i = 0; i < 5; i++)
+    {
+        step();
+        assert(selected == (int)order[i] && selected_automatic);
+    }
+    step();
+    assert(selected == 5 && selected_automatic);
+    memset(s_slots, 0, sizeof(s_slots));
+    s_auto_served = 0;
+    s_next_account = 0;
+    for (unsigned i = 0; i < 5; i++)
+    {
+        s_slots[order[i]].enabled = true;
+    }
+    query_set_home_priority(order, 5, 0);
+    inflight_order = reordered;
+    inflight_count = 5;
+    inflight_page = 1;
+    step();
+    assert(selected == 5 && selected_automatic && !inflight_order);
+    const unsigned expected_after_change[] = {7, 2, 1, 8, 7};
+    for (unsigned i = 0; i < 5; i++)
+    {
+        step();
+        assert(selected == (int)expected_after_change[i] && selected_automatic);
+    }
+    puts("PASS: home order, page changes, manual priority and automatic backlog fairness");
+}
+
+int main(void)
+{
+    s_slots[0].enabled = true;
+    step();
+    assert(selected == -1 && waiting_ticks == portMAX_DELAY);
+
+    network_ready = true;
+    step();
+    assert(selected == -1 && waiting_ticks == portMAX_DELAY);
+    assert(sntp_start_count == 1 && sntp_restart_count == 0);
+    wall_time = 1700000000;
+    query_time_synced(NULL);
+    assert(notifications == 1 && ui_events == 1);
+
+    s_slots[0].due = 251;
+    s_slots[1].enabled = true;
+    s_slots[1].due = 121;
+    s_slots[2].enabled = true;
+    s_slots[2].auth_blocked = true;
+    monotonic_ms = 100;
+    step();
+    assert(selected == -1 && waiting_ticks == 2);
+    monotonic_ms = 120;
+    step();
+    assert(selected == -1 && waiting_ticks == 1);
+    monotonic_ms = 121;
+    step();
+    assert(selected == 1 && selected_automatic && !selected_candidate && ui_events == 3);
+    assert(pm_acquires == 1 && pm_releases == 1 && wifi_acquires == 1 && wifi_releases == 1);
+
+    network_ready = false;
+    uint32_t job;
+    bool queued = query_schedule_capture(3, true, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &job);
+    assert(queued && job && notifications == 2 && ui_events == 4);
+    queued = query_schedule_capture(3, true, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &job);
+    assert(queued && notifications == 2 && ui_events == 4);
+    s_paused = true;
+    step();
+    assert(selected == -1 && waiting_ticks == portMAX_DELAY);
+    s_paused = false;
+    step();
+    assert(selected == 3 && selected_candidate && !selected_automatic && ui_events == 6);
+
+    memset(s_slots, 0, sizeof(s_slots));
+    s_slots[0].enabled = true;
+    s_slots[0].cache_interval = 60;
+    s_slots[0].cache_queried_at = 1700000000;
+    wall_time = 0;
+    network_ready = true;
+    step();
+    assert(selected == -1 && waiting_ticks == portMAX_DELAY && s_slots[0].due == 0);
+    wall_time = 1700000030;
+    monotonic_ms = 1000;
+    step();
+    assert(selected == -1 && waiting_ticks == 3000);
+    wall_time = 1700000060;
+    monotonic_ms = 31000;
+    step();
+    assert(selected == 0 && selected_automatic);
+
+    memset(s_slots, 0, sizeof(s_slots));
+    network_ready = false;
+    s_slots[0].cache_restore = true;
+    s_slots[0].cache_restore_due = 36000;
+    s_slots[1].checkpoint.data = &s_slots[1];
+    s_slots[1].checkpoint.bundle_revision = 1;
+    s_slots[1].cache_due = 35000;
+    step();
+    assert(selected == -1 && storage_account == -1 && waiting_ticks == 400);
+    monotonic_ms = 35000;
+    step();
+    assert(selected == -1 && storage_account == 1 && !storage_read && waiting_ticks == 100);
+    monotonic_ms = 36000;
+    step();
+    assert(selected == -1 && storage_account == 0 && storage_read && storage_display_only &&
+           waiting_ticks == portMAX_DELAY);
+
+    memset(s_slots, 0, sizeof(s_slots));
+    s_slots[1].enabled = true;
+    s_slots[1].cache_freshness_pending = true;
+    step();
+    assert(selected == -1 && storage_account == -1 && s_slots[1].cache_freshness_pending);
+    network_ready = true;
+    s_slots[1].due = 50000;
+    s_slots[1].cache_restore_retry = CACHE_RESTORE_SHORT_RETRY;
+    s_slots[1].cache_restore_due = 36100;
+    s_slots[0].enabled = true;
+    step();
+    assert(selected == -1 && storage_account == -1 && waiting_ticks == 10);
+    monotonic_ms = 36100;
+    step();
+    assert(selected == 0 && storage_account == 1 && storage_read && !storage_display_only);
+
+    memset(s_slots, 0, sizeof(s_slots));
+    s_slots[0].enabled = true;
+    s_slots[0].card.data.valid = true;
+    s_slots[0].card.data.remaining_percent = 73;
+    network_ready = true;
+    s_query_power = 0;
+    fail_pm_create = true;
+    step();
+    assert(selected == -1 && waiting_ticks == 500 && pm_acquires == pm_releases);
+    cJSON *report = query_result(0);
+    assert(report && report_job && report_job == s_slots[0].job && !report_candidate);
+    assert(report_error && !strcmp(report_error, "QUERY_POWER_UNAVAILABLE"));
+    card_data_t card = {0};
+    query_card(0, &card);
+    assert(card.data.valid && card.data.remaining_percent == 73);
+    assert(!strcmp(card.data.caption, "STALE / QUERY_POWER_UNAVAILABLE"));
+    unsigned previous_job = report_job;
+    fail_pm_create = false;
+    fail_pm_acquire = true;
+    monotonic_ms += 5000;
+    step();
+    assert(selected == -1 && waiting_ticks == 500 && pm_acquires == pm_releases);
+    assert(s_slots[0].power_failed_job == previous_job + 1 && s_slots[0].card.data.remaining_percent == 73);
+    fail_pm_acquire = false;
+    fail_wifi_acquire = true;
+    monotonic_ms += 5000;
+    step();
+    assert(selected == -1 && waiting_ticks == 500 && pm_acquires == pm_releases);
+    assert(s_slots[0].power_failed_job == previous_job + 2 && s_slots[0].card.data.remaining_percent == 73);
+    snprintf(s_slots[0].card.data.caption, sizeof(s_slots[0].card.data.caption), "%s", "LIVE");
+    bool candidate = query_schedule_capture(0, true, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &job);
+    assert(candidate);
+    step();
+    report = query_result(0);
+    assert(report && report_candidate && report_job == job && s_slots[0].card.data.remaining_percent == 73);
+    query_card(0, &card);
+    assert(!strcmp(card.data.caption, "LIVE"));
+    assert(!s_slots[0].running && pm_acquires == pm_releases);
+    fail_wifi_acquire = false;
+    bool manual = query_schedule_capture(0, false, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &job);
+    assert(manual);
+    step();
+    assert(selected == 0 && !selected_candidate && !selected_automatic);
+    assert(!s_slots[0].power_failed_job);
+    assert(pm_acquires == pm_releases && wifi_acquires == wifi_releases);
+
+    query_power_failed(0, false, 71);
+    s_slots[0].report = &report_job;
+    query_auth_replaced(0, 2);
+    report = query_result(0);
+    assert(report && !report_has_job && !s_slots[0].power_retry_at);
+    query_card(0, &card);
+    assert(card.data.valid && card.data.remaining_percent == 73);
+    assert(!strcmp(card.data.caption, "STALE / WAITING_FIRST_QUERY"));
+
+    query_power_failed(0, true, 72);
+    query_offline_activation_finish(0, 0);
+    report = query_result(0);
+    assert(report && report_has_job && report_job == 72 && report_candidate);
+    query_offline_activation_finish(0, 4);
+    report = query_result(0);
+    assert(report && !report_has_job && !s_slots[0].power_retry_at);
+
+    query_power_failed(0, false, 73);
+    query_activated(0, 5);
+    report = query_result(0);
+    assert(report && !report_has_job && !s_slots[0].power_retry_at);
+
+    memset(s_slots, 0, sizeof(s_slots));
+    s_slots[1].checkpoint.data = &s_slots[1];
+    s_slots[1].checkpoint.bundle_revision = 1;
+    fail_pm_acquire = true;
+    step();
+    assert(selected == -1 && storage_account == -1 && waiting_ticks == 500);
+    assert(s_slots[1].checkpoint.data);
+    fail_pm_acquire = false;
+    monotonic_ms += 5000;
+    step();
+    assert(storage_account == 1 && !storage_read && pm_acquires == pm_releases);
+    first_wifi_clock_and_queue();
+
+    memset(s_slots, 0, sizeof(s_slots));
+    s_next_account = 15;
+    s_slots[15].enabled = true;
+    s_slots[16].enabled = true;
+    queued = query_schedule_capture(16, false, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &job);
+    assert(!queued);
+    step();
+    assert(selected == 15 && s_next_account == 0);
+    account_limit = 32;
+    s_next_account = 31;
+    s_slots[31].enabled = true;
+    queued = query_schedule_capture(31, false, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &job);
+    assert(queued);
+    step();
+    assert(selected == 31 && s_next_account == 0);
+    memcpy(s_slots[31].card.data.id, "last-slot", sizeof("last-slot"));
+    s_slots[31].card.data.remaining_percent = 64;
+    bool read = query_card_for_account(31, "last-slot", &card, 0);
+    assert(read && card.remaining_percent == 64);
+    read = query_card_for_account(31, "old-owner", &card, 0);
+    assert(!read && card.remaining_percent == 64);
+    home_priority_cases();
+    puts("PASS: query deadlines, power guards, lock balance, stale cards and failure report invalidation");
+    return 0;
+}

@@ -1,0 +1,157 @@
+/* Host adapters around the ACTUAL generated MSC functions; no USB hardware emulation. */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "cst836u_protocol.h"
+typedef int esp_err_t;
+typedef unsigned char BYTE;
+typedef int FATFS;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_STATE -2
+#define ESP_ERR_NOT_FOUND -3
+#define ESP_ERR_INVALID_ARG -4
+#define ESP_IDF_VERSION 60001
+#define ESP_IDF_VERSION_VAL(a,b,c) ((a)*10000+(b)*100+(c))
+#define TINYUSB_MSC_STORAGE_MAX_LUNS 2
+#define MSC_STORAGE_BUFFER_SIZE 4096
+#define TINYUSB_MSC_EVENT_MOUNT_START 1
+#define TINYUSB_MSC_EVENT_MOUNT_COMPLETE 2
+#define TINYUSB_MSC_EVENT_MOUNT_FAILED 3
+#define TINYUSB_MSC_EVENT_FORMAT_REQUIRED 4
+#define TINYUSB_MSC_EVENT_FORMAT_FAILED 5
+#define SCSI_SENSE_NOT_READY 2
+#define SCSI_SENSE_ILLEGAL_REQUEST 5
+#define SCSI_CODE_ASC_MEDIUM_NOT_PRESENT 0x3a
+#define SCSI_CODE_ASC_INVALID_COMMAND_OPERATION_CODE 0x20
+#define SCSI_CODE_ASCQ 0
+#define portMAX_DELAY 0
+#define MSC_ENTER_CRITICAL() ((void)0)
+#define MSC_EXIT_CRITICAL() ((void)0)
+#define ESP_LOGE(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGD(...) ((void)0)
+#define xSemaphoreTake(a,b) ((void)0)
+#define xSemaphoreGive(a) ((void)0)
+#define ESP_RETURN_ON_ERROR(call,...) do {int r_=(call); if(r_)return r_;}while(0)
+#define ESP_RETURN_ON_FALSE(cond,err,...) do {if(!(cond))return err;}while(0)
+#define ESP_GOTO_ON_ERROR(call,label,...) do {ret=(call);if(ret)goto label;}while(0)
+typedef enum { TINYUSB_MSC_STORAGE_MOUNT_USB, TINYUSB_MSC_STORAGE_MOUNT_APP } tinyusb_msc_mount_point_t;
+typedef struct {
+    int (*mount)(BYTE); int (*unmount)(void);
+    int (*read)(uint32_t,uint32_t,size_t,void*);
+    int (*write)(uint32_t,uint32_t,size_t,const void*);
+} medium_t;
+typedef struct {
+    bool host_ejected; tinyusb_msc_mount_point_t mount_point;
+    struct { const char *base_path; int max_files; bool do_not_format; BYTE format_flags; } fat_fs;
+    medium_t *medium; int mux_lock;
+} msc_storage_obj_t;
+typedef void *tinyusb_msc_storage_handle_t;
+static struct {
+    struct { struct { bool auto_mount_off; } flags; } constant;
+    struct { msc_storage_obj_t *storage[2]; } dynamic;
+} driver;
+static void *driver_addr;
+#define p_msc_driver (&driver)
+static bool medium_live[2], vfs_live[2];
+static int drive_for[2], mount_result[2], read_calls, write_calls, write_result;
+typedef struct { const char *base_path,*fat_drive; int max_files; } esp_vfs_fat_conf_t;
+static FATFS fs_values[2]={0,1};
+static int mount0(BYTE drive) {medium_live[0]=true;drive_for[0]=drive;return ESP_OK;}
+static int mount1(BYTE drive) {medium_live[1]=true;drive_for[1]=drive;return ESP_OK;}
+static int unmount_n(int n) {if(!medium_live[n])return ESP_ERR_INVALID_STATE;medium_live[n]=false;drive_for[n]=-1;return 0;}
+static int unmount0(void) {return unmount_n(0);}
+static int unmount1(void) {return unmount_n(1);}
+static int media_read(uint32_t l,uint32_t o,size_t s,void *p) {read_calls++;return ESP_OK;}
+static int media_write(uint32_t l,uint32_t o,size_t s,const void *p) {write_calls++;return write_result;}
+static medium_t media[2]={{mount0,unmount0,media_read,media_write},{mount1,unmount1,media_read,media_write}};
+static msc_storage_obj_t stores[2];
+static int ff_diskio_get_drive(BYTE *p) {
+    for(int n=0;n<2;n++)if(drive_for[0]!=n&&drive_for[1]!=n){*p=(BYTE)n;return 0;}
+    return ESP_FAIL;
+}
+static int esp_vfs_fat_register_cfg(const esp_vfs_fat_conf_t *conf,FATFS **fs) {
+    int n=conf->base_path[1]-'0';vfs_live[n]=true;*fs=&fs_values[n];return 0;
+}
+static int esp_vfs_fat_unregister_path(const char *path) {
+    int n=path[1]-'0';if(!vfs_live[n])return ESP_ERR_INVALID_STATE;vfs_live[n]=false;return 0;
+}
+static int vfs_fat_mount(const char *drv,FATFS *fs,bool retry) {return mount_result[*fs];}
+static int vfs_fat_format(BYTE flags) {assert(!"Automatic formatting must not occur");return ESP_FAIL;}
+static void tinyusb_event_cb(msc_storage_obj_t *s,int event) {}
+static bool _msc_storage_get_by_lun(uint8_t lun,msc_storage_obj_t **s) {
+    if(lun>=2)return false;*s=driver.dynamic.storage[lun];return *s!=NULL;
+}
+static void tud_msc_set_sense(uint8_t lun,int key,int asc,int ascq) {}
+static int storage_gate_depth;
+static void aqm_msc_storage_lock(void){storage_gate_depth++;}
+static void aqm_msc_storage_unlock(void){assert(storage_gate_depth>0);storage_gate_depth--;}
+/* INSERT_ACTUAL_FUNCTIONS */
+static void reset_state(void) {
+    memset(&driver,0,sizeof(driver));memset(stores,0,sizeof(stores));
+    memset(medium_live,0,sizeof(medium_live));memset(vfs_live,0,sizeof(vfs_live));
+    drive_for[0]=drive_for[1]=-1;mount_result[0]=mount_result[1]=0;
+    read_calls=write_calls=write_result=0;
+    for(int n=0;n<2;n++){
+        stores[n].medium=&media[n];stores[n].fat_fs.base_path=n?"/1":"/0";
+        stores[n].fat_fs.max_files=8;stores[n].fat_fs.do_not_format=true;
+        driver.dynamic.storage[n]=&stores[n];
+    }
+}
+int main(void) {
+    uint8_t data[4096]={0};
+    reset_state();
+    assert(msc_storage_mount(&stores[0])==0);
+    assert(msc_storage_mount(&stores[1])==0);
+    msc_storage_mount_to_usb();
+    assert(tud_msc_test_unit_ready_cb(0)&&tud_msc_test_unit_ready_cb(1));
+    assert(tud_msc_start_stop_cb(0,0,false,true));
+    assert(stores[0].mount_point==TINYUSB_MSC_STORAGE_MOUNT_APP);
+    assert(stores[1].mount_point==TINYUSB_MSC_STORAGE_MOUNT_USB);
+    assert(!tud_msc_test_unit_ready_cb(0)&&tud_msc_test_unit_ready_cb(1));
+    assert(tud_msc_write10_cb(0,0,0,data,512)==-1&&write_calls==0);
+    assert(msc_storage_read_sector(0,0,0,512,data)==ESP_ERR_INVALID_STATE&&read_calls==0);
+    assert(tud_msc_write10_cb(1,0,0,data,512)==512&&write_calls==1);
+    write_result=ESP_FAIL;
+    assert(tud_msc_write10_cb(1,0,0,data,512)==-1&&write_calls==2);
+    assert(!tud_msc_start_stop_cb(3,0,false,true));
+    assert(tud_msc_start_stop_cb(0,0,true,true));
+    assert(tud_msc_test_unit_ready_cb(0));
+    reset_state();
+    mount_result[0]=ESP_ERR_NOT_FOUND;
+    assert(msc_storage_mount(&stores[0])==0);
+    assert(stores[0].mount_point==TINYUSB_MSC_STORAGE_MOUNT_USB);
+    assert(!medium_live[0]&&!vfs_live[0]);
+    msc_storage_mount_to_usb();
+    assert(tud_msc_test_unit_ready_cb(0));
+    assert(tud_msc_start_stop_cb(0,0,false,true));
+    assert(!tud_msc_test_unit_ready_cb(0)); /* Empty ejected media stays ejected. */
+    assert(tud_msc_start_stop_cb(0,0,true,true));
+    assert(tud_msc_test_unit_ready_cb(0));
+    reset_state();mount_result[0]=ESP_FAIL;
+    assert(tinyusb_msc_set_storage_mount_point(&stores[0],TINYUSB_MSC_STORAGE_MOUNT_APP)==ESP_FAIL);
+    assert(stores[0].mount_point==TINYUSB_MSC_STORAGE_MOUNT_USB);
+    assert(tinyusb_msc_set_storage_mount_point(NULL,TINYUSB_MSC_STORAGE_MOUNT_APP)==ESP_ERR_INVALID_STATE);
+    cst_point_t point;
+    uint8_t press[]={1,0x81,0x77,1,0x11};
+    assert(cst836u_decode(press,5,399,299,false,false,false,&point)==CST_PRESSED);
+    assert(point.x==375&&point.y==273);
+    uint8_t release[]={0,0x41,0x77,1,0x11};
+    assert(cst836u_decode(release,5,399,299,false,false,false,&point)==CST_RELEASED);
+    release[0]=1;
+    assert(cst836u_decode(release,5,399,299,false,false,false,&point)==CST_RELEASED);
+    press[0]=2;
+    assert(cst836u_decode(press,5,399,299,false,false,false,&point)==CST_MULTIPLE);
+    press[0]=1;press[1]=0x8f;
+    assert(cst836u_decode(press,5,399,299,false,false,false,&point)==CST_INVALID);
+    assert(cst836u_decode(press,4,399,299,false,false,false,&point)==CST_INVALID);
+    uint8_t corner[]={1,0x81,0x2b,1,0x8f}; /* portrait (299,399) */
+    assert(cst836u_decode(corner,5,299,399,true,true,true,&point)==CST_PRESSED);
+    assert(point.x==0&&point.y==0);
+    puts("PASS: actual MSC ownership/ejection/error paths and CST836U decoder");
+    return 0;
+}

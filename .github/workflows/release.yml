@@ -1,0 +1,139 @@
+name: ManaPool release
+
+on:
+  push:
+    tags: ['release-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source-audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Scan the checked-out commit
+        run: bash tools/release/check-public-source.sh
+
+  firmware:
+    needs: source-audit
+    runs-on: ubuntu-24.04
+    environment: ota-release
+    container:
+      image: espressif/idf:v6.1@sha256:81893c71bb5e570088901f21def8684c25cd2a9020281bd01b843a7655edb18c
+    defaults:
+      run:
+        shell: bash
+    env:
+      IDF_TARGET: esp32s3
+      IDF_PY_BUILD_JOBS: '2'
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build firmware with the release public key
+        run: |
+          set -euo pipefail
+          OTA_PUBLIC="$(cat firmware/keys/ota-release-p256.hex)" bash tools/build/firmware-ci.sh build
+      - name: Sign and package the verified build
+        env:
+          OTA_KEY: ${{ secrets.MANAPOOL_OTA_SIGNING_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          test -n "$OTA_KEY"
+          umask 077
+          key="$(mktemp "$PWD/workspace/tmp/signing-XXXXXX")"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$OTA_KEY" > "$key"
+          unset OTA_KEY
+          bash tools/build/firmware-ci.sh package "$key"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: firmware-release
+          path: workspace/release/
+          if-no-files-found: error
+
+      - name: Share locked cJSON sources with Windows host tests
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cjson-host-test-input
+          path: |
+            workspace/build/source/firmware/managed_components/espressif__cjson/cJSON/cJSON.c
+            workspace/build/source/firmware/managed_components/espressif__cjson/cJSON/cJSON.h
+          retention-days: 1
+          if-no-files-found: error
+
+  desktop:
+    needs: firmware
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: firmware-release
+          path: workspace/firmware-release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: cjson-host-test-input
+          path: workspace/build/firmware-source/firmware/managed_components/espressif__cjson/cJSON
+      - name: Run firmware startup and OTA admission tests
+        shell: pwsh
+        run: |
+          python -B firmware/tests/run_boot_host_tests.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B firmware/tests/run_ota_host_tests.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build desktop and test the signed firmware package
+        shell: pwsh
+        run: |
+          $env:AQM_OTA_TEST_PACKAGE = (Resolve-Path workspace/firmware-release/ManaPool-OTA.bin).Path
+          ./tools/build/desktop.ps1 -Install -Test
+          $exe = Get-Item workspace/build/desktop-target/release/manapool.exe
+          $expected = (Get-Content -Raw desktop/package.json | ConvertFrom-Json).version
+          if ($exe.VersionInfo.ProductVersion -ne $expected) { throw 'Desktop product version mismatch' }
+          New-Item -ItemType Directory -Force workspace/release | Out-Null
+          Copy-Item -LiteralPath $exe.FullName -Destination workspace/release/ManaPool.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-release
+          path: workspace/release/ManaPool.exe
+          if-no-files-found: error
+
+  draft:
+    needs: [desktop, firmware]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: firmware-release
+          path: workspace/release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: desktop-release
+          path: workspace/release
+      - name: Create release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        working-directory: workspace/release
+        run: |
+          set -euo pipefail
+          files=(ManaPool.exe ManaPool-initialization.hex ManaPool-OTA.bin)
+          for file in "${files[@]}"; do test -s "$file"; done
+          printf '\n### SHA-256\n\n```text\n' >> release-notes.md
+          sha256sum "${files[@]}" >> release-notes.md
+          printf '```\n' >> release-notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "ManaPool $TAG" --notes-file release-notes.md "${files[@]}"

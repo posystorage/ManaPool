@@ -1,0 +1,19 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Quota metric construction with a loop variable"
+condition = "AND"
+paths = ['''(?:^|[/\\])desktop[/\\]providers[/\\]claude\.lua$''']
+regexTarget = "line"
+regexes = ['''^\s*\Qmetrics[#metrics+1]={tag=key,label=key,value=left,unit="%",remaining_percent=left,reset_at=w.resets_at,pool=key,window=key,period_seconds=key=="five_hour" and 18000 or string.sub(key,1,9)=="seven_day" and 604800 or nil,status=left and "ok" or "unavailable"}\E\s*$''']
+
+[[rules.allowlists]]
+description = "Synthetic refresh-rotation test assertion"
+condition = "AND"
+paths = ['''(?:^|[/\\])desktop[/\\]src-tauri[/\\]src[/\\]vault\.rs$''']
+regexTarget = "line"
+regexes = ['''^\s*\Qassert!(aliases.contains(&refresh_identity(&json!({"refresh_token":"rotation-synthetic-99"})).unwrap()));\E\s*$''']

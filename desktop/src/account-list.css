@@ -1,0 +1,29 @@
+.account-library-search {
+  display: block;
+  width: min(100%, 360px);
+  margin: 0 0 16px;
+}
+
+.account-library-search input {
+  width: 100%;
+  margin-top: 4px;
+}
+
+.studio-shell #accounts button .account-list-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 4px;
+  white-space: normal;
+}
+
+.studio-shell #accounts button .account-list-badges > span {
+  width: auto;
+  max-width: 100%;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+}

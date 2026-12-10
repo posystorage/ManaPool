@@ -1,0 +1,18 @@
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "esp_err.h"
+typedef struct {
+    bool online,pressed,initializing,cancelled,paused;
+    uint16_t x,y,raw_x,raw_y;
+    uint32_t errors,attempts,resets;
+    int64_t updated_us;
+} touch_snapshot_t;
+esp_err_t touch_init(void);
+touch_snapshot_t touch_snapshot(void);
+/* Read one queued pointer state, or the latest snapshot if the queue is empty.
+ * A rebuilt page can discard old pointer states without discarding live state. */
+touch_snapshot_t touch_read_input(bool discard, bool *more);
+void touch_request_recovery(void);
+esp_err_t touch_pause(void);
+esp_err_t touch_resume(void);

@@ -1,0 +1,10 @@
+menu "AQM UI"
+
+config AQM_STANDBY_ICON
+    bool "Show online standby debug indicator"
+    default y
+    help
+        Show the online standby indicator on the home status bar. This option
+        only controls the indicator and does not change the standby policy.
+
+endmenu

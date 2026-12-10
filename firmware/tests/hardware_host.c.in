@@ -1,0 +1,140 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "board_policy.h"
+#include "i2c_bus_policy.h"
+#include "usb_sleep_policy.h"
+
+/* Actual shared reset coordinator extracted from target C. */
+typedef int esp_err_t;
+typedef int BaseType_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_STATE -2
+#define ESP_ERR_TIMEOUT -3
+#define ST7305_FRAMEBUFFER_SIZE 15000
+#define portMAX_DELAY 0
+#define pdTRUE 1
+#define pdMS_TO_TICKS(n) (n)
+static bool s_initialized,s_sleeping,s_paused,s_panel_valid;
+static unsigned s_reset_count;
+static int s_refresh_mutex=1,s_fb_mutex=2,s_te_sem=3;
+static uint8_t fb[15000],tx[15000],panel[15000];
+static uint8_t *s_fb=fb,*s_tx_fb=tx,*s_panel_fb=panel;
+static unsigned s_retry_windows[2];
+static const int full_window = 1;
+static int reset_calls,init_calls,wire_bytes,requests,fail_at,step,locks;
+static int xSemaphoreTake(int m,int t){if(m==s_te_sem)return 0;locks++;return 1;}
+static void xSemaphoreGive(int m){locks--;}
+static int display_reset(void){reset_calls++;return ++step==fail_at?ESP_FAIL:ESP_OK;}
+static int display_init_sequence(void){init_calls++;return ++step==fail_at?ESP_FAIL:ESP_OK;}
+static int write_cmd(uint8_t c){return ++step==fail_at?ESP_FAIL:ESP_OK;}
+static bool expect_blank;
+static int write_panel_ram(const uint8_t *data, size_t count)
+{
+    wire_bytes += (int)count;
+    if (expect_blank)
+    {
+        assert(count == sizeof(tx) && locks == 1 && s_paused);
+        for (size_t i = 0; i < count; ++i)
+        {
+            assert(data[i] == 0xFF);
+        }
+    }
+    else
+    {
+        assert(!memcmp(data, fb, count));
+    }
+    ++step;
+    return step == fail_at ? ESP_FAIL : ESP_OK;
+}
+static int write_panel_window(const int *window, const uint8_t *data, size_t count)
+{
+    assert(window == &full_window);
+    int result = write_panel_ram(data, count);
+    return result;
+}
+static void st7305_request_refresh(void){requests++;}
+/* INSERT_RESET_FUNCTION */
+/* INSERT_BLANK_FUNCTION */
+/* INSERT_VBUS_FUNCTION */
+
+int main(void)
+{
+    usb_sleep_policy_t usb = {0};
+    usb_sleep_policy_update(&usb, false, true, false, 0);
+    assert(!usb.powered && !usb.parked);
+    usb_sleep_policy_update(&usb, true, true, false, 10);
+    assert(usb.powered && !usb.parked);
+    usb_sleep_policy_update(&usb, true, true, false, 10 + USB_ENUMERATION_WINDOW_US);
+    assert(usb.parked);
+    int64_t retry_at = usb.next_change_us;
+    usb_sleep_policy_update(&usb, true, true, false, retry_at - 1);
+    assert(usb.parked);
+    usb_sleep_policy_update(&usb, true, true, false, retry_at);
+    assert(!usb.parked);
+    usb_sleep_policy_update(&usb, true, true, true, retry_at + USB_HOST_RETRY_US);
+    assert(!usb.parked);
+    usb_sleep_policy_update(&usb, false, true, true, retry_at + USB_HOST_RETRY_US);
+    assert(!usb.powered && !usb.parked);
+    usb_sleep_policy_update(&usb, true, true, false, 0);
+    usb_sleep_policy_update(&usb, true, true, false, USB_ENUMERATION_WINDOW_US);
+    usb_sleep_policy_update(&usb, true, false, false, USB_ENUMERATION_WINDOW_US + 1);
+    assert(!usb.parked);
+    assert(board_key_level_pressed(0,0));assert(!board_key_level_pressed(0,1));
+    assert(board_key_level_pressed(1,0));assert(!board_key_level_pressed(1,1));
+    assert(board_key_level_pressed(2,1));assert(!board_key_level_pressed(2,0));
+    assert(!board_key_level_pressed(3,0));
+    assert(board_scaled_mv(2500,2,1,1000000,0)==5000);
+    assert(board_scaled_mv(0,2,1,1000000,-20)==0);
+    assert(board_scaled_mv(2500,2,0,1000000,0)==-1);
+    assert(board_scaled_mv(-1,2,1,1000000,0)==-1);
+    assert(!board_vbus_hysteresis(false,true,4749,4750,4350));
+    assert(board_vbus_hysteresis(false,true,4750,4750,4350));
+    assert(board_vbus_hysteresis(true,true,4500,4750,4350));
+    assert(!board_vbus_hysteresis(true,true,4350,4750,4350));
+    assert(!board_vbus_hysteresis(true,false,5000,4750,4350));
+    assert(!board_vbus_hysteresis(false,true,10000,4350,4750));
+
+    assert(!vbus_attachment_requested(false, false, true, 0, 0));
+    assert(vbus_attachment_requested(false, true, true, 10000, 10000));
+    assert(vbus_attachment_requested(true, false, false, 20000, 20000));
+    assert(vbus_attachment_requested(true, false, false, 119999, 20000));
+    assert(!vbus_attachment_requested(true, false, true, 120000, 20000));
+    assert(vbus_attachment_requested(true, true, true, 121000, 121000));
+    assert(vbus_attachment_requested(true, false, false, 122000, 121000));
+    assert(!vbus_attachment_requested(true, true, false, 123000, 123000));
+
+    /* Touch IRQ arrives while AUX queued: AUX must wait until serviced AND idle. */
+    assert(bus_choose(true,true,false,false,false,100,0,200)==BUS_TOUCH);
+    assert(bus_choose(false,true,true,false,false,100,0,200)==BUS_WAIT);
+    assert(bus_choose(false,true,false,true,false,100,0,200)==BUS_WAIT);
+    assert(bus_choose(false,true,false,false,true,100,0,200)==BUS_WAIT);
+    assert(bus_choose(false,true,false,false,false,100,110,200)==BUS_WAIT);
+    assert(bus_choose(false,true,false,false,false,110,110,200)==BUS_AUX);
+    assert(bus_choose(true,true,true,true,true,200,220,200)==BUS_EXPIRE_AUX);
+    assert(bus_choose(false,false,false,false,false,100,0,0)==BUS_WAIT);
+    for(int t=0;t<100;t++)assert(bus_choose(false,true,false,true,false,t,0,100)==BUS_WAIT);
+    assert(bus_choose(false,true,false,true,false,100,0,100)==BUS_EXPIRE_AUX);
+
+    assert(st7305_reset_shared_panel()==ESP_ERR_INVALID_STATE);
+    s_initialized=true;s_sleeping=true;
+    assert(st7305_reset_shared_panel()==ESP_ERR_INVALID_STATE&&reset_calls==0&&locks==0);
+    s_sleeping=false;memset(fb,0x5a,sizeof(fb));
+    assert(st7305_reset_shared_panel()==0);
+    assert(reset_calls==1&&init_calls==1&&wire_bytes==15000&&requests==1&&!s_paused&&locks==0);
+    assert(s_panel_valid && memcmp(panel, fb, sizeof(panel)) == 0);
+    fail_at=step+2;
+    assert(st7305_reset_shared_panel()==ESP_FAIL&&s_paused&&locks==0&&!s_panel_valid);
+    fail_at=0;
+    assert(st7305_reset_shared_panel()==ESP_OK&&!s_paused&&requests==2&&s_reset_count==3);
+    expect_blank = true;
+    int sent_before = wire_bytes;
+    esp_err_t blank_result = st7305_blank_for_restart();
+    assert(blank_result == ESP_OK && wire_bytes == sent_before + sizeof(tx) && locks == 0 && s_paused);
+    assert(!s_panel_valid);
+    puts("PASS: actual shared reset path; key polarity; voltage scaling/hysteresis; touch priority and expiry");
+    return 0;
+}

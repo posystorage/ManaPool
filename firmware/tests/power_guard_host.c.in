@@ -1,0 +1,83 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <setjmp.h>
+#include <stdio.h>
+typedef int esp_err_t;
+typedef int BaseType_t;
+typedef int power_control_stage_t;
+#define ESP_OK 0
+#define ESP_ERR_INVALID_STATE 1
+#define ESP_ERR_NO_MEM 2
+#define ESP_FAIL 3
+#define POWER_STAGE_NONE 0
+#define POWER_STAGE_SLEEP 1
+#define pdPASS 1
+#define UI_EVENT_DATA 2
+#define portENTER_CRITICAL(lock) ((void)0)
+#define portEXIT_CRITICAL(lock) ((void)0)
+static bool s_busy, ota_locked, guard_locked, fail_guard, fail_task;
+static power_control_stage_t s_stage;
+static unsigned events;
+static void (*pending_task)(void *);
+static jmp_buf finished;
+static bool ota_service_power_acquire(void)
+{
+    if (ota_locked) { return false; }
+    ota_locked = true;
+    return true;
+}
+static void ota_service_power_release(void)
+{
+    assert(ota_locked && !guard_locked);
+    ota_locked = false;
+}
+static esp_err_t board_cpu_shutdown_guard_acquire(void)
+{
+    assert(ota_locked && !guard_locked);
+    if (fail_guard) { return ESP_FAIL; }
+    guard_locked = true;
+    return ESP_OK;
+}
+static esp_err_t board_cpu_shutdown_guard_release(void)
+{
+    assert(ota_locked && guard_locked);
+    guard_locked = false;
+    return ESP_OK;
+}
+static esp_err_t shutdown_peripherals(power_control_stage_t *stage)
+{
+    assert(ota_locked && guard_locked);
+    *stage = POWER_STAGE_SLEEP;
+    return ESP_FAIL;
+}
+static void ui_events_post(unsigned flags) { events |= flags; }
+static void vTaskDelete(void *p) { (void)p; longjmp(finished, 1); }
+static BaseType_t xTaskCreate(void (*fn)(void *), const char *name, unsigned stack, void *arg, int prio, void *handle)
+{
+    (void)name; (void)stack; (void)arg; (void)prio; (void)handle;
+    if (fail_task) { return 0; }
+    pending_task = fn;
+    return pdPASS;
+}
+/* INSERT_TASK */
+/* INSERT_REQUEST */
+int main(void)
+{
+    fail_guard = true;
+    esp_err_t result = power_control_request_shutdown();
+    assert(result == ESP_FAIL && !s_busy && !ota_locked && !guard_locked);
+    fail_guard = false;
+    fail_task = true;
+    result = power_control_request_shutdown();
+    assert(result == ESP_ERR_NO_MEM && !s_busy && !ota_locked && !guard_locked);
+    fail_task = false;
+    result = power_control_request_shutdown();
+    assert(result == ESP_OK && s_busy && ota_locked && guard_locked && pending_task);
+    result = power_control_request_shutdown();
+    assert(result == ESP_ERR_INVALID_STATE && ota_locked && guard_locked);
+    if (setjmp(finished) == 0) { pending_task(NULL); }
+    assert(!s_busy && !ota_locked && !guard_locked && s_stage == POWER_STAGE_SLEEP);
+    assert((events & UI_EVENT_DATA) != 0);
+    puts("PASS: shutdown PM guard covers task lifetime and rolls back on every failed start");
+    return 0;
+}

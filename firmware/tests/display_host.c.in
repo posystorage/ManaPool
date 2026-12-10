@@ -1,0 +1,387 @@
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "st7305_pack.h"
+typedef int esp_err_t;
+typedef int TickType_t;
+typedef int BaseType_t;
+#define ESP_OK 0
+#define ESP_ERR_INVALID_STATE -1
+#define ESP_ERR_TIMEOUT -2
+#define ESP_ERR_INVALID_ARG -4
+#define ESP_FAIL -3
+#define pdTRUE 1
+#define portMAX_DELAY INT32_MAX
+#define ST7305_WIDTH 400
+#define ST7305_HEIGHT 300
+#define ST7305_STATUS_ROWS 36
+#define ST7305_FRAMEBUFFER_SIZE 15000
+#define SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL 1
+#define BOARD_LCD_DC_GPIO 5
+#define BOARD_LCD_TE_GPIO 6
+#define ST7305_TE_START_BUDGET_US 1500U
+#define ST7305_ACTIVE_FRAME_TIMEOUT_MS 75U
+#define ST7305_TRACE_CAPACITY 128U
+#define portENTER_CRITICAL(p) ((void)0)
+#define portEXIT_CRITICAL(p) ((void)0)
+#define ESP_LOGW(tag, message, error) ((void)(error))
+static uint8_t s_fb[15000],s_tx_fb[15000],s_panel_fb[15000],wire_frame[15000];
+static bool s_initialized=true,s_panel_valid=true,s_paused,s_compact=true;
+static int s_refresh_mutex=1,s_fb_mutex=2,s_te_sem=3,s_stats_lock;
+static unsigned s_actual_spi_khz=26666,tx_calls,te_waits,irq_enables;
+static bool te_pending,te_ready=true,irq_enabled,framebuffer_locked;
+static unsigned fail_tx_at;
+static bool publish_while_waiting,publish_during_dma;
+static int s_refresh_task = 4;
+static unsigned refresh_notifications;
+static uint32_t next_te_delay_us=62500, next_te_age_us;
+static uint8_t last_sent;
+static struct
+{
+    uint8_t column_low, column_high, row_first, row_last;
+    size_t length;
+} transfers[16];
+static uint8_t window_col[2], window_row[2];
+static unsigned window_step;
+static int64_t clock_us;
+static uint32_t s_last_te_us,s_used_te;
+typedef struct {
+ uint32_t sequence, finished_us, te_edge, te_to_spi_us, request;
+ uint32_t render_us, pack_us, spi_us;
+ uint32_t ready_us, epoch, pixels;
+ uint16_t regions;
+ bool bitmap, unsynchronized;
+} st7305_frame_sample_t;
+static st7305_frame_sample_t s_trace[ST7305_TRACE_CAPACITY];
+typedef struct { uint16_t x1, y1, x2, y2; } st7305_region_t;
+typedef struct { uint32_t render_us, epoch, pixels; bool bitmap, paced; } st7305_render_t;
+static st7305_render_t s_render;
+static uint32_t s_ready_us;
+static uint16_t s_regions;
+static struct {uint32_t frames,skipped,failures,timeouts,te_wait_us,send_us,actual_spi_khz,
+ total_us,max_total_us,requested,te_edges,late_te,stale_te,pack_us,max_pack_us,fallback_frames;} s_stats;
+static int64_t esp_timer_get_time(void){return ++clock_us;}
+static int remaining_ticks(int64_t deadline)
+{
+    int64_t remaining_us = deadline - clock_us;
+    return remaining_us > 0 ? (int)((remaining_us + 999) / 1000) : 0;
+}
+static void inject_edge(uint32_t age){
+ s_last_te_us=(uint32_t)clock_us-age;s_stats.te_edges++;te_pending=true;
+}
+static int xSemaphoreTake(int sem, int ticks)
+{
+    if (sem == s_fb_mutex)
+    {
+        assert(!irq_enabled && !framebuffer_locked);
+        framebuffer_locked = true;
+    }
+    if (sem != s_te_sem)
+    {
+        return pdTRUE;
+    }
+    if (te_pending)
+    {
+        te_pending = false;
+        return pdTRUE;
+    }
+    if (!ticks)
+    {
+        return 0;
+    }
+    assert(irq_enabled && !framebuffer_locked);
+    te_waits++;
+    uint32_t wait_us = (uint32_t)ticks * 1000;
+    if (!te_ready || wait_us < next_te_delay_us)
+    {
+        clock_us += wait_us;
+        return 0;
+    }
+    clock_us += next_te_delay_us;
+    if (publish_while_waiting)
+    {
+        s_fb[0] = 0x42;
+        s_stats.requested++;
+        publish_while_waiting = false;
+    }
+    inject_edge(next_te_age_us);
+    next_te_delay_us = 62500;
+    next_te_age_us = 0;
+    te_pending = false;
+    return pdTRUE;
+}
+static void xSemaphoreGive(int sem)
+{
+    if (sem == s_fb_mutex)
+    {
+        assert(framebuffer_locked);
+        framebuffer_locked = false;
+    }
+}
+static esp_err_t write_cmd(uint8_t cmd)
+{
+    assert(cmd == 0x2c && window_step == 2 && irq_enabled);
+    window_step = 3;
+    return ESP_OK;
+}
+static esp_err_t write_cmd_data(uint8_t cmd, const uint8_t *v, size_t n)
+{
+    if (cmd == 0x3a)
+    {
+        assert(n == 1 && *v == 0x11 && !irq_enabled);
+    }
+    else if (cmd == 0x2a)
+    {
+        assert(window_step == 0 && n == 2 && irq_enabled);
+        memcpy(window_col, v, sizeof(window_col));
+        window_step = 1;
+    }
+    else
+    {
+        assert(cmd == 0x2b && window_step == 1 && n == 2 && irq_enabled);
+        memcpy(window_row, v, sizeof(window_row));
+        window_step = 2;
+    }
+    return ESP_OK;
+}
+static esp_err_t gpio_set_level(int pin,int value){assert(pin==5&&value==1);return ESP_OK;}
+static esp_err_t gpio_intr_enable(int pin)
+{
+    assert(pin == BOARD_LCD_TE_GPIO && !irq_enabled && !framebuffer_locked);
+    irq_enabled = true;
+    irq_enables++;
+    return ESP_OK;
+}
+static esp_err_t gpio_intr_disable(int pin)
+{
+    assert(pin == BOARD_LCD_TE_GPIO && irq_enabled);
+    irq_enabled = false;
+    return ESP_OK;
+}
+static esp_err_t spi_write_flags(const uint8_t *data, size_t n, uint32_t flags)
+{
+    assert(window_step == 3 && irq_enabled && !framebuffer_locked && flags == 1);
+    assert(data >= s_tx_fb && data + n <= s_tx_fb + sizeof(s_tx_fb));
+    assert((data - s_tx_fb) % 4 == 0 && n % 4 == 0);
+    assert(window_col[0] >= 0x12 && window_col[0] < window_col[1] && window_col[1] <= 0x2a);
+    assert(window_row[0] < window_row[1] && window_row[1] <= 0xc7);
+    size_t stride = (window_col[1] - window_col[0] + 1) * 3U;
+    assert(n == stride * (window_row[1] - window_row[0] + 1));
+    unsigned index = tx_calls++;
+    assert(index < sizeof(transfers) / sizeof(transfers[0]));
+    transfers[index].column_low = window_col[0];
+    transfers[index].column_high = window_col[1];
+    transfers[index].row_first = window_row[0];
+    transfers[index].row_last = window_row[1];
+    transfers[index].length = n;
+    window_step = 0;
+    last_sent = data[0];
+    if (publish_during_dma)
+    {
+        s_fb[0] = 0x57;
+        s_stats.requested++;
+        publish_during_dma = false;
+    }
+    bool failed = fail_tx_at == tx_calls;
+    size_t written = failed ? n / 2 : n;
+    size_t col_offset = (0x2a - window_col[1]) * 3U;
+    for (size_t byte = 0; byte < written; byte++)
+    {
+        size_t pair_offset = (window_row[0] + byte / stride) * 75U;
+        wire_frame[pair_offset + col_offset + byte % stride] = data[byte];
+    }
+    return failed ? ESP_FAIL : ESP_OK;
+}
+static void xTaskNotifyGive(int task)
+{
+    assert(task == s_refresh_task && !framebuffer_locked);
+    refresh_notifications++;
+}
+/* INSERT_SUBMIT */
+/* INSERT_WINDOWS */
+/* INSERT_WIRE */
+/* INSERT_REFRESH */
+static void test_region_pack(void){
+ enum { STRIDE=64 };
+ static uint8_t pixels[STRIDE*300],full[15000],region[15000],reference[15000];
+ uint32_t random=431;
+ for(unsigned i=0;i<sizeof(pixels);i++){random=random*1664525U+1013904223U;pixels[i]=(uint8_t)(random>>24);}
+ for(unsigned y=0;y<300;y++){
+  unsigned inverted=299-y;
+  for(unsigned x=0;x<400;x++){
+   unsigned pixel=(pixels[y*STRIDE+x/8]>>(7-x%8))&1U;
+   unsigned bit=7-((inverted%4)*2+x%2);
+   reference[x/2*75+inverted/4]|=(uint8_t)(pixel<<bit);
+  }
+ }
+ st7305_pack_i1(region,pixels,STRIDE);
+ assert(memcmp(reference,region,sizeof(region))==0);
+ for(unsigned x=3;x<=389;x++){
+  for(unsigned y=5;y<=287;y++)pixels[y*STRIDE+x/8]^=(uint8_t)(0x80>>(x%8));
+ }
+ st7305_pack_i1(full,pixels,STRIDE);
+ st7305_pack_i1_region(region,pixels,STRIDE,3,5,389,287);
+ assert(memcmp(full,region,sizeof(region))==0);
+ puts("PASS: full/partial I1 tiles match pixel-level packing");
+}
+
+static void test_batched_regions(void)
+{
+    static uint8_t image[ST7305_FRAMEBUFFER_SIZE], expected[ST7305_FRAMEBUFFER_SIZE];
+    const st7305_region_t regions[] = {{1, 4, 21, 19}, {369, 247, 396, 288}};
+    const st7305_render_t render = {320, 17, 164, false, true};
+    memset(s_fb, 0, sizeof(s_fb));
+    memset(image, 0x96, sizeof(image));
+    for (unsigned i = 0; i < 2; i++)
+    {
+        const st7305_region_t *r = &regions[i];
+        st7305_pack_i1_region(expected, image, ST7305_WIDTH / 8, r->x1, r->y1, r->x2, r->y2);
+    }
+    uint32_t initial = s_stats.requested;
+    uint32_t next;
+    esp_err_t status = st7305_submit_i1_regions(image, ST7305_WIDTH / 8, regions, 2, &render, &next);
+    assert(status == ESP_OK && next == initial + 1 && refresh_notifications == 1);
+    assert(s_regions == 2 && s_render.epoch == 17);
+    assert(memcmp(s_fb, expected, sizeof(s_fb)) == 0);
+    const st7305_region_t invalid[] = {{0, 0, 7, 3}, {0, 0, ST7305_WIDTH, 0}};
+    memset(image, 0xFF, sizeof(image));
+    status = st7305_submit_i1_regions(image, ST7305_WIDTH / 8, invalid, 2, &render, &next);
+    assert(status == ESP_ERR_INVALID_ARG && s_stats.requested == initial + 1);
+    assert(memcmp(s_fb, expected, sizeof(s_fb)) == 0);
+    puts("PASS: disjoint I1 regions are packed before one frame request");
+}
+
+static void test_status_windows(void)
+{
+    memset(s_fb, 0, sizeof(s_fb));
+    memset(s_panel_fb, 0, sizeof(s_panel_fb));
+    memset(wire_frame, 0, sizeof(wire_frame));
+    const size_t card_y42 = 4 * 75 + (299 - 42) / 4;
+    const size_t status_y17 = 197 * 75 + (299 - 17) / 4;
+    s_fb[card_y42] = 0xa2;
+    unsigned first = tx_calls;
+    esp_err_t result = st7305_refresh(100);
+    assert(result == ESP_OK && tx_calls == first + 1);
+    assert(transfers[first].column_low == 0x15 && transfers[first].column_high == 0x16 &&
+           transfers[first].row_first == 4 && transfers[first].row_last == 7);
+    assert(memcmp(wire_frame, s_fb, sizeof(s_fb)) == 0);
+
+    s_fb[status_y17] = 0x31;
+    s_fb[0] = 0xc2;
+    fail_tx_at = tx_calls + 2;
+    first = tx_calls;
+    result = st7305_refresh(100);
+    assert(result == ESP_FAIL && tx_calls == first + 2);
+    assert(transfers[first].column_low == 0x12 && transfers[first].column_high == 0x13 &&
+           transfers[first].row_first == 196 && transfers[first].row_last == 199);
+    assert(transfers[first + 1].column_low == 0x29 && transfers[first + 1].column_high == 0x2a);
+    assert(wire_frame[status_y17] == 0x31 && wire_frame[0] == 0xc2);
+
+    /* Restore the original body pixel after a partial write, without resending status. */
+    s_fb[0] = 0;
+    fail_tx_at = 0;
+    first = tx_calls;
+    result = st7305_refresh(100);
+    assert(result == ESP_OK && tx_calls == first + 1);
+    assert(transfers[first].column_low == 0x29 && transfers[first].column_high == 0x2a);
+    assert(memcmp(wire_frame, s_fb, sizeof(s_fb)) == 0);
+
+    /* Invalid panel RAM after wake/reset must use the known full-frame window. */
+    s_panel_valid = false;
+    s_compact = false;
+    first = tx_calls;
+    result = st7305_refresh(100);
+    assert(result == ESP_OK && tx_calls == first + 1 && s_panel_valid);
+    assert(transfers[first].column_low == 0x12 && transfers[first].column_high == 0x2a &&
+           transfers[first].row_first == 0 && transfers[first].row_last == 0xc7 &&
+           transfers[first].length == sizeof(s_fb));
+    assert(memcmp(wire_frame, s_fb, sizeof(s_fb)) == 0);
+    puts("PASS: separate status and card windows, compact address order and partial-write repair");
+}
+int main(void)
+{
+#ifdef _WIN32
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+    test_region_pack();
+    esp_err_t result = st7305_refresh(100);
+    assert(result == ESP_OK && s_stats.skipped == 1 && tx_calls == 0 && irq_enables == 0);
+
+    s_fb[0] = 1;
+    te_ready = false;
+    result = st7305_refresh(100);
+    assert(result == ESP_ERR_TIMEOUT && s_panel_valid && !irq_enabled && tx_calls == 0);
+
+    uint32_t delivered = 0;
+    s_stats.requested = 1;
+    te_ready = true;
+    publish_while_waiting = true;
+    publish_during_dma = true;
+    result = refresh_panel(ST7305_ACTIVE_FRAME_TIMEOUT_MS, true, &delivered);
+    assert(result == ESP_OK && tx_calls == 1 && s_stats.frames == 1 && s_panel_valid && !irq_enabled);
+    assert(last_sent == 1 && delivered == 1 && s_stats.requested == 3);
+    assert(s_trace[0].sequence == 1 && s_trace[0].request == 1 && !s_trace[0].unsynchronized);
+
+    /* Sequence 2 was replaced by 3. Discard an old queued TE and a late edge. */
+    inject_edge(4000);
+    next_te_delay_us = 5000;
+    next_te_age_us = 2000;
+    unsigned waits = te_waits;
+    result = refresh_panel(ST7305_ACTIVE_FRAME_TIMEOUT_MS, true, &delivered);
+    assert(result == ESP_OK && last_sent == 0x57 && delivered == 3 && !irq_enabled);
+    assert(te_waits == waits + 2 && s_stats.stale_te == 1 && s_stats.late_te == 1);
+    assert(s_trace[1].sequence == 2 && s_trace[1].te_edge == s_stats.te_edges &&
+           s_trace[1].te_to_spi_us < ST7305_TE_START_BUDGET_US && !s_trace[1].unsynchronized);
+
+    /* A paced duplicate advances on one TE, but does not write to SPI. */
+    s_render.paced = true;
+    s_stats.requested++;
+    waits = te_waits;
+    result = refresh_panel(ST7305_ACTIVE_FRAME_TIMEOUT_MS, true, &delivered);
+    assert(result == ESP_OK && tx_calls == 2 && delivered == 4 && te_waits == waits + 1 && !irq_enabled);
+    s_render.paced = false;
+    s_stats.requested++;
+    waits = te_waits;
+    result = refresh_panel(ST7305_ACTIVE_FRAME_TIMEOUT_MS, true, &delivered);
+    assert(result == ESP_OK && tx_calls == 2 && delivered == 5 && te_waits == waits && !irq_enabled);
+
+    /* An active frame falls back once if TE is absent, then uses TE again. */
+    s_fb[0] = 0x31;
+    s_stats.requested++;
+    te_ready = false;
+    result = refresh_panel(ST7305_ACTIVE_FRAME_TIMEOUT_MS, true, &delivered);
+    assert(result == ESP_OK && tx_calls == 3 && delivered == 6 && !irq_enabled);
+    assert(s_stats.te_wait_us >= 74000 && s_stats.te_wait_us <= 76000 && s_stats.fallback_frames == 1);
+    assert(s_trace[2].unsynchronized && s_trace[2].te_edge == 0 && s_trace[2].te_to_spi_us == 0);
+    te_ready = true;
+    s_stats.requested++;
+    result = refresh_panel(ST7305_ACTIVE_FRAME_TIMEOUT_MS, true, &delivered);
+    assert(result == ESP_OK && tx_calls == 3 && delivered == 7 && !irq_enabled);
+    s_fb[0] = 0x32;
+    s_stats.requested++;
+    result = refresh_panel(ST7305_ACTIVE_FRAME_TIMEOUT_MS, true, &delivered);
+    assert(result == ESP_OK && tx_calls == 4 && delivered == 8 && !irq_enabled);
+    assert(!s_trace[3].unsynchronized && s_trace[3].te_edge && s_stats.fallback_frames == 1);
+
+    s_fb[3] = 2;
+    s_stats.requested++;
+    fail_tx_at = tx_calls + 1;
+    result = refresh_panel(ST7305_ACTIVE_FRAME_TIMEOUT_MS, true, &delivered);
+    assert(result == ESP_FAIL && s_panel_valid && !irq_enabled && tx_calls == 5 && delivered == 8);
+    fail_tx_at = 0;
+    result = refresh_panel(ST7305_ACTIVE_FRAME_TIMEOUT_MS, true, &delivered);
+    assert(result == ESP_OK && s_panel_valid && !irq_enabled && tx_calls == 6 && delivered == 9 && s_stats.frames == 5);
+    s_paused = true;
+    result = st7305_refresh(100);
+    assert(result == ESP_ERR_INVALID_STATE && tx_calls == 6 && !irq_enabled);
+    assert(s_stats.timeouts == 2 && s_stats.failures == 3);
+    puts("PASS: frozen DMA, idle TE masking, paced duplicates, late TE, fallback, recovery and retry");
+    s_paused = false;
+    test_status_windows();
+    test_batched_regions();
+    return 0;
+}

@@ -1,0 +1,343 @@
+/* Drive the production protocol and transport callbacks with deterministic socket and TLS stubs. */
+#include <windows.h>
+#include <wincrypt.h>
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define MBEDTLS_ERR_SSL_TIMEOUT -1
+#define MBEDTLS_ERR_SSL_WANT_WRITE -2
+#define MBEDTLS_ERR_NET_SEND_FAILED -3
+#define MBEDTLS_ERR_SSL_WANT_READ -4
+#define MBEDTLS_ERR_NET_RECV_FAILED -5
+#define MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY -6
+#define ESP_OK 0
+#define ESP_ERR_ESP_TLS_TCP_CLOSED_FIN 1
+#define ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT 2
+#define ESP_ERR_MBEDTLS_SSL_WRITE_FAILED 3
+#define ESP_ERR_MBEDTLS_SSL_READ_FAILED 4
+#define ERR_TCP_TRANSPORT_CONNECTION_TIMEOUT 0
+#define ERR_TCP_TRANSPORT_CONNECTION_CLOSED_BY_FIN -1
+#define ERR_TCP_TRANSPORT_CONNECTION_FAILED -2
+typedef int esp_err_t;
+typedef SSIZE_T ssize_t;
+typedef void *esp_transport_handle_t;
+static int64_t now;
+
+static int64_t esp_timer_get_time(void)
+{
+  return now;
+}
+
+static const unsigned char *wire_rx;
+static size_t wire_len, wire_pos, fragment;
+static unsigned char wire_tx[4096];
+static size_t wire_sent;
+
+#define recv proxy_test_recv
+static ssize_t recv(int fd, void *dst, size_t length, int flags)
+{
+  (void)fd;
+  (void)flags;
+  size_t remaining = wire_len - wire_pos;
+  if (!remaining)
+  {
+    errno = EAGAIN;
+    return -1;
+  }
+  size_t count = remaining < length ? remaining : length;
+  if (count > fragment)
+  {
+    count = fragment;
+  }
+  memcpy(dst, wire_rx + wire_pos, count);
+  wire_pos += count;
+  return (ssize_t)count;
+}
+#define send proxy_test_send
+static ssize_t send(int fd, const void *src, size_t length, int flags)
+{
+  (void)fd;
+  (void)flags;
+  if (!fragment)
+  {
+    errno = EAGAIN;
+    return -1;
+  }
+  size_t count = length < fragment ? length : fragment;
+  assert(wire_sent + count <= sizeof(wire_tx));
+  memcpy(wire_tx + wire_sent, src, count);
+  wire_sent += count;
+  return (ssize_t)count;
+}
+static void mbedtls_platform_zeroize(void *dst, size_t size)
+{
+  SecureZeroMemory(dst, size);
+}
+static int mbedtls_base64_encode(unsigned char *dst, size_t capacity, size_t *dst_len,
+                                 const unsigned char *src, size_t length)
+{
+  DWORD written = (DWORD)capacity;
+  BOOL ok = CryptBinaryToStringA(src, (DWORD)length, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                                 (char *)dst, &written);
+  if (!ok)
+  {
+    return -1;
+  }
+  *dst_len = written;
+  return 0;
+}
+/* INSERT_DECLARATIONS */
+
+typedef struct
+{
+  bool wait_before_write;
+  int read_result;
+} tls_stub_t;
+
+typedef struct
+{
+  const device_proxy_config_t *config;
+  int socket_fd;
+  proxy_state_t state;
+  query_proxy_error_t error;
+  int64_t deadline;
+  bool async_read;
+  tls_stub_t tls;
+  unsigned char buffer[PROXY_BUFFER_CAPACITY];
+  size_t size;
+  size_t cursor;
+} proxy_transport_t;
+
+static unsigned poll_count;
+
+static void *esp_transport_get_context_data(esp_transport_handle_t transport)
+{
+  return transport;
+}
+
+static int poll_socket(const proxy_transport_t *proxy, bool write, int64_t timeout)
+{
+  (void)proxy;
+  assert(write && timeout > 0);
+  poll_count++;
+  return 1;
+}
+
+static int mbedtls_ssl_write(tls_stub_t *tls, const unsigned char *data, size_t length)
+{
+  if (tls->wait_before_write)
+  {
+    tls->wait_before_write = false;
+    return MBEDTLS_ERR_SSL_WANT_WRITE;
+  }
+  ssize_t sent = send(0, data, length, 0);
+  return (int)sent;
+}
+
+static int mbedtls_ssl_read(tls_stub_t *tls, unsigned char *data, size_t length)
+{
+  (void)data;
+  (void)length;
+  return tls->read_result;
+}
+
+/* INSERT_PROTOCOL_AND_IO */
+
+static void input(const unsigned char *bytes, size_t length, size_t amount)
+{
+  wire_rx = bytes;
+  wire_len = length;
+  wire_pos = 0;
+  fragment = amount;
+}
+
+static void reset(proxy_transport_t *p)
+{
+  memset(p->buffer, 0, sizeof(p->buffer));
+  p->size = 0;
+  p->cursor = 0;
+  p->error = (query_proxy_error_t){0};
+}
+
+static proxy_result_t http_reply(proxy_transport_t *p)
+{
+  proxy_result_t result = PROXY_PENDING;
+  for (int i = 0; result == PROXY_PENDING && i < 8192; ++i)
+  {
+    result = receive_http_reply(p);
+  }
+  return result;
+}
+
+static proxy_result_t socks_reply(proxy_transport_t *p)
+{
+  proxy_result_t result = PROXY_PENDING;
+  for (int i = 0; result == PROXY_PENDING && i < 300; ++i)
+  {
+    result = receive_socks_reply(p);
+  }
+  return result;
+}
+
+static void test_http(void)
+{
+  device_proxy_config_t config = {.enabled = true};
+  proxy_transport_t proxy = {.config = &config, .deadline = 1000};
+  const char request[] = "CONNECT origin.example:443 HTTP/1.1\r\nHost: origin.example:443\r\n\r\n";
+  bool ok = begin_http(&proxy, "origin.example", 443);
+  assert(ok && proxy.state == PROXY_HTTP_SEND && proxy.size == strlen(request));
+  assert(memcmp(proxy.buffer, request, proxy.size) == 0);
+
+  reset(&proxy);
+  strcpy(config.username, "user");
+  strcpy(config.password, "pass");
+  const char auth[] = "CONNECT origin.example:443 HTTP/1.1\r\nHost: origin.example:443\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n";
+  ok = begin_http(&proxy, "origin.example", 443);
+  assert(ok && proxy.size == strlen(auth));
+  assert(memcmp(proxy.buffer, auth, proxy.size) == 0);
+  fragment = 0;
+  proxy_result_t status = send_proxy_message(&proxy);
+  assert(status == PROXY_PENDING && proxy.cursor == 0);
+  fragment = 5;
+  while (status == PROXY_PENDING)
+  {
+    status = send_proxy_message(&proxy);
+  }
+  assert(status == PROXY_READY);
+  assert(wire_sent == strlen(auth) && memcmp(wire_tx, auth, wire_sent) == 0);
+  for (size_t i = 0; i < wire_sent; ++i)
+  {
+    assert(proxy.buffer[i] == 0);
+  }
+
+  const unsigned char confirmed[] =
+      "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204\r\nIgnored: yes\r\n\r\nTLS";
+  for (size_t step = 1; step <= sizeof(confirmed); ++step)
+  {
+    reset(&proxy);
+    input(confirmed, sizeof(confirmed) - 1, step);
+    status = http_reply(&proxy);
+    assert(status == PROXY_READY);
+    unsigned char output[3];
+    int count = tls_receive(&proxy, output, sizeof(output));
+    assert(count > 0 && count <= sizeof(output));
+    assert(memcmp(output, "TLS", count) == 0);
+  }
+
+  reset(&proxy);
+  const unsigned char denied[] = "HTTP/1.0 407 Proxy Authentication Required\r\n\r\n";
+  input(denied, sizeof(denied) - 1, 1);
+  status = http_reply(&proxy);
+  assert(status == PROXY_FAILED && strcmp(proxy.error.stage, "proxy_auth") == 0);
+  assert(errno == EACCES);
+
+  reset(&proxy);
+  const unsigned char invalid[] = "HTTP/1.0 200\rX\r\n\r\n";
+  input(invalid, sizeof(invalid) - 1, 2);
+  status = http_reply(&proxy);
+  assert(status == PROXY_FAILED && strcmp(proxy.error.stage, "proxy_tunnel") == 0);
+
+  reset(&proxy);
+  unsigned char oversized[PROXY_BUFFER_CAPACITY];
+  memset(oversized, 'x', sizeof(oversized));
+  input(oversized, sizeof(oversized), 79);
+  status = http_reply(&proxy);
+  assert(status == PROXY_FAILED && errno == EMSGSIZE);
+}
+
+static void test_socks(void)
+{
+  device_proxy_config_t config = {.enabled = true, .username = "user", .password = "pass"};
+  proxy_transport_t proxy = {.config = &config, .deadline = 1000};
+  begin_socks(&proxy);
+  assert(proxy.size == 3 && memcmp(proxy.buffer, "\x05\x01\x02", 3) == 0);
+  begin_socks_auth(&proxy);
+  assert(proxy.size == 11 && memcmp(proxy.buffer, "\x01\x04user\x04pass", 11) == 0);
+  config.username[0] = 0;
+  config.password[0] = 0;
+  begin_socks(&proxy);
+  assert(proxy.size == 3 && memcmp(proxy.buffer, "\x05\x01\x00", 3) == 0);
+  begin_socks_connect(&proxy, "origin.example", 443);
+  const unsigned char socks_connect[] = "\x05\x01\x00\x03\x0eorigin.example\x01\xbb";
+  assert(proxy.size == sizeof(socks_connect) - 1);
+  assert(memcmp(proxy.buffer, socks_connect, proxy.size) == 0);
+  memset(config.username, 'u', 255);
+  memset(config.password, 'p', 255);
+  begin_socks_auth(&proxy);
+  assert(proxy.size == 513 && proxy.buffer[1] == 255 && proxy.buffer[257] == 255);
+
+  const unsigned char socks_v4[] = {5, 0, 0, 1, 127, 0, 0, 1, 1, 187, 'T'};
+  const unsigned char socks_v6[] = {5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                    0, 0, 0, 1, 1, 187, 'T'};
+  const unsigned char socks_dns[] = {5, 0, 0, 3, 3, 'f', 'o', 'o', 1, 187, 'T'};
+  const struct { const unsigned char *bytes; size_t len; } replies[] = {
+    {socks_v4, sizeof(socks_v4)}, {socks_v6, sizeof(socks_v6)}, {socks_dns, sizeof(socks_dns)}
+  };
+  for (size_t i = 0; i < sizeof(replies) / sizeof(replies[0]); ++i)
+  {
+    for (size_t step = 1; step <= replies[i].len; ++step)
+    {
+      reset(&proxy);
+      input(replies[i].bytes, replies[i].len, step);
+      proxy_result_t status = socks_reply(&proxy);
+      assert(status == PROXY_READY);
+      assert(wire_pos == replies[i].len - 1);
+      unsigned char payload;
+      int received = tls_receive(&proxy, &payload, 1);
+      assert(received == 1 && payload == 'T');
+      received = tls_receive(&proxy, &payload, 1);
+      assert(received == MBEDTLS_ERR_SSL_WANT_READ);
+    }
+  }
+  reset(&proxy);
+  const unsigned char refused[] = {5, 5, 0, 1};
+  input(refused, sizeof(refused), 1);
+  proxy_result_t status = socks_reply(&proxy);
+  assert(status == PROXY_FAILED && errno == EPROTO);
+  reset(&proxy);
+  const unsigned char malformed[] = {5, 0, 0, 3, 0, 0, 0};
+  input(malformed, sizeof(malformed), 1);
+  status = socks_reply(&proxy);
+  assert(status == PROXY_FAILED && errno == EPROTO);
+}
+
+static void test_connected_io(void)
+{
+  proxy_transport_t proxy = {.state = PROXY_CONNECTED, .deadline = 1000, .async_read = true,
+                              .tls = {.wait_before_write = true, .read_result = MBEDTLS_ERR_SSL_WANT_READ}};
+  const char data[] = "POST payload split across several TLS records";
+  const int length = sizeof(data) - 1;
+  fragment = 5;
+  wire_sent = 0;
+  int written = proxy_write(&proxy, data, length, 1000);
+  assert(written == length && poll_count == 1);
+  assert(wire_sent == length && memcmp(wire_tx, data, length) == 0);
+
+  char buffer;
+  int read = proxy_read(&proxy, &buffer, 1, 1000);
+  assert(read == ERR_TCP_TRANSPORT_CONNECTION_TIMEOUT && errno == EAGAIN);
+  proxy.tls.read_result = MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY;
+  read = proxy_read(&proxy, &buffer, 1, 1000);
+  assert(read == ERR_TCP_TRANSPORT_CONNECTION_CLOSED_BY_FIN && errno == ENOTCONN);
+
+  now = proxy.deadline;
+  unsigned char payload = 'X';
+  written = tls_send(&proxy, &payload, 1);
+  assert(written == MBEDTLS_ERR_SSL_TIMEOUT);
+  read = tls_receive(&proxy, &payload, 1);
+  assert(read == MBEDTLS_ERR_SSL_TIMEOUT);
+  written = proxy_write(&proxy, data, length, 1000);
+  assert(written == ERR_TCP_TRANSPORT_CONNECTION_TIMEOUT && errno == ETIMEDOUT);
+}
+
+int main(void)
+{
+  test_http();
+  test_socks();
+  test_connected_io();
+  int output = puts("PASS: HTTP CONNECT, SOCKS5, TLS record writes, EOF and deadline");
+  return output < 0;
+}

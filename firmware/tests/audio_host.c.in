@@ -1,0 +1,460 @@
+/* Real production source is inserted below; only external I/O is simulated. */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <setjmp.h>
+
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_NO_MEM 0x101
+#define ESP_ERR_INVALID_ARG 0x102
+#define ESP_ERR_INVALID_STATE 0x103
+#define ESP_ERR_INVALID_SIZE 0x104
+#define ESP_ERR_NOT_SUPPORTED 0x106
+#define ESP_ERR_TIMEOUT 0x107
+#define ESP_ERR_INVALID_RESPONSE 0x108
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
+#define ESP_LOGI(...) ((void)0)
+/* AUDIO_HEADER */
+/* WAVE_HEADER */
+/* WAVE_SOURCE */
+
+#define BOARD_MIC_I2S_PORT 0
+#define BOARD_AMP_I2S_PORT 1
+#define BOARD_MIC_CLK_GPIO 3
+#define BOARD_MIC_DATA_GPIO 4
+#define BOARD_AMP_BCLK_GPIO 5
+#define BOARD_AMP_WS_GPIO 6
+#define BOARD_AMP_DATA_GPIO 7
+#define GPIO_MODE_OUTPUT 1
+#define SIG_GPIO_OUT_IDX 0
+#define MALLOC_CAP_SPIRAM 1
+#define MALLOC_CAP_8BIT 2
+#define I2S_ROLE_MASTER 0
+#define I2S_DATA_BIT_WIDTH_16BIT 16
+#define I2S_DATA_BIT_WIDTH_32BIT 32
+#define I2S_SLOT_MODE_MONO 1
+#define I2S_SLOT_MODE_STEREO 2
+#define I2S_PDM_DSR_16S 16
+#define I2S_PDM_SLOT_LEFT 1
+#define I2S_GPIO_UNUSED -1
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(p) ((void)(p))
+#define portEXIT_CRITICAL(p) ((void)(p))
+#define portMAX_DELAY UINT32_MAX
+#define pdMS_TO_TICKS(n) (n)
+#define pdPASS 1
+#define pdTRUE 1
+#define pdFALSE 0
+typedef int portMUX_TYPE;
+typedef int *SemaphoreHandle_t;
+typedef int BaseType_t;
+typedef unsigned TickType_t;
+typedef struct { int id; bool enabled; } host_channel;
+typedef host_channel *i2s_chan_handle_t;
+typedef struct { int id, dma_desc_num, dma_frame_num; bool auto_clear, auto_clear_after_cb; } i2s_chan_config_t;
+typedef struct { int clk, din; } i2s_pdm_rx_gpio_config_t;
+typedef struct { int sample_rate_hz, dn_sample_mode; } host_clock;
+typedef struct { int data_bit_width, slot_mode, slot_mask; } host_slot;
+typedef struct { host_clock clk_cfg; host_slot slot_cfg; i2s_pdm_rx_gpio_config_t gpio_cfg; } i2s_pdm_rx_config_t;
+typedef struct { int mclk, bclk, ws, dout, din; } host_std_gpio;
+typedef struct { host_clock clk_cfg; host_slot slot_cfg; host_std_gpio gpio_cfg; } i2s_std_config_t;
+#define I2S_CHANNEL_DEFAULT_CONFIG(port, role) ((i2s_chan_config_t){.id=(port)})
+#define I2S_PDM_RX_CLK_DEFAULT_CONFIG(rate) ((host_clock){.sample_rate_hz=(rate)})
+#define I2S_STD_CLK_DEFAULT_CONFIG(rate) ((host_clock){.sample_rate_hz=(rate)})
+#define I2S_PDM_RX_SLOT_PCM_FMT_DEFAULT_CONFIG(bits, mode) ((host_slot){(bits),(mode)})
+#define I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(bits, mode) ((host_slot){(bits),(mode)})
+
+static host_channel host_tx = {1, false}, host_rx = {0, false};
+static int scenario, semaphore_count, take_count, write_calls, preload_calls;
+static int enable_count, disable_count, amp_rises, amp_falls, read_calls;
+static bool amp, amp_power, heap_fail, mic_fail, injected, mic_hold;
+static int64_t now_us;
+static size_t ring_bytes, wire_bytes;
+static unsigned char wire[512 * 1024];
+static void (*worker)(void *);
+static jmp_buf worker_done;
+
+static esp_err_t board_amp_power(bool enable)
+{
+    if (!enable)
+    {
+        assert(!amp);
+    }
+    amp_power = enable;
+    return ESP_OK;
+}
+static void board_amp_enable(bool enable)
+{
+    if (enable) {
+        assert(amp_power && host_tx.enabled);
+        assert(ring_bytes == 4 * 256 * 2 * sizeof(int32_t));
+        amp_rises++;
+    } else amp_falls++;
+    amp = enable;
+}
+static esp_err_t gpio_hold_en(int pin)
+{
+    assert(pin == BOARD_MIC_CLK_GPIO);
+    if (scenario == 19)
+    {
+        return ESP_FAIL;
+    }
+    mic_hold = true;
+    return ESP_OK;
+}
+static esp_err_t gpio_hold_dis(int pin)
+{
+    assert(pin == BOARD_MIC_CLK_GPIO);
+    if (scenario == 20 && mic_hold)
+    {
+        return ESP_FAIL;
+    }
+    mic_hold = false;
+    return ESP_OK;
+}
+static esp_err_t gpio_set_level(int pin, int level) { (void)pin; assert(level == 0); return ESP_OK; }
+static esp_err_t gpio_set_direction(int pin, int mode) { (void)pin; (void)mode; return ESP_OK; }
+static void esp_rom_gpio_connect_out_signal(int pin, int signal, bool invert, bool oen) { (void)pin; (void)signal; (void)invert; (void)oen; }
+static void *heap_caps_malloc(size_t bytes, int caps) { (void)caps; return heap_fail ? NULL : malloc(bytes); }
+static void heap_caps_free(void *p) { free(p); }
+static SemaphoreHandle_t xSemaphoreCreateBinary(void) { return &semaphore_count; }
+static int amp_gate_count = 1;
+static SemaphoreHandle_t xSemaphoreCreateMutex(void) { return &amp_gate_count; }
+static void vSemaphoreDelete(SemaphoreHandle_t s) { (void)s; }
+static BaseType_t xSemaphoreGive(SemaphoreHandle_t s) { ++*s; return pdTRUE; }
+static BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t timeout)
+{
+    (void)timeout;
+    if (s == &semaphore_count && take_count++) longjmp(worker_done, 1);
+    assert(*s > 0); --*s; return pdTRUE;
+}
+static BaseType_t xTaskCreate(void (*task)(void *), const char *name, unsigned stack,
+                            void *arg, unsigned priority, void *handle)
+{
+    (void)name; (void)stack; (void)arg; (void)priority; (void)handle;
+    worker = task; return pdPASS;
+}
+static int64_t esp_timer_get_time(void) { now_us += 1000; return now_us; }
+static void vTaskDelay(TickType_t ticks) { now_us += (int64_t)ticks * 1000; }
+static esp_err_t i2s_new_channel(const i2s_chan_config_t *cfg, i2s_chan_handle_t *tx, i2s_chan_handle_t *rx)
+{
+    if (rx && mic_fail) return ESP_FAIL;
+    if (tx) { assert(cfg->id == 1); assert(cfg->auto_clear || cfg->auto_clear_after_cb); *tx = &host_tx; }
+    if (rx) *rx = &host_rx;
+    return ESP_OK;
+}
+static esp_err_t i2s_del_channel(i2s_chan_handle_t ch)
+{
+    assert(!ch->enabled);
+    if (ch == &host_tx) ring_bytes = 0;
+    return ESP_OK;
+}
+static esp_err_t i2s_channel_init_std_mode(i2s_chan_handle_t ch, const i2s_std_config_t *cfg) { (void)ch; assert(cfg->slot_cfg.data_bit_width == 32); return ESP_OK; }
+static esp_err_t i2s_channel_init_pdm_rx_mode(i2s_chan_handle_t ch, const i2s_pdm_rx_config_t *cfg) { (void)ch; (void)cfg; return ESP_OK; }
+static esp_err_t i2s_channel_reconfig_pdm_rx_gpio(i2s_chan_handle_t ch, const i2s_pdm_rx_gpio_config_t *cfg) { (void)ch; (void)cfg; return ESP_OK; }
+static esp_err_t i2s_channel_enable(i2s_chan_handle_t ch)
+{
+    assert(!ch->enabled); ch->enabled = true;
+    if (ch == &host_tx) { assert(!amp); enable_count++; }
+    return ESP_OK;
+}
+static esp_err_t i2s_channel_disable(i2s_chan_handle_t ch)
+{
+    assert(ch->enabled);
+    if ((scenario == 15 && ch == &host_tx) || (scenario == 16 && ch == &host_rx)) {
+        assert(!amp); return ESP_FAIL;
+    }
+    if (ch == &host_tx) { assert(!amp); disable_count++; ring_bytes = 0; }
+    ch->enabled = false; return ESP_OK;
+}
+static esp_err_t i2s_channel_preload_data(i2s_chan_handle_t ch, const void *data, size_t bytes, size_t *loaded)
+{
+    assert(ch == &host_tx && !ch->enabled && !amp);
+    const unsigned char *p = data;
+    for (size_t i = 0; i < bytes; ++i) assert(p[i] == 0);
+    preload_calls++;
+    if (scenario == 11 && !injected) {
+        if (ring_bytes == 0) { *loaded = 128; ring_bytes += *loaded; return ESP_OK; }
+        injected = true; *loaded = 0; return ESP_FAIL;
+    }
+    *loaded = bytes;
+    if (scenario == 2 && *loaded > 128) *loaded = 128;
+    ring_bytes += *loaded;
+    assert(ring_bytes <= 8192);
+    if (scenario == 17 && !injected && ring_bytes == 8192) {
+        injected = true; audio_cancel(); assert(!amp);
+    }
+    return ESP_OK;
+}
+static esp_err_t i2s_channel_write(i2s_chan_handle_t ch, const void *data, size_t bytes, size_t *sent, unsigned timeout)
+{
+    assert(ch == &host_tx && ch->enabled); assert(timeout > 0 && timeout <= 100);
+    write_calls++;
+    if (scenario == 4 || (!injected && scenario == 5)) {
+        injected = true; *sent = 0;
+        return scenario == 4 ? ESP_ERR_TIMEOUT : ESP_OK;
+    }
+    if (!injected && scenario == 6 && amp) {
+        injected = true; audio_cancel(); assert(!amp);
+    }
+    if (!injected && scenario == 14 && amp) {
+        injected = true;
+        /* The worker cannot finish while inside this mock I/O call. Sleep must
+           lower EN even when its bounded drain wait times out. */
+        assert(audio_quiesce() == ESP_ERR_TIMEOUT);
+        assert(!amp);
+    }
+    *sent = bytes;
+    if ((scenario == 2 || scenario == 3) && *sent > 64) *sent = 64;
+    assert(wire_bytes + *sent <= sizeof(wire));
+    memcpy(wire + wire_bytes, data, *sent); wire_bytes += *sent;
+    if (scenario == 3) return ESP_ERR_TIMEOUT;
+    return ESP_OK;
+}
+static esp_err_t i2s_channel_read(i2s_chan_handle_t ch, void *data, size_t bytes, size_t *read, unsigned timeout)
+{
+    (void)timeout; assert(ch == &host_rx && ch->enabled);
+    int16_t *samples = data;
+    for (size_t i = 0; i < bytes / sizeof(*samples); ++i) samples[i] = (i & 1) ? -2000 : 2000;
+    *read = bytes; read_calls++; return ESP_OK;
+}
+/* AUDIO_SOURCE */
+
+static void run_worker_once(void)
+{
+    assert(worker && semaphore_count == 1);
+    take_count = 0;
+    if (setjmp(worker_done) == 0) worker(NULL);
+    assert(audio_status().mode == AUDIO_IDLE);
+    assert((!host_tx.enabled || scenario == 15) && !amp && !amp_power);
+}
+static void check_output(void)
+{
+    assert(enable_count == disable_count && enable_count > 0);
+    assert(amp_rises > 0 && preload_calls > 0);
+    assert(wire_bytes % (2 * sizeof(int32_t)) == 0);
+    const int32_t *frames = (const int32_t *)wire;
+    bool nonzero = false;
+    for (size_t i = 0; i < wire_bytes / sizeof(int32_t); i += 2) {
+        assert(frames[i] == frames[i + 1]);
+        if (frames[i]) nonzero = true;
+    }
+    assert(nonzero);
+}
+static void check_complete_cue(audio_waveform_t waveform)
+{
+    /* Compare the accepted wire bytes, including retries, against the real PCM
+       sequence. Partial writes must neither duplicate nor skip any frame. */
+    const int32_t *frames = (const int32_t *)wire;
+    size_t count = wire_bytes / (2 * sizeof(int32_t)), first = 0;
+    while (first < count && frames[first * 2] == 0) ++first;
+    assert(first > 0 && first < count);
+    size_t start = first - 1;
+    unsigned length = audio_waveform_length(waveform);
+    assert(count >= start + length);
+    for (unsigned i = 0; i < length; ++i)
+        assert(frames[(start + i) * 2] == (int32_t)audio_waveform_sample(waveform, i) * 65536);
+    for (size_t i = start + length; i < count; ++i) assert(frames[i * 2] == 0);
+}
+static void check_waves(void)
+{
+    for (unsigned wave = 0; wave < AUDIO_WAVE_COUNT; ++wave) {
+        unsigned n = audio_waveform_length((audio_waveform_t)wave);
+        assert(n > 100 && n <= 16000 * 2);
+        int64_t sum = 0; int peak = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            int sample = audio_waveform_sample((audio_waveform_t)wave, i);
+            int magnitude = sample < 0 ? -sample : sample;
+            assert(magnitude <= 2048);
+            if (magnitude > peak) peak = magnitude;
+            sum += sample;
+        }
+        assert(peak > 0);
+        assert(sum == 0);
+        assert(audio_waveform_sample((audio_waveform_t)wave, 0) == 0);
+        assert(audio_waveform_sample((audio_waveform_t)wave, n - 1) == 0);
+        assert(audio_waveform_sample((audio_waveform_t)wave, n) == 0);
+        assert(audio_waveform_sample((audio_waveform_t)wave, UINT32_MAX) == 0);
+    }
+    assert(audio_waveform_length(AUDIO_WAVE_COUNT) == 0);
+    assert(audio_waveform_length((audio_waveform_t)-1) == 0);
+    assert(audio_waveform_sample(AUDIO_WAVE_COUNT, 0) == 0);
+    assert(audio_waveform_fade(2000, 0, 1000) == 0);
+    assert(audio_waveform_fade(2000, 999, 1000) == 0);
+    assert(audio_waveform_fade(-2000, 500, 1000) == -2000);
+    assert(audio_waveform_fade(2000, 0, 0) == 0);
+    int previous = 0;
+    for (unsigned i = 0; i < 160; ++i) {
+        int faded = audio_waveform_fade(2000, i, 1000);
+        assert(faded >= previous && faded <= 2000);
+        assert(audio_waveform_fade(-2000, i, 1000) == -faded);
+        assert(audio_waveform_fade(2000, 999 - i, 1000) == faded);
+        previous = faded;
+    }
+}
+int main(int argc, char **argv)
+{
+    assert(argc == 2); scenario = atoi(argv[1]);
+    if (scenario == 0) { check_waves(); puts("PASS: cue lengths, amplitude, zero mean, fades and invalid positions"); return 0; }
+    heap_fail = scenario == 8; mic_fail = scenario == 9;
+    esp_err_t init = audio_init();
+    if (scenario == 11 && init != ESP_OK) {
+        assert(!amp && !host_tx.enabled);
+        assert(injected);
+        assert(audio_init() == ESP_OK);
+        assert(audio_play_cue(AUDIO_CUE_SUCCESS) == ESP_OK);
+        run_worker_once(); check_output(); check_complete_cue(AUDIO_WAVE_SUCCESS);
+        puts("PASS: partial DMA preload failure is recoverable with fresh output state"); return 0;
+    }
+    assert(init == ESP_OK && audio_status().ready);
+    if (scenario == 18 || scenario == 19 || scenario == 20)
+    {
+        esp_err_t result = audio_shutdown_hold();
+        assert(result == ESP_ERR_INVALID_STATE);
+        result = audio_quiesce();
+        assert(result == ESP_OK);
+        result = audio_shutdown_hold();
+        if (scenario == 19)
+        {
+            assert(result == ESP_FAIL && !mic_hold);
+        }
+        else
+        {
+            assert(result == ESP_OK && mic_hold);
+        }
+        result = audio_shutdown_release();
+        if (scenario == 20)
+        {
+            assert(result == ESP_FAIL && mic_hold);
+            scenario = 18;
+            result = audio_shutdown_release();
+        }
+        assert(result == ESP_OK && !mic_hold);
+        audio_resume();
+        result = audio_record();
+        assert(result == ESP_OK);
+        run_worker_once();
+        assert(audio_status().last_error == ESP_OK);
+        puts("PASS: microphone shutdown hold, failure handling and recording after rollback");
+        return 0;
+    }
+    assert(!amp);
+    assert(audio_play_cue((audio_cue_t)-1) == ESP_ERR_INVALID_ARG);
+    assert(audio_play_cue(AUDIO_CUE_COUNT) == ESP_ERR_INVALID_ARG);
+    if (scenario == 8 || scenario == 9) {
+        assert(audio_record() == ESP_OK);
+        run_worker_once();
+        assert(audio_status().last_error != ESP_OK);
+        assert(audio_status().ready);
+    }
+    assert((scenario == 13 ? audio_test_tone() : audio_play_cue(AUDIO_CUE_SUCCESS)) == ESP_OK);
+    assert(audio_status().mode == AUDIO_TONE);
+    assert(audio_test_tone() == ESP_ERR_INVALID_STATE);
+    assert(audio_record() == ESP_ERR_INVALID_STATE);
+    if (scenario == 7) {
+        assert(audio_quiesce() == ESP_ERR_TIMEOUT);
+        assert(!amp);
+        assert(audio_play_cue(AUDIO_CUE_NOTICE) == ESP_ERR_INVALID_STATE);
+        run_worker_once();
+        assert(amp_rises == 0);
+        assert(audio_quiesce() == ESP_OK);
+        audio_resume();
+        assert(audio_play_cue(AUDIO_CUE_NOTICE) == ESP_OK);
+        run_worker_once(); check_output(); check_complete_cue(AUDIO_WAVE_NOTICE);
+        puts("PASS: sleep cancels queued work, keeps EN low and resumes"); return 0;
+    }
+    run_worker_once();
+    if (scenario == 15) {
+        assert(audio_status().last_error != ESP_OK && host_tx.enabled);
+        assert(!audio_status().ready && audio_init() != ESP_OK);
+        assert(audio_play_cue(AUDIO_CUE_NOTICE) != ESP_OK);
+        assert(audio_record() != ESP_OK);
+        assert(audio_quiesce() != ESP_OK);
+        assert(!amp);
+        puts("PASS: failed TX stop rejects work and cannot report a successful sleep barrier"); return 0;
+    }
+    if (scenario == 4 || scenario == 5 || scenario == 11) {
+        assert(audio_status().last_error != ESP_OK && audio_status().errors == 1);
+        assert(!amp);
+        if (scenario == 11) {
+            assert(injected && amp_rises == 0);
+            wire_bytes = 0;
+            assert(audio_play_cue(AUDIO_CUE_SUCCESS) == ESP_OK);
+            run_worker_once(); check_output(); check_complete_cue(AUDIO_WAVE_SUCCESS);
+            assert(audio_status().last_error == ESP_OK);
+            puts("PASS: partial DMA preload failure keeps EN low and rebuilds output for retry"); return 0;
+        }
+        puts(scenario == 4 ? "PASS: repeated zero-progress timeouts stop with EN low" :
+             "PASS: successful I/O with zero progress is rejected with EN low"); return 0;
+    }
+    assert(audio_status().last_error == ESP_OK);
+    if (scenario == 17) {
+        assert(injected && amp_rises == 0 && enable_count == 0);
+        assert(audio_play_cue(AUDIO_CUE_SUCCESS) == ESP_OK);
+        run_worker_once(); check_output(); check_complete_cue(AUDIO_WAVE_SUCCESS);
+        puts("PASS: cancel after full preload avoids re-priming a full ring and permits replay"); return 0;
+    }
+    if (scenario == 6) {
+        assert(injected);
+        wire_bytes = 0;
+        assert(audio_play_cue(AUDIO_CUE_SUCCESS) == ESP_OK);
+        run_worker_once(); check_output(); check_complete_cue(AUDIO_WAVE_SUCCESS);
+        puts("PASS: cancel lowers EN synchronously, drains worker and replays fresh samples"); return 0;
+    }
+    if (scenario == 14) {
+        assert(injected && amp_rises == 1);
+        assert(audio_quiesce() == ESP_OK);
+        audio_resume(); wire_bytes = 0;
+        assert(audio_play_cue(AUDIO_CUE_SUCCESS) == ESP_OK);
+        run_worker_once(); check_output(); check_complete_cue(AUDIO_WAVE_SUCCESS);
+        puts("PASS: sleep during active output lowers EN before timeout and resumes cleanly"); return 0;
+    }
+    check_output();
+    check_complete_cue(scenario == 13 ? AUDIO_WAVE_TEST : AUDIO_WAVE_SUCCESS);
+    if (scenario == 16) {
+        assert(audio_record() == ESP_OK);
+        run_worker_once();
+        assert(audio_status().last_error != ESP_OK && host_rx.enabled);
+        assert(!audio_status().ready && audio_init() != ESP_OK);
+        assert(audio_play_cue(AUDIO_CUE_NOTICE) != ESP_OK);
+        assert(audio_record() != ESP_OK);
+        assert(audio_quiesce() != ESP_OK);
+        assert(!amp);
+        puts("PASS: failed RX stop rejects work and cannot report a successful sleep barrier"); return 0;
+    }
+    if (scenario == 10) {
+        size_t first_bytes = wire_bytes;
+        unsigned char *first = malloc(first_bytes); assert(first);
+        memcpy(first, wire, first_bytes); wire_bytes = 0;
+        assert(audio_play_cue(AUDIO_CUE_SUCCESS) == ESP_OK);
+        run_worker_once();
+        assert(wire_bytes == first_bytes && !memcmp(first, wire, first_bytes));
+        free(first); check_output();
+        puts("PASS: repeated playback uses fresh silent DMA and identical cue samples");
+    } else if (scenario == 12) {
+        assert(audio_record() == ESP_OK && audio_status().mode == AUDIO_RECORDING);
+        run_worker_once(); assert(read_calls > 0 && audio_status().samples == 32000);
+        wire_bytes = 0;
+        assert(audio_play_recording() == ESP_OK && audio_status().mode == AUDIO_PLAYING);
+        run_worker_once(); check_output();
+        puts("PASS: recording and playback remain available with optional capture hardware");
+    } else {
+        switch (scenario) {
+        case 1: puts("PASS: startup silence, stereo cue samples, EN and channel lifecycle"); break;
+        case 2: puts("PASS: partial DMA preload and partial writes preserve every PCM frame"); break;
+        case 3: puts("PASS: timeout with partial write progress preserves every PCM frame"); break;
+        case 8: puts("PASS: recording PSRAM allocation failure leaves cues available"); break;
+        case 9: puts("PASS: microphone channel creation failure leaves cues available"); break;
+        case 13: puts("PASS: diagnostic test tone uses the complete bounded waveform"); break;
+        default: assert(!"Unhandled audio test scenario");
+        }
+    }
+    return 0;
+}

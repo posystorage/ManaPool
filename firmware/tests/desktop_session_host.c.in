@@ -1,0 +1,116 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int esp_err_t;
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(lock) ((void)(lock))
+#define portEXIT_CRITICAL(lock) ((void)(lock))
+#define ESP_OK 0
+enum { ESP_TIMER_TASK, UI_EVENT_DATA = 2 };
+
+typedef struct
+{
+    void (*callback)(void *);
+    void *arg;
+    int dispatch_method;
+    const char *name;
+} esp_timer_create_args_t;
+typedef struct
+{
+    void (*callback)(void *);
+    void *arg;
+    int64_t scheduled;
+} fake_timer_t;
+typedef fake_timer_t *esp_timer_handle_t;
+static fake_timer_t timers[2];
+static unsigned timer_count, ui_notifications;
+static int64_t fake_time;
+
+static int64_t esp_timer_get_time(void)
+{
+    return fake_time;
+}
+static esp_err_t esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *handle)
+{
+    assert(timer_count < 2);
+    fake_timer_t *timer = &timers[timer_count++];
+    timer->callback = args->callback;
+    timer->arg = args->arg;
+    *handle = timer;
+    return ESP_OK;
+}
+static esp_err_t esp_timer_start_once(esp_timer_handle_t timer, uint64_t delay)
+{
+    assert(timer && delay);
+    if (timer->scheduled)
+    {
+        return -1;
+    }
+    timer->scheduled = fake_time + (int64_t)delay;
+    return ESP_OK;
+}
+static esp_err_t esp_timer_delete(esp_timer_handle_t timer)
+{
+    (void)timer;
+    return ESP_OK;
+}
+static void ui_events_post(unsigned events)
+{
+    assert(events == UI_EVENT_DATA);
+    ui_notifications++;
+}
+
+/* INSERT_DESKTOP_SESSION */
+
+static void advance(int64_t now)
+{
+    fake_time = now;
+    for (unsigned i = 0; i < timer_count; i++)
+    {
+        fake_timer_t *timer = &timers[i];
+        if (timer->scheduled && timer->scheduled <= now)
+        {
+            timer->scheduled = 0;
+            timer->callback(timer->arg);
+        }
+    }
+}
+
+int main(void)
+{
+    const char *usb_id = "0123456789abcdef0123456789abcdef";
+    const char *lan_id = "fedcba9876543210fedcba9876543210";
+    desktop_session_result_t result = desktop_session_connect(true, 8, usb_id);
+    assert(result == DESKTOP_SESSION_OK && ui_notifications == 1 && timer_count == 1);
+    result = desktop_session_connect(false, 0, lan_id);
+    assert(result == DESKTOP_SESSION_OK && ui_notifications == 2 && timer_count == 2);
+
+    advance(5000000);
+    result = desktop_session_heartbeat(true, 8, usb_id);
+    assert(result == DESKTOP_SESSION_OK && ui_notifications == 2);
+    desktop_session_activity(true, 8, NULL);
+    assert(ui_notifications == 2);
+    advance(SESSION_TIMEOUT_US);
+    desktop_session_snapshot_t links = desktop_session_snapshot(true, 8, true, false, false);
+    assert(links.usb && !links.lan && ui_notifications == 3);
+    assert(timers[0].scheduled == 5000000 + SESSION_TIMEOUT_US);
+
+    advance(5000000 + SESSION_TIMEOUT_US);
+    links = desktop_session_snapshot(true, 8, true, false, false);
+    assert(!links.usb && !links.lan && ui_notifications == 4);
+    result = desktop_session_heartbeat(true, 8, usb_id);
+    assert(result == DESKTOP_SESSION_MISSING && ui_notifications == 4);
+
+    result = desktop_session_connect(true, 9, usb_id);
+    assert(result == DESKTOP_SESSION_OK && ui_notifications == 5);
+    result = desktop_session_disconnect(true, 9, usb_id);
+    assert(result == DESKTOP_SESSION_OK && ui_notifications == 6);
+    advance(fake_time + SESSION_TIMEOUT_US);
+    assert(ui_notifications == 6);
+    puts("PASS: independent USB/LAN lease expiry events without heartbeat UI polling");
+    return 0;
+}

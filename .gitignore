@@ -1,0 +1,27 @@
+# All local work, fixtures with real data and generated release assets
+/workspace/
+
+# Build products accidentally generated alongside source
+node_modules/
+dist/
+target/
+managed_components/
+/firmware/build*/
+/firmware/sdkconfig
+/firmware/sdkconfig.old
+__pycache__/
+*.py[cod]
+/app.bin
+/*.exe
+/*.lnk
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+
+# Local credentials and private signing material
+*.key
+*.p12
+*.pfx
+*private*.pem

@@ -1,0 +1,14 @@
+menu "ST7305 panel"
+config ST7305_OSC_FIRST_BYTE
+    hex "OSCSET first byte (A6: captured panel; 80: previous baseline)"
+    range 0x80 0xA6
+    default 0xA6
+config ST7305_SPI_CLOCK_HZ
+    int "Panel SPI request Hz (80 MHz source, panel period >=30 ns)"
+    range 1000000 33333333
+    default 26666666
+    help
+        26.67 MHz is the fastest 80 MHz integer divider within the reviewed
+        panel 33.33 MHz timing limit. Actual frequency is logged and checked.
+        Use 10000000 for conservative wiring bring-up; do not assume 80 MHz safe.
+endmenu

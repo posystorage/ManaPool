@@ -1,0 +1,174 @@
+#include <assert.h>
+#include <setjmp.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef int esp_err_t;
+typedef unsigned TickType_t;
+typedef int TaskHandle_t;
+typedef int SemaphoreHandle_t;
+typedef struct
+{
+    SemaphoreHandle_t ready;
+    esp_err_t result;
+} lvgl_startup_t;
+#define ESP_OK 0
+#define pdTRUE 1
+#define portMAX_DELAY 0xffffffffU
+#define pdMS_TO_TICKS(ms) (ms)
+#define UI_EVENT_INPUT 1U
+#define UI_EVENT_DATA 2U
+static _Atomic(TaskHandle_t) s_lvgl_task;
+static _Atomic(bool) s_display_running = true;
+static unsigned s_dirty_count;
+static int64_t s_retry_publish_at;
+static bool fake_standby = true, fake_busy, fake_query, fake_animation, flip_ota;
+static unsigned calls, handlers, updates, input_ready, wait_count, wake_events, posted;
+static unsigned waits[2], network_notifications;
+static jmp_buf finished;
+static esp_err_t ui_init(void)
+{
+    return ESP_OK;
+}
+static void xSemaphoreGive(SemaphoreHandle_t ready)
+{
+    (void)ready;
+}
+static void vTaskDelete(void *p)
+{
+    (void)p;
+}
+static void present_home_bitmap(void)
+{
+}
+static void aqm_ui_set_home_bitmap_presenter(void (*callback)(void))
+{
+    (void)callback;
+}
+static TaskHandle_t xTaskGetCurrentTaskHandle(void)
+{
+    return 1;
+}
+static void ui_events_set_wake_handler(void (*wake)(void))
+{
+    assert(wake);
+}
+static void xTaskNotifyGive(TaskHandle_t task)
+{
+    (void)task;
+}
+static void ui_task_ready(void)
+{
+}
+static unsigned ui_events_take(void)
+{
+    return calls++ == 1 ? wake_events : 0;
+}
+static bool board_online_standby(void)
+{
+    return fake_standby;
+}
+static void ui_prepare_input(void)
+{
+    input_ready++;
+    fake_standby = false;
+}
+static void ui_events_post(unsigned events)
+{
+    posted |= events;
+}
+static void ui_tick(unsigned events)
+{
+    (void)events;
+    updates++;
+}
+static bool ota_service_busy(void)
+{
+    return fake_busy;
+}
+static void network_power_policy_changed(void)
+{
+    network_notifications++;
+}
+static bool query_service_busy(void)
+{
+    return fake_query;
+}
+static bool aqm_ui_home_animating(void)
+{
+    return fake_animation;
+}
+static uint32_t lv_timer_handler(void)
+{
+    handlers++;
+    return 16;
+}
+static void draw_pending_frame(void)
+{
+}
+static void board_cpu_set_standby(bool standby)
+{
+    (void)standby;
+}
+typedef struct
+{
+    bool known, standby, updating;
+} power_idle_policy_t;
+/* INSERT_POLICY */
+static int64_t esp_timer_get_time(void)
+{
+    return 0;
+}
+static unsigned ulTaskNotifyTake(int clear, TickType_t delay)
+{
+    assert(clear == pdTRUE);
+    waits[wait_count++] = delay;
+    if (wait_count == 1 && flip_ota)
+    {
+        fake_busy = !fake_busy;
+    }
+    if (wait_count == 2)
+    {
+        longjmp(finished, 1);
+    }
+    return 0;
+}
+/* INSERT_TASK */
+static void run_case(unsigned events, unsigned busy, bool animation,
+                     unsigned expected_handlers, unsigned first_wait, unsigned second_wait)
+{
+    calls = handlers = updates = input_ready = wait_count = posted = network_notifications = 0;
+    fake_standby = true;
+    fake_busy = busy == 1 || busy == 4;
+    fake_query = busy == 2;
+    flip_ota = busy == 3 || busy == 4;
+    fake_animation = animation;
+    wake_events = events;
+    lvgl_startup_t startup = {1, -1};
+    if (setjmp(finished) == 0)
+    {
+        lvgl_task(&startup);
+    }
+    assert(startup.result == ESP_OK && updates == 2);
+    assert(handlers == expected_handlers && waits[0] == first_wait &&
+           waits[1] == second_wait);
+    assert(input_ready == ((events & UI_EVENT_INPUT) ? 1U : 0U));
+    assert(posted == ((events & UI_EVENT_INPUT) ? UI_EVENT_DATA : 0U));
+    unsigned expected_network = 1U + (((events & UI_EVENT_INPUT) || flip_ota) ? 1U : 0U);
+    assert(network_notifications == expected_network);
+}
+int main(void)
+{
+    run_case(0, false, false, 1, 30000, 30000);
+    run_case(UI_EVENT_DATA, false, false, 2, 30000, 30000);
+    run_case(UI_EVENT_INPUT, false, false, 2, 30000, 10);
+    run_case(0, 1, false, 1, 500, 500);
+    run_case(0, 2, false, 1, 500, 500);
+    run_case(UI_EVENT_DATA, 3, false, 2, 30000, 500);
+    run_case(UI_EVENT_DATA, 4, false, 2, 500, 30000);
+    run_case(0, false, true, 2, 10, 10);
+    puts("PASS: static standby skips LVGL handler, events wake it, and "
+         "activity retains short pacing");
+    return 0;
+}

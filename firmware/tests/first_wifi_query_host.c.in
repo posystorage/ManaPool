@@ -1,0 +1,65 @@
+static void first_wifi_clock_and_queue(void)
+{
+    memset(s_slots, 0, sizeof(s_slots));
+    s_slots[0].enabled = true;
+    s_slots[1].enabled = true;
+    query_offline_activation_finish(0, 1);
+    query_offline_activation_finish(1, 1);
+    network_ready = false;
+    wall_time = 0;
+    monotonic_ms = 0;
+    sntp_started = false;
+    sntp_start_count = 0;
+    sntp_restart_count = 0;
+    uint32_t handled = UINT32_MAX;
+    query_sync_network_clock(network_ready, s_network_generation, &handled);
+    assert(sntp_start_count == 0);
+
+    uint32_t job = 0;
+    bool queued = query_schedule_capture(0, false, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &job);
+    assert(queued && job);
+    cJSON *status = query_result(0);
+    assert(status && report_pending && !report_has_job && !strcmp(report_wait, "NETWORK_UNAVAILABLE"));
+
+    network_ready = true;
+    query_network_changed();
+    query_sync_network_clock(network_ready, s_network_generation, &handled);
+    query_sync_network_clock(network_ready, s_network_generation, &handled);
+    assert(sntp_start_count == 1 && sntp_restart_count == 0);
+    network_ready = false;
+    query_network_changed();
+    query_sync_network_clock(network_ready, s_network_generation, &handled);
+    network_ready = true;
+    query_network_changed();
+    query_sync_network_clock(network_ready, s_network_generation, &handled);
+    assert(sntp_start_count == 1 && sntp_restart_count == 1);
+
+    step();
+    assert(selected == -1 && waiting_ticks == 3000 && !s_slots[1].job);
+    status = query_result(0);
+    assert(status && report_pending && !strcmp(report_wait, "TIME_NOT_SYNCED"));
+    monotonic_ms = 20000;
+    uint32_t repeated_job = 0;
+    queued = query_schedule_capture(0, false, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &repeated_job);
+    assert(queued && repeated_job == job);
+    step();
+    assert(selected == -1 && waiting_ticks == 1000);
+
+    monotonic_ms = QUERY_PENDING_TIMEOUT_MS;
+    step();
+    assert(selected == -1 && waiting_ticks == portMAX_DELAY && !s_slots[1].job);
+    status = query_result(0);
+    assert(status && report_has_job && report_job == job && !report_pending);
+    assert(report_error && !strcmp(report_error, "TIME_NOT_SYNCED"));
+
+    uint32_t retry = 0;
+    queued = query_schedule_capture(0, false, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &retry);
+    assert(queued && retry != job);
+    wall_time = 1700000000;
+    query_time_synced(NULL);
+    step();
+    assert(selected == 0 && !selected_automatic && s_slots[0].job == retry && !s_slots[0].blocked_job);
+    step();
+    assert(selected == 1 && selected_automatic);
+    puts("PASS first Wi-Fi starts SNTP once per connection, manual wait status and timeout are honest, sync resumes manual and auto");
+}

@@ -1,0 +1,280 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int esp_err_t;
+typedef int BaseType_t;
+typedef void *SemaphoreHandle_t;
+typedef struct
+{
+    uint8_t *data;
+} lv_draw_buf_t;
+typedef int lv_display_t;
+typedef int lv_color32_t;
+typedef int lv_result_t;
+typedef struct
+{
+    lv_draw_buf_t draw;
+} home_bitmap_t;
+typedef struct
+{
+    SemaphoreHandle_t ready;
+    esp_err_t result;
+} lvgl_startup_t;
+#define ESP_OK 0
+#define ESP_ERR_NO_MEM 1
+#define ESP_ERR_INVALID_SIZE 2
+#define ESP_ERR_TIMEOUT 3
+#define ESP_ERR_INVALID_STATE 4
+#define LV_RESULT_OK 0
+#define LV_MEM_SIZE 1024
+#define LVGL_I1_IMAGE_BYTES 128
+#define LVGL_I1_PALETTE_BYTES 8
+#define HOME_DRAW_BYTES 64
+#define HOME_ROWS 4
+#define HOME_STRIDE 50
+#define ST7305_WIDTH 400
+#define ST7305_HEIGHT 300
+#define MALLOC_CAP_SPIRAM 1
+#define MALLOC_CAP_8BIT 2
+#define MALLOC_CAP_INTERNAL 4
+#define LV_COLOR_FORMAT_I1 1
+#define LV_DISPLAY_RENDER_MODE_DIRECT 1
+#define LV_EVENT_RENDER_START 1
+#define LV_EVENT_REFR_REQUEST 2
+#define pdPASS 1
+#define pdTRUE 1
+#define portMAX_DELAY 0xffffffffU
+#define ESP_LOGI(...) ((void)0)
+static lv_display_t *s_display;
+static uint8_t *s_draw_buf;
+static void *s_object_pool;
+static bool s_initialized, s_repaint_requested;
+static home_bitmap_t s_home_neighbors[2];
+static lv_draw_buf_t s_home_current;
+static unsigned allocations, frees, fail_allocation, failed_allocations;
+static bool display_failure, worker_failure, semaphore_failure, task_failure,
+    ui_failure, draw_init_failure;
+static bool worker_live, callback_live, lv_live;
+static void *heap_caps_aligned_alloc(unsigned align, size_t size, int flags)
+{
+    (void)align;
+    (void)flags;
+    allocations++;
+    if (allocations == fail_allocation || (fail_allocation == 2 && allocations == 3))
+    {
+        failed_allocations++;
+        return NULL;
+    }
+    return malloc(size);
+}
+static void heap_caps_free(void *p)
+{
+    if (p)
+    {
+        frees++;
+        free(p);
+    }
+}
+static void lv_init(void)
+{
+    lv_live = true;
+}
+static void lv_deinit(void)
+{
+    assert(lv_live);
+    lv_live = false;
+}
+static lv_color32_t lv_color32_make(int r, int g, int b, int a)
+{
+    (void)r;
+    (void)g;
+    (void)b;
+    (void)a;
+    return 0;
+}
+static lv_display_t *lv_display_create(int w, int h)
+{
+    static int d;
+    (void)w;
+    (void)h;
+    return display_failure ? NULL : &d;
+}
+static void lv_display_set_color_format(lv_display_t *d, int f)
+{
+    (void)d;
+    (void)f;
+}
+static void lv_display_set_buffers(lv_display_t *d, void *p, void *q,
+                                   unsigned n, int m)
+{
+    (void)d;
+    (void)p;
+    (void)q;
+    (void)n;
+    (void)m;
+}
+static void lvgl_flush_cb(void)
+{
+}
+static void lvgl_render_start(void)
+{
+}
+static void lvgl_repaint_requested(void)
+{
+}
+static void frame_complete(void)
+{
+}
+static void lv_display_set_flush_cb(lv_display_t *d, void (*f)(void))
+{
+    (void)d;
+    (void)f;
+}
+static void lv_display_add_event_cb(lv_display_t *d, void (*f)(void), int e,
+                                    void *p)
+{
+    (void)d;
+    (void)f;
+    (void)e;
+    (void)p;
+}
+static void lv_display_delete_refr_timer(lv_display_t *d)
+{
+    (void)d;
+}
+static unsigned tick_ms(void)
+{
+    return 0;
+}
+static void lv_tick_set_cb(unsigned (*f)(void))
+{
+    (void)f;
+}
+static void st7305_set_frame_complete_callback(void (*f)(void))
+{
+    callback_live = f != NULL;
+}
+static lv_result_t lv_draw_buf_init(lv_draw_buf_t *d, unsigned w, unsigned h,
+                                    int cf, unsigned stride, void *p,
+                                    unsigned size)
+{
+    (void)w;
+    (void)h;
+    (void)cf;
+    (void)stride;
+    (void)size;
+    if (draw_init_failure)
+    {
+        return 1;
+    }
+    d->data = p;
+    return LV_RESULT_OK;
+}
+static esp_err_t st7305_start_refresh_task(void)
+{
+    if (worker_failure)
+    {
+        return 1;
+    }
+    worker_live = true;
+    return ESP_OK;
+}
+static void st7305_stop_refresh_task(void)
+{
+    worker_live = false;
+}
+static SemaphoreHandle_t xSemaphoreCreateBinary(void)
+{
+    return semaphore_failure ? NULL : (void *)1;
+}
+static void vSemaphoreDelete(SemaphoreHandle_t s)
+{
+    (void)s;
+}
+static void lvgl_task(void *p)
+{
+    (void)p;
+}
+static BaseType_t xTaskCreate(void (*f)(void *), const char *name,
+                              unsigned stack, void *p, int prio, void *handle)
+{
+    (void)f;
+    (void)name;
+    (void)stack;
+    (void)prio;
+    (void)handle;
+    if (task_failure)
+    {
+        return 0;
+    }
+    lvgl_startup_t *startup = p;
+    startup->result = ui_failure ? ESP_ERR_NO_MEM : ESP_OK;
+    return pdPASS;
+}
+static BaseType_t xSemaphoreTake(SemaphoreHandle_t s, unsigned timeout)
+{
+    (void)s;
+    (void)timeout;
+    return pdTRUE;
+}
+/* INSERT_INIT */
+static void reset_case(void)
+{
+    allocations = frees = fail_allocation = failed_allocations = 0;
+    display_failure = worker_failure = semaphore_failure = task_failure =
+        ui_failure = draw_init_failure = false;
+}
+static void verify_clean(void)
+{
+    assert(!s_initialized && !s_object_pool && !s_draw_buf && !s_display);
+    assert(!worker_live && !callback_live && !lv_live);
+    assert(allocations - failed_allocations == frees);
+}
+int main(void)
+{
+    for (unsigned failure = 1; failure <= 5; failure++)
+    {
+        reset_case();
+        fail_allocation = failure;
+        esp_err_t result = lvgl_port_init();
+        assert(result != ESP_OK);
+        verify_clean();
+    }
+    esp_err_t result;
+    reset_case();
+    display_failure = true;
+    result = lvgl_port_init();
+    assert(result != ESP_OK);
+    verify_clean();
+    reset_case();
+    draw_init_failure = true;
+    result = lvgl_port_init();
+    assert(result != ESP_OK);
+    verify_clean();
+    reset_case();
+    worker_failure = true;
+    result = lvgl_port_init();
+    assert(result != ESP_OK);
+    verify_clean();
+    reset_case();
+    semaphore_failure = true;
+    result = lvgl_port_init();
+    assert(result != ESP_OK);
+    verify_clean();
+    reset_case();
+    task_failure = true;
+    result = lvgl_port_init();
+    assert(result != ESP_OK);
+    verify_clean();
+    reset_case();
+    ui_failure = true;
+    result = lvgl_port_init();
+    assert(result != ESP_OK);
+    verify_clean();
+    puts("PASS: LVGL initialization releases allocations, callback, task and "
+         "LVGL after injected failures");
+    return 0;
+}

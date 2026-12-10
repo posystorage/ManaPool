@@ -1,0 +1,89 @@
+#include <assert.h>
+#include <setjmp.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_ERR_INVALID_STATE 1
+#define ESP_FAIL 2
+#define ST7305_ACTIVE_FRAME_TIMEOUT_MS 75
+#define pdMS_TO_TICKS(ms) (ms)
+#define pdTRUE 1
+#define portMAX_DELAY 0xffffffffU
+#define portENTER_CRITICAL(lock) ((void)0)
+#define portEXIT_CRITICAL(lock) ((void)0)
+static int s_stats_lock;
+typedef struct
+{
+    uint32_t requested;
+} st7305_stats_t;
+static st7305_stats_t fake_stats;
+static void (*s_frame_complete)(uint32_t request, bool success);
+static unsigned calls, pauses, callbacks;
+static bool sent_success;
+static uint32_t sent_request;
+static esp_err_t response;
+static jmp_buf stopped;
+static st7305_stats_t st7305_stats(void)
+{
+    return fake_stats;
+}
+static esp_err_t refresh_panel(uint32_t timeout, bool fallback,
+                               uint32_t *delivered)
+{
+    assert(timeout == 75 && fallback);
+    calls++;
+    if (response == ESP_OK)
+    {
+        *delivered = fake_stats.requested;
+    }
+    return response;
+}
+static void vTaskDelay(unsigned ticks)
+{
+    assert(ticks == 10);
+    pauses++;
+}
+static unsigned ulTaskNotifyTake(int clear, unsigned timeout)
+{
+    assert(clear == pdTRUE && timeout == portMAX_DELAY);
+    longjmp(stopped, 1);
+}
+static void notify(uint32_t request, bool success)
+{
+    callbacks++;
+    sent_request = request;
+    sent_success = success;
+}
+/* INSERT_WORKER */
+int main(void)
+{
+    fake_stats.requested = 7;
+    s_frame_complete = notify;
+    response = ESP_FAIL;
+    if (!setjmp(stopped))
+    {
+        refresh_task(NULL);
+    }
+    assert(calls == 3 && pauses == 2 && callbacks == 1 && sent_request == 7 &&
+           !sent_success);
+    calls = pauses = callbacks = 0;
+    response = ESP_OK;
+    if (!setjmp(stopped))
+    {
+        refresh_task(NULL);
+    }
+    assert(calls == 1 && pauses == 0 && callbacks == 1 && sent_request == 7 &&
+           sent_success);
+    calls = pauses = callbacks = 0;
+    response = ESP_ERR_INVALID_STATE;
+    if (!setjmp(stopped))
+    {
+        refresh_task(NULL);
+    }
+    assert(calls == 1 && pauses == 0 && callbacks == 0);
+    puts("PASS: display worker bounds retries, distinguishes failure and "
+         "success, pauses without false completion");
+    return 0;
+}

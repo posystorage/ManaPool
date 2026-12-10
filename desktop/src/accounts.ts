@@ -1,0 +1,423 @@
+import {
+  copy,
+  recommendedCard,
+  sizes,
+  isWideLayout,
+  materializeTemplate,
+  legacyCodexTemplateMode,
+  legacyAntigravityTemplateMode,
+  builtins,
+  providers,
+  supportsDevice,
+  validateLayout,
+  type Layout,
+  type Provider,
+  type Template,
+} from "./model.ts";
+import { deviceDefaultLayout, isSupersededDeviceDefault } from "./device-card-defaults.ts";
+import type { LayoutMode } from "./device-layouts.ts";
+export type Account = {
+  id: string;
+  provider: Provider;
+  account_name: string;
+  remark: string;
+  enabled: boolean;
+  deploy_enabled?: boolean;
+  hide_name_on_device?: boolean;
+};
+export type Metric = {
+  tag: string;
+  label: string;
+  value?: number | string | null;
+  unit: string;
+  remaining_percent?: number;
+  reset_at?: string | number;
+  pool?: string;
+  window?: string;
+  period_seconds?: number;
+  status?: string;
+};
+export type Draft = {
+  layout: Layout;
+  cardLayouts?: Partial<Record<LayoutMode, Layout>>;
+  script: string;
+  hosts?: string;
+  baseUrl?: string;
+  interval?: string;
+  metrics?: Metric[];
+  subscription?: { plan?: string };
+  now?: number;
+  status?: string;
+  updated?: string;
+  queriedAt?: number;
+  lastRealQueriedAt?: number;
+  source?: "desktop_live" | "replay" | "device";
+  queryState?: "idle" | "loading" | "success" | "error";
+  error?: string;
+  autoLayout?: boolean;
+  autoLayoutTemplate?: string;
+  placeholderName?: string;
+  scriptBackups?: string[];
+};
+export function querySuccessDraft(draft: Draft, detail: { metrics?: Metric[]; data?: any; queriedAt?: number; source?: Draft['source'] }): Draft {
+  const previous = latestRealQuotaTime(draft);
+  const current = detail.source === 'desktop_live' || detail.source === 'device' ? quotaTimeMillis(detail.queriedAt) : undefined;
+  const lastRealQueriedAt = current === undefined ? previous : previous === undefined ? current : Math.max(previous, current);
+  return { ...draft, metrics: detail.metrics ?? [], subscription: detail.data?.subscription,
+    now: detail.data?.now, status: detail.data?.status, updated: detail.data?.updated,
+    queriedAt: detail.queriedAt, lastRealQueriedAt, source: detail.source, queryState: 'success', error: undefined };
+}
+function quotaTimeMillis(value: number | undefined): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined;
+  return value < 1e12 ? value * 1000 : value;
+}
+export function latestRealQuotaTime(draft: Draft | undefined): number | undefined {
+  if (!draft) return undefined;
+  const saved = typeof draft.lastRealQueriedAt === 'number' && Number.isFinite(draft.lastRealQueriedAt) && draft.lastRealQueriedAt > 0 ? draft.lastRealQueriedAt : undefined;
+  const current = draft.source === 'desktop_live' || draft.source === 'device' ? quotaTimeMillis(draft.queriedAt) : undefined;
+  return saved === undefined ? current : current === undefined ? saved : Math.max(saved, current);
+}
+const shippedScriptHashes: Partial<Record<Provider, string[]>> = {
+  codebuddy: ["3e24fcde98c98f8dc0a02952075712a098376550cf7c51616f23773751dc7c06"],
+  "codebuddy-cn": ["3e24fcde98c98f8dc0a02952075712a098376550cf7c51616f23773751dc7c06"],
+  workbuddy: ["3e24fcde98c98f8dc0a02952075712a098376550cf7c51616f23773751dc7c06"],
+  zcode: ["a68fdf58b32a34fd469d0b247993c8b0b9b961b9741c9090eb64362d1eb61f12"],
+  deepseek: [
+    "a13b5ed99333ad68354d45a4640ea4459024ec1c0df7d5592251c6526b600727",
+    "e1ac81d60e2e3e1e3aa9d9065b342f253b89ff5d60d6e76fb65435bc758bf04e",
+  ],
+  codex: [
+    "b0d6e163f391918828e9de758698ce31b91ad11b36f0aac01cd8400497db1e26",
+    "1d1871c6c2b424f120d36a1e07a737679636316f4cc27a88f5fd9c102195d792",
+    "2416ffce6058f89541089ad3a59b9430574f5d4e44b9d8856808d2d9e206c6b8",
+    "8dbc3688ec7994ee07c66f228aa0fc257be7d3d74c411f64557067d1c5e56b07",
+  ],
+  claude: ["e6456a3ff6f2f56c9339e4af582801139c7484327576f380e19bd94706fb0722"],
+  antigravity: [
+    "79edf735874485217bb3cdd8f8763e9c2a65389d75329e45c86dd12c9c1ed279",
+    "a37c42dc12aeac16ece1ebb378d9f0bdde9fa92b91035bbdb8da58961c2bdee2",
+    "a5ab822304a5c9de6b55c5c9b540b600305d7cf159f808b4a874e7861f105afe",
+    "cf48c71a13ec5fe25a5f658012caa8c74f7af80a3b2cc4a46f63206e03d73e34",
+    "74d558c69668c923f3e102096a65eb82b826a0cd6c41ca112f86191d579d13b6",
+    "9ee3e8f679af6ca9361a037d1933b490fb52e04e7f2d254632ca582c5bbe6d78",
+    "cb191eade9f531a1a6f2a8415061de65dfff9cfc4cfc60aed98f220af298edf2",
+    "8f9284eb355173057705730d99621fc95d29bb51c7ff9a22507275586076bdbf",
+  ],
+};
+export async function isPreviousBuiltin(script: string, provider: Provider) {
+  const hash = Array.from(
+    new Uint8Array(
+      await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(script.replaceAll("\r\n", "\n")),
+      ),
+    ),
+  )
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return shippedScriptHashes[provider]?.includes(hash) ?? false;
+}
+/** Only shipped, unmodified scripts are eligible for an automatic upgrade. */
+export async function upgradeBuiltinScript(
+  draft: Draft,
+  provider: Provider,
+  script: string,
+): Promise<boolean> {
+  if (draft.script === script || !(await isPreviousBuiltin(draft.script, provider)))
+    return false;
+  draft.scriptBackups = [
+    ...(draft.scriptBackups ?? []).filter((backup) => backup !== draft.script),
+    draft.script,
+  ].slice(-5);
+  draft.script = script;
+  draft.queryState = "idle";
+  return true;
+}
+export const newAccount = (provider: Provider): Account => ({
+  id: "acc_" + crypto.randomUUID().replaceAll("-", ""),
+  provider,
+  account_name: "",
+  remark: "",
+  enabled: true,
+  deploy_enabled: supportsDevice(provider),
+});
+export function loadLocal<T>(key: string, fallback: T): T {
+  try {
+    return JSON.parse(localStorage.getItem(key) ?? "null") ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+const accountDraftsKey = "aqm.account-drafts";
+export function loadAccountDrafts(): Record<string, Draft> {
+  const drafts = loadLocal<Record<string, Draft>>(accountDraftsKey, {});
+  // A query from the previous desktop session cannot still be running.
+  for (const draft of Object.values(drafts)) {
+    if (draft?.queryState === "loading") draft.queryState = "idle";
+  }
+  return drafts;
+}
+export function saveAccountDrafts(drafts: Record<string, Draft>, storage = localStorage) {
+  storage.setItem(accountDraftsKey, JSON.stringify(drafts));
+}
+export function accountDraft(
+  drafts: Record<string, Draft>,
+  account: Account,
+  script: string,
+): Draft {
+  const draft = copy(
+    drafts[account.id] ?? {
+      layout: recommendedCard(account.provider, []),
+      script,
+      autoLayout: true,
+    },
+  );
+  if (!draft.cardLayouts) {
+    draft.cardLayouts = {};
+    draft.layout = deviceDefaultLayout(account.provider, false);
+    draft.autoLayout = false;
+    delete draft.autoLayoutTemplate;
+  }
+  for (const [mode, size] of [["side", sizes[0]], ["stack", sizes[1]]] as const) {
+    const layout = draft.cardLayouts[mode];
+    if (layout && (layout.schema !== "aqm.card/v3" || layout.width !== size.width || layout.height !== size.height ||
+        isSupersededDeviceDefault(account.provider, layout))) {
+      delete draft.cardLayouts[mode];
+    }
+  }
+  if (isSupersededDeviceDefault(account.provider, draft.layout)) {
+    const wide = isWideLayout(draft.layout);
+    draft.layout = copy(draft.cardLayouts[wide ? "stack" : "side"] ?? deviceDefaultLayout(account.provider, wide));
+  }
+  return draft;
+}
+/** Retain the chosen built-in mode when automatic layouts follow new query data. */
+export function autoDraftLayout(
+  provider: Provider,
+  draft: Pick<Draft, "layout" | "autoLayoutTemplate">,
+  metrics: Metric[],
+): Layout {
+  const id = draft.autoLayoutTemplate === "detail" ? `builtin-${provider}-detail` : draft.autoLayoutTemplate;
+  const preset = builtins.find((template) => template.id === id && template.provider === provider);
+  return preset ? materializeTemplate(preset, metrics, provider) : recommendedCard(provider, metrics, isWideLayout(draft.layout));
+}
+export const antigravityLayoutMigrationKey = "aqm.antigravity-argon-layout-migrated.v1";
+export function migrateAntigravityLayouts(
+  accounts: Account[],
+  drafts: Record<string, Draft>,
+  storage: Storage,
+): boolean {
+  let checked: Record<string, boolean> = {};
+  try {
+    const value = JSON.parse(storage.getItem(antigravityLayoutMigrationKey) ?? "{}");
+    if (value && typeof value === "object" && !Array.isArray(value)) checked = value;
+  } catch {
+    /* Exact shape matching still protects edited cards if the marker is damaged. */
+  }
+  let changed = false;
+  for (const account of accounts) {
+    const draft = drafts[account.id];
+    if (account.provider !== "antigravity" || !draft || checked[account.id]) continue;
+    const mode = legacyAntigravityTemplateMode(draft.layout, draft.metrics ?? []);
+    if (mode) {
+      draft.autoLayout = true;
+      if (mode === "detail") draft.autoLayoutTemplate = "detail";
+      else delete draft.autoLayoutTemplate;
+      draft.layout = autoDraftLayout(account.provider, draft, draft.metrics ?? []);
+      changed = true;
+    }
+    checked[account.id] = true;
+  }
+  storage.setItem(antigravityLayoutMigrationKey, JSON.stringify(checked));
+  if (changed) saveAccountDrafts(drafts, storage);
+  return changed;
+}
+export const layoutMigrationKey = "aqm.layout-v3-migrated.local";
+export const codexDateMigrationKey = "aqm.codex-date-time-migrated.v2";
+export function migrateCodexDateLayouts(
+  accounts: Account[],
+  drafts: Record<string, Draft>,
+  storage: Storage,
+): boolean {
+  let checked: Record<string, boolean> = {};
+  try {
+    const value = JSON.parse(storage.getItem(codexDateMigrationKey) ?? "{}");
+    if (value && typeof value === "object" && !Array.isArray(value))
+      checked = value;
+  } catch {
+    /* Exact shape matching protects custom cards even without the marker. */
+  }
+  let changed = false;
+  for (const account of accounts) {
+    const draft = drafts[account.id];
+    if (account.provider !== "codex" || !draft || checked[account.id]) continue;
+    const mode = legacyCodexTemplateMode(draft.layout, draft.metrics ?? []);
+    if (mode) {
+      draft.layout = materializeTemplate(
+        builtins.find((template) => template.id === `builtin-codex-${mode}`)!,
+        draft.metrics ?? [],
+        "codex",
+      );
+      changed = true;
+    }
+    checked[account.id] = true;
+  }
+  storage.setItem(codexDateMigrationKey, JSON.stringify(checked));
+  if (changed) saveAccountDrafts(drafts, storage);
+  return changed;
+}
+export function migrateLayoutV3(
+  accounts: Account[],
+  drafts: Record<string, Draft>,
+  storage: Storage,
+): boolean {
+  let changed = false;
+  for (const account of accounts) {
+    const draft = drafts[account.id];
+    if (!draft || draft.layout?.schema === "aqm.card/v3") continue;
+    draft.layout = recommendedCard(
+      account.provider,
+      draft.metrics ?? [],
+      isWideLayout(draft.layout),
+    );
+    draft.autoLayout = true;
+    changed = true;
+  }
+  let templates: Template[] = [];
+  try {
+    const saved = JSON.parse(storage.getItem("aqm.templates") ?? "[]");
+    if (Array.isArray(saved)) templates = saved;
+  } catch {
+    /* Invalid old template store is discarded. */
+  }
+  const retained = templates.filter((template) => {
+    if (
+      template?.layout?.schema !== "aqm.card/v3" ||
+      !providers.includes(template.provider as Provider)
+    )
+      return false;
+    try {
+      validateLayout(template.layout);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  if (retained.length !== templates.length) changed = true;
+  storage.setItem("aqm.templates", JSON.stringify(retained));
+  // Historical card-only stores; account drafts and query options remain intact.
+  if (storage.getItem(layoutMigrationKey) !== "done")
+    for (const key of [
+      "aqm.layout",
+      "aqm.layouts",
+      "aqm.card-layout",
+      "aqm.card-layouts",
+      "aqm.custom-layouts",
+      "aqm.card-templates",
+    ])
+      storage.removeItem(key);
+  saveAccountDrafts(drafts, storage);
+  storage.setItem(layoutMigrationKey, "done");
+  return changed;
+}
+export function widgetContent(
+  binding: string,
+  metricTag: string | undefined,
+  account: Account,
+  metrics: Metric[],
+  context: { subscription?: { plan?: string }; now?: number } = {},
+): string {
+  if (["name", "account_name"].includes(binding))
+    return account.account_name || "未命名账号";
+  if (binding === "remark") return account.remark;
+  if (binding === "provider_name") return account.provider;
+  if (binding === "plan_name") return context.subscription?.plan || "--";
+  const metric = metricTag
+    ? metrics.find((m) => m.tag === metricTag)
+    : undefined;
+  if (binding === "reset_in") {
+    const raw = metric?.reset_at;
+    const reset =
+      typeof raw === "number"
+        ? raw
+        : /^\d+$/.test(String(raw ?? ""))
+          ? Number(raw)
+          : Date.parse(String(raw ?? "")) / 1000;
+    if (
+      !Number.isFinite(reset) ||
+      reset < 0 ||
+      !Number.isFinite(context.now) ||
+      context.now! <= 0
+    )
+      return "--";
+    const seconds = Math.max(0, Math.floor(reset - context.now!));
+    if (!seconds) return "已到重置时间";
+    const minutes = Math.ceil(seconds / 60);
+    return minutes >= 1440
+      ? Math.floor(minutes / 1440) +
+          "d " +
+          Math.floor((minutes % 1440) / 60) +
+          "h"
+      : minutes >= 60
+        ? Math.floor(minutes / 60) + "h " + (minutes % 60) + "m"
+        : minutes + "m";
+  }
+  const field = binding === "metric_label" ? "label" : binding;
+  return String(metric?.[field as keyof Metric] ?? "--");
+}
+export function queryDataSignature(data: Record<string, unknown>): string {
+  const canonical = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonical);
+    if (value && typeof value === "object")
+      return Object.fromEntries(
+        Object.entries(value)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => [k, canonical(v)]),
+      );
+    return value;
+  };
+  const projection: Record<string, unknown> = {};
+  for (const key of [
+    "metrics",
+    "subscription",
+    "value",
+    "unit",
+    "remaining_percent",
+    "reset_at",
+    "status",
+    "updated",
+  ]) {
+    if (Object.hasOwn(data, key))
+      projection[key] =
+        key === "metrics" && Array.isArray(data[key])
+          ? [...(data[key] as Metric[])].sort((a, b) =>
+              a.tag.localeCompare(b.tag),
+            )
+          : data[key];
+  }
+  return JSON.stringify(canonical(projection));
+}
+export function verifiedCandidateLayout(
+  report: any,
+  expected: {
+    accountId: string;
+    accountRevision: number;
+    revision: number;
+    job: number;
+    scriptDigest: string;
+    layout: Layout;
+  },
+): Layout {
+  if (
+    report.job !== expected.job ||
+    report.running ||
+    report.pending ||
+    report.candidate !== true ||
+    report.bundle_revision !== expected.revision ||
+    report.script_sha256 !== expected.scriptDigest ||
+    report.account?.id !== expected.accountId ||
+    report.account?.revision !== expected.accountRevision
+  )
+    throw Error("设备结果不属于本次账号、脚本或候选版本，请重新试跑");
+  return report.layout ?? expected.layout;
+}

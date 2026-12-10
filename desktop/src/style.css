@@ -255,20 +255,6 @@ p {
   color: #65755f;
   margin-top: 16px;
 }
-.actionbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 18px 0;
-}
-.actionbar span {
-  flex: 1;
-  color: #55745f;
-  font-size: 12px;
-}
-.actionbar span.error {
-  color: #ae4638;
-}
 .properties {
   border-left: 1px solid #d3d9cf;
   border-right: 0;
@@ -506,7 +492,8 @@ dialog button {
 .studio-home-box { margin: 20px 0; }
 .studio-wifi-box { margin-bottom: 20px; }
 .studio-home { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }
-#device-connection .connection { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+#device-connection .connection { align-content: start; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+#device-connection #devices { width: min(100%, 18rem); }
 #device-connection h3 { margin: 0; font-size: 13px; }
 #device-connection select { min-width: 0; width: 100%; max-width: none; margin: 0; }
 #v-lan { display: grid; gap: 8px; margin-top: 16px; }
@@ -576,9 +563,6 @@ dialog button {
 .studio-shell #settings-auth-summary { margin-bottom: 14px; }
 .studio-shell #oauth-state { font-size: 12px; }
 .studio-danger-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
-.studio-shell .actionbar { position: sticky; bottom: -18px; display: flex; align-items: center; padding: 10px 0; margin: 20px auto 0; max-width: 1050px; border-top: 1px solid var(--line); background: #fff; z-index: 2; }
-.studio-shell .actionbar #message { font-size: 11px; color: var(--muted); }
-.studio-shell .actionbar #message.error { color: #a2443c; }
 #sync-history { margin-bottom: 20px; }
 #sync-history table { width: 100%; border-collapse: collapse; font-size: 12px; }
 #sync-history td { padding: 10px 8px; border-bottom: 1px solid #dfe5eb; overflow-wrap: anywhere; }
@@ -738,8 +722,60 @@ body {
 }
 
 .studio-navigation {
+  flex: 1;
   gap: 7px;
 }
+
+.studio-shell > header .aside-note {
+  flex: 0 0 auto;
+  width: auto;
+  max-width: min(240px, 25vw);
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  background: #292830;
+  color: var(--muted);
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-shell .studio-navigation .sidebar-version {
+  align-self: stretch;
+  justify-content: center;
+  margin-top: auto;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.about-project { max-width: 540px; }
+.about-project dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 14px 28px;
+  margin: 20px 0 0;
+}
+.about-project dt { color: var(--muted); }
+.about-project dd { margin: 0; overflow-wrap: anywhere; }
+.about-project a { color: var(--ink); text-underline-offset: 3px; }
+
+.studio-shell #message:not(:empty) {
+  position: fixed;
+  right: 24px;
+  bottom: 20px;
+  z-index: 5;
+  max-width: min(520px, 70vw);
+  padding: 10px 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
 
 .studio-shell .studio-navigation > button {
   min-height: 42px;
@@ -761,20 +797,6 @@ body {
   color: #ded7ec;
 }
 
-.studio-shell > header .aside-note {
-  flex: 0 0 auto;
-  width: auto;
-  max-width: min(240px, 25vw);
-  margin: 0;
-  padding: 8px 12px;
-  border: 1px solid var(--line);
-  background: #292830;
-  color: var(--muted);
-  text-align: left;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 .studio-shell .workspace {
   padding: 26px 30px 20px;
@@ -892,7 +914,7 @@ dialog :focus-visible {
 
 .studio-shell .studio-account-save p.error,
 .studio-shell #auth-json-status.error,
-.studio-shell .actionbar #message.error {
+.studio-shell #message.error {
   color: var(--error);
 }
 
@@ -900,8 +922,7 @@ dialog .error { color: var(--error); }
 
 .studio-shell #properties,
 .studio-shell #available-metrics,
-.studio-shell .preview-label,
-.studio-shell .actionbar span {
+.studio-shell .preview-label {
   color: var(--muted);
 }
 
@@ -1043,12 +1064,6 @@ dialog .error { color: var(--error); }
   border-color: #a596c4;
 }
 
-.studio-shell .actionbar {
-  bottom: -20px;
-  max-width: 1200px;
-  background: #1c1b21;
-  border-color: var(--line);
-}
 
 .studio-shell #sync-history td {
   border-color: var(--line);

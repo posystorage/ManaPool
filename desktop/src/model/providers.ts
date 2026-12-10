@@ -10,7 +10,7 @@ export const providers = [
   "kimi-code", "kimi-api", "glm-coding-plan", "openai-usage",
 ] as const;
 export type Provider = (typeof providers)[number];
-export const deviceProviders = ["deepseek", "codex", "claude", "antigravity", "newapi", "sub2api", "kimi-code", "kimi-api", "glm-coding-plan"] as const;
+export const deviceProviders = ["deepseek", "codex", "claude", "antigravity", "newapi", "sub2api", "kimi-code", "kimi-api", "glm-coding-plan", "openai-usage"] as const;
 export function isBalanceProvider(provider: Provider): boolean {
   return ["deepseek", "newapi", "sub2api", "kimi-api"].includes(provider);
 }

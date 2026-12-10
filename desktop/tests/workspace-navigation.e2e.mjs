@@ -45,6 +45,7 @@ async function launch(accounts, devices) {
     window.__TAURI_INTERNALS__ = {
       async invoke(command, args = {}) {
         window.navigationFixture.calls.push({ command, op: args.request?.op });
+        if (command === "open_project_repository") return;
         if (command === "desktop_auto_refresh_allowed") return false;
         if (command === "account_list") return accounts;
         if (command === "account_delete") {
@@ -114,6 +115,21 @@ try {
   }];
   await launch(accounts, true);
   await expectRoute("dashboard");
+  await page.locator('[data-page="about"]').click();
+  await expectRoute("about");
+  const about = page.locator('[data-page-view="about"]');
+  assert.match(await about.innerText(), /posystorage/);
+  assert.match(await about.innerText(), /Apache License 2.0/);
+  assert.equal(await about.locator("a").getAttribute("href"), "https://github.com/posystorage/ManaPool");
+  await about.locator("a").click();
+  assert(await page.evaluate(() => window.navigationFixture.calls.some(c => c.command === "open_project_repository")));
+  const version = await page.locator(".sidebar-version").boundingBox();
+  const menu = await page.locator('[data-page="devices"]').boundingBox();
+  assert.equal(version.width, menu.width);
+  await checkWidth("about");
+  await page.screenshot({ path: join(results, "about.png") });
+  await page.locator("#nav-back").click();
+  await expectRoute("dashboard");
   await page.locator("#dashboard-add").click();
   await page.locator(".account-wizard[open]").waitFor();
   await page.locator("#wizard-close").click();
@@ -139,6 +155,14 @@ try {
   await checkWidth("dashboard");
 
   await page.locator('[data-page="accounts"]').click();
+  await page.waitForFunction(() => !document.querySelector("#push-accounts").disabled);
+  const callIndex = await page.evaluate(() => window.navigationFixture.calls.length);
+  await page.locator("#push-accounts").click();
+  await page.waitForFunction(() => document.querySelector("#message").textContent.includes("下发完成"));
+  await expectRoute("accounts");
+  const accountPushOps = await page.evaluate(start => window.navigationFixture.calls.slice(start), callIndex);
+  assert(accountPushOps.some(c => c.op === "account.list"));
+  assert(!accountPushOps.some(c => c.op?.startsWith("display.")));
   const accountSearch = page.locator("#account-search");
   await accountSearch.fill("Codex oauth");
   assert.equal(await page.locator("#accounts [data-account]").count(), 1);
@@ -198,6 +222,15 @@ try {
     document.querySelector("#device-sync-preview").textContent.includes(id), id);
   await page.locator('[data-device-tab="home"]').click();
   await waitForPlan("AQM-123456789ABC");
+  const checks = page.locator("#device-sync-checks");
+  assert.equal(await checks.getAttribute("open"), null);
+  assert(await preview.isHidden());
+  const syncBox = checks.locator("..");
+  assert.deepEqual(await syncBox.getByRole("button").allTextContents(), ["下发", "读取"]);
+  await checks.locator(":scope > summary").click();
+  assert(await preview.isVisible());
+  assert(await checks.getByRole("button", { name: "重新检查" }).isVisible());
+  await checks.locator(":scope > summary").click();
   const pull = page.locator('[data-sync="pull"]');
   await page.waitForFunction(() => !document.querySelector('[data-sync="pull"]').disabled);
   await pull.click();
@@ -217,6 +250,7 @@ try {
   assert.doesNotMatch(await preview.textContent(), /AQM-123456789ABC/);
   assert.match(await page.locator("#device-sync-target").textContent(), /AQM-223456789ABC/);
   assert(await page.locator("#home-left").isVisible());
+  assert.equal(await page.locator("#message").textContent(), "");
   await checkWidth("device home and sync");
   await page.screenshot({ path: join(results, "device-sync-preview.png") });
   await page.locator('[data-device-tab="maintenance"]').click();
@@ -248,11 +282,14 @@ try {
   assert(await page.locator("#dashboard-add").isVisible());
   assert.equal(await page.locator("#dashboard-cards button[data-account-id]").count(), 0);
   await checkWidth("empty dashboard");
-  await page.locator('[data-page="devices"]').click();
+  await page.getByRole("button", { name: "未连接设备", exact: true }).click();
   await expectRoute("devices", "connection");
+  const usb = await page.locator("#devices").boundingBox();
+  assert(usb.height <= 44 && usb.width <= 300);
   await checkWidth("empty device connection");
   await page.locator('[data-device-tab="home"]').click();
   assert(await page.locator('[data-sync="push"]').isDisabled());
+  await page.locator("#device-sync-checks > summary").click();
   await page.locator('[data-sync-connect]').click();
   await expectRoute("devices", "connection");
   await page.locator('[data-page="settings"]').click();

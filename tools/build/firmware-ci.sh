@@ -48,11 +48,16 @@ notices = {
 notes = [
     f"Windows x64 Desktop {json.loads(Path('desktop/package.json').read_text())['version']} · "
     f"ESP32-S3 firmware {plan['firmware_version']} · commit {os.environ['GITHUB_SHA']}",
+]
+changelog = Path('docs/releases') / f"v{plan['firmware_version']}.md"
+if changelog.is_file():
+    notes.append(changelog.read_text(encoding='utf-8').strip())
+notes.extend([
     "首次初始化使用 Intel HEX，包含 bootloader、分区表、初始 OTA 数据、应用和资源。初始化需整片擦除。",
     "装配 0 Ω 的 R21 后，GPIO41 可在开机时复位深度休眠的 CST836U。升级前请核对 R21。",
     "常规升级使用 app.bin，由上位机与设备校验签名。",
     "<details><summary>Native dependency notices</summary>",
-]
+])
 for name, path in notices.items():
     notes.append(f"### {name}\n\n```text\n{path.read_text(encoding='utf-8')}\n```")
 notes.append("</details>")

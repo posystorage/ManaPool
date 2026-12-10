@@ -78,9 +78,9 @@ return function(ctx)
   if #metrics == 0 then
     metrics[#metrics + 1] = {tag = "cost.none", label = "本月费用", value = "无已报告费用", unit = ""}
   end
-  metrics[#metrics + 1] = {tag = "completions.input", label = "Completions 输入", value = input, unit = "tokens"}
-  metrics[#metrics + 1] = {tag = "completions.output", label = "Completions 输出", value = output, unit = "tokens"}
-  metrics[#metrics + 1] = {tag = "completions.requests", label = "Completions 请求", value = requests, unit = "次"}
+  metrics[#metrics + 1] = {tag = "completions.input", label = "输入", value = input, unit = "token"}
+  metrics[#metrics + 1] = {tag = "completions.output", label = "输出", value = output, unit = "token"}
+  metrics[#metrics + 1] = {tag = "completions.requests", label = "请求次数", value = requests, unit = "次"}
   if #metrics > 32 then ctx.fail("QUOTA_MISSING") end
   table.sort(metrics, function(a, b)
     local ac = a.tag:sub(1, 5) == "cost."

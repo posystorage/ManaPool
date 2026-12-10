@@ -102,7 +102,7 @@ export const builtins: Template[] = providers.flatMap((provider) => [
   {
     id: `builtin-${provider}-narrow`,
     name:
-      isBalanceProvider(provider)
+      provider === "openai-usage" ? "OpenAI · 本月费用与用量" : isBalanceProvider(provider)
         ? `${provider} · 余额`
         : provider === "antigravity"
           ? "Antigravity · Gemini／Claude 分栏"
@@ -116,7 +116,7 @@ export const builtins: Template[] = providers.flatMap((provider) => [
   },
   {
     id: `builtin-${provider}-wide`,
-    name: `${provider} · 横卡（并排标题）`,
+    name: provider === "openai-usage" ? "OpenAI · 本月费用与用量（横卡）" : `${provider} · 横卡（并排标题）`,
     provider,
     layout: provider === "codex" ? codexQuotaCard("stack")
       : provider === "antigravity" ? antigravityStackCard([], false)
@@ -142,7 +142,7 @@ export const builtins: Template[] = providers.flatMap((provider) => [
     layout: largeNarrow(
       isBalanceProvider(provider)
         ? balanceLayout(sampleMetrics[provider]!, false, true)
-        : !supportsDevice(provider) || hasSubscriptionWindows(provider) ? multiWindowLayout(provider, sampleMetrics[provider]!, false, true)
+        : provider === "openai-usage" || !supportsDevice(provider) || hasSubscriptionWindows(provider) ? multiWindowLayout(provider, sampleMetrics[provider]!, false, true)
         : windowsLayout(provider, sampleMetrics[provider]!, false, true),
     ),
   },
@@ -203,7 +203,7 @@ export function materializeTemplate(
   const detail = builtin.id.endsWith("-detail");
   if (wide) return largeWide(source, metrics, builtin.id.endsWith("-wide-column"));
   if (builtin.id === `builtin-${source}-narrow`) return recommendedCard(source, metrics);
-  if (!supportsDevice(source) || hasSubscriptionWindows(source)) return largeNarrow(multiWindowLayout(source, mainMetrics(metrics, source), false, detail));
+  if (source === "openai-usage" || !supportsDevice(source) || hasSubscriptionWindows(source)) return largeNarrow(multiWindowLayout(source, mainMetrics(metrics, source), false, detail));
   return largeNarrow(isBalanceProvider(source) || balanceMetrics(metrics)
     ? balanceLayout(metrics, false, detail)
     : windowsLayout(source, metrics, false, detail));

@@ -29,7 +29,7 @@ export function authHint(p: Provider): string {
     'kimi-code':'使用中国区 Kimi Code 控制台的 API Key 查询订阅额度。',
     'kimi-api':'使用中国区 Kimi 开放平台的 API Key 查询现金与代金券余额。',
     'glm-coding-plan':'使用 GLM Coding Plan 对应地区的套餐 API Key 查询实时额度。',
-    'openai-usage':'使用 OpenAI 组织管理员 Admin API Key；显示 UTC 本月费用和 Completions 用量，不是账户余额或 Codex 订阅额度。仅桌面使用。',
+    'openai-usage':'使用组织 Admin API Key 查询 UTC 本月费用和 Completions 用量。下发后，电脑和设备各自保留一份 Key，可独立查询。',
   };
   return hint[p] ?? '导入正确认证后先验证真实查询，再保存账号。';
 }

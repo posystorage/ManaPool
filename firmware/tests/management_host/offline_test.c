@@ -244,6 +244,7 @@ static struct
     size_t filtered;
     bool models_unavailable;
     bool summary_unavailable;
+    bool organization_usage;
     bool override_response;
     bool empty_json_body;
     bool complete_headers;
@@ -302,6 +303,28 @@ static int fixture_http_perform(esp_http_client_handle_t handle)
 {
     assert(handle == &http_fixture);
     unsigned step = http_fixture.requests++;
+    if (http_fixture.organization_usage)
+    {
+        const char *paths[] = {
+            "https://api.openai.com/v1/organization/costs?",
+            "https://api.openai.com/v1/organization/usage/completions?"
+        };
+        const char *values[] = {
+            "{\"amount\":{\"value\":1234.56,\"currency\":\"usd\"}}",
+            "{\"input_tokens\":1234567890,\"output_tokens\":98765432,\"num_model_requests\":12345}"
+        };
+        assert(step < 2);
+        size_t prefix = strlen(paths[step]);
+        int endpoint = strncmp(http_fixture.config.url, paths[step], prefix);
+        assert(endpoint == 0);
+        char body[256];
+        int length = snprintf(body, sizeof(body),
+                              "{\"data\":[{\"start_time\":1790812800,\"end_time\":1790899200,"
+                              "\"results\":[%s]}],\"has_more\":false}", values[step]);
+        assert(length > 0 && (size_t)length < sizeof(body));
+        esp_err_t sent = fixture_http_feed(handle, body, length);
+        return sent;
+    }
     if (http_fixture.override_response)
     {
         assert(http_fixture.config.max_authorization_retries == -1);
@@ -1669,6 +1692,45 @@ static void run_antigravity_query(unsigned id, bool candidate, size_t bytes, siz
     cJSON_Delete(report);
 }
 
+static void organization_usage_query(void)
+{
+    cJSON *reply = command_ok(
+        "{\"op\":\"account.put\",\"id\":\"org_usage\",\"revision\":0,\"value\":{"
+        "\"id\":\"org_usage\",\"provider\":\"openai-usage\",\"account_name\":\"Fixture\",\"remark\":\"\",\"enabled\":true}}");
+    cJSON_Delete(reply);
+    reply = command_ok(
+        "{\"op\":\"credential.copy_static\",\"id\":\"org_usage\",\"device_id\":\"AQM-000102030405\","
+        "\"revision\":0,\"transfer_id\":\"org-fixture\",\"value\":{\"api_key\":\"synthetic-admin-key\"}}");
+    cJSON_Delete(reply);
+    int id = account_lookup("org_usage", false);
+    assert(id >= 0);
+    /* A previously edited bundle must still run the shipped query against the official host. */
+    cJSON *bundle = cJSON_Parse("{\"runtime_abi\":2,\"interval_seconds\":300,\"hosts\":[\"fixture.invalid\"],"
+                                "\"script\":\"return function(c) c.fail('CUSTOM_SCRIPT') end\"}");
+    bool saved = management_record_store_save(id, 3, 1, bundle);
+    cJSON_Delete(bundle);
+    assert(saved);
+    simulated_clock = true;
+    simulated_wall_time = 1790985600;
+    net_state = NET_CONNECTED;
+    http_fixture.enabled = true;
+    http_fixture.organization_usage = true;
+    http_fixture.requests = 0;
+    run_automatic_query((unsigned)id);
+    assert(http_fixture.requests == 2);
+    const card_compact_t *card = &s_slots[id].card;
+    assert(card->data.valid && card->data.metric_count == 4);
+    const char *expected[] = {"1234.56", "1234567890", "98765432", "12345"};
+    for (unsigned index = 0; index < 4; index++)
+    {
+        int match = strcmp(card->metrics[index].value, expected[index]);
+        assert(match == 0);
+    }
+    memset(&http_fixture, 0, sizeof(http_fixture));
+    simulated_clock = false;
+    puts("PASS organization usage: copied synthetic key, pinned query and endpoints, cached fee and full counts");
+}
+
 static void antigravity_download_budget(void)
 {
     FILE *source = fopen(AQM_ANTIGRAVITY_SCRIPT, "rb");
@@ -2739,5 +2801,6 @@ int main(int argc, char **argv)
     cold_checkpoint_durability();
     reclaim_cache_after_revision_skip();
     runtime_boundaries();
+    organization_usage_query();
     return 0;
 }

@@ -15,7 +15,7 @@ import trae from "../providers/trae.lua?raw";
 import kimiCode from "../providers/kimi-code.lua?raw";
 import kimiApi from "../providers/kimi-api.lua?raw";
 import glmCodingPlan from "../providers/glm-coding-plan.lua?raw";
-import openaiUsage from "../providers/openai-usage.lua?raw";
+import openaiUsage from "../../shared/runtime/openai-usage.lua?raw";
 
 export const scripts: Record<Provider,string> = { deepseek, codex, claude, antigravity, newapi, sub2api, copilot, kiro, grok, codebuddy, 'codebuddy-cn':codebuddy, workbuddy:codebuddy, zcode, trae, 'trae-solo':trae, 'trae-cn':trae, 'trae-solo-cn':trae, 'kimi-code': kimiCode, 'kimi-api': kimiApi, 'glm-coding-plan': glmCodingPlan, 'openai-usage': openaiUsage };
 

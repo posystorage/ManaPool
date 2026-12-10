@@ -32,6 +32,10 @@ use tauri::Manager;
 static NEXT: AtomicU32 = AtomicU32::new(1);
 static BUS: Mutex<()> = Mutex::new(());
 #[tauri::command]
+fn open_project_repository() -> Result<(), String> {
+    open::that("https://github.com/posystorage/ManaPool").map_err(|error| error.to_string())
+}
+#[tauri::command]
 async fn devices() -> Result<Vec<hid::Device>, String> {
     tauri::async_runtime::spawn_blocking(hid::discover)
         .await
@@ -232,6 +236,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_auto_refresh_allowed,
+            open_project_repository,
             proxy::desktop_proxy_get,
             proxy::desktop_proxy_set,
             proxy::device_proxy_copy_desktop,

@@ -472,7 +472,7 @@ export function recommendedLayout(
   metrics: MetricSummary[],
   wide = false,
 ): Layout {
-  if (!supportsDevice(provider) || hasSubscriptionWindows(provider)) return multiWindowLayout(provider, mainMetrics(metrics, provider), wide);
+  if (provider === "openai-usage" || !supportsDevice(provider) || hasSubscriptionWindows(provider)) return multiWindowLayout(provider, mainMetrics(metrics, provider), wide);
   return isBalanceProvider(provider) || balanceMetrics(metrics)
     ? balanceLayout(metrics, wide, false)
     : windowsLayout(provider, metrics, wide, false);

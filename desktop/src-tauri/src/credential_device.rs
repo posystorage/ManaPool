@@ -280,13 +280,17 @@ fn copy_static(account: &str, path: &str, key: &str, mut state: Value, remote: &
 }
 
 fn transfer(account: &str, path: &str, expected_device: Option<&str>) -> Reply {
-    if !accounts::device_provider(&accounts::get(account)?.provider) {
+    let provider = accounts::get(account)?.provider;
+    if !accounts::device_provider(&provider) {
         return Err("PROVIDER_DESKTOP_ONLY".into());
     }
     let key = format!("account:{account}");
     let hello = rpc(path, json!({"op":"hello"}))?;
     if hello["protocol"] != 3 {
         return Err("FIRMWARE_SYNC_PROTOCOL_REQUIRED".into());
+    }
+    if provider == "openai-usage" && hello["capabilities"]["openai_org_usage"] != true {
+        return Err("请先升级至支持 OpenAI 组织查询的固件".into());
     }
     let old = metadata(account, path)?;
     let device = field(&old, "device_id")?;

@@ -6,13 +6,14 @@ import type { AccountSnapshot } from "./sync-state";
 
 export function snapshotForDevice(metadata: Account, drafts: Record<string, Draft>): AccountSnapshot {
   const draft = accountDraft(drafts, metadata, scripts[metadata.provider]);
+  const organizationUsage = metadata.provider === "openai-usage";
   return {
     metadata,
     bundle: {
       runtime_abi: 2,
       layout: draft.layout,
-      script: draft.script,
-      hosts: (draft.hosts || defaultHosts(metadata.provider).join(",")).split(",").map(host => host.trim()).filter(Boolean),
+      script: organizationUsage ? scripts[metadata.provider] : draft.script,
+      hosts: organizationUsage ? defaultHosts(metadata.provider) : (draft.hosts || defaultHosts(metadata.provider).join(",")).split(",").map(host => host.trim()).filter(Boolean),
       interval_seconds: Number(draft.interval) || 300,
     },
     cards: resolveDraftLayouts(metadata.provider, draft),

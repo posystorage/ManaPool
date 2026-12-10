@@ -119,7 +119,10 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     finally { refreshingAll = false; dashboard(); }
   };
   window.setInterval(() => { if (!document.hidden) dashboard(); }, 60_000);
-  el(".aside-note").onclick = () => visit({ page: "devices", tab: "connection" });
+  const connectionButton = el<HTMLButtonElement>(".aside-note");
+  connectionButton.onclick = () => visit({ page: "devices", tab: "connection" });
+  const pushAccounts = el<HTMLButtonElement>("#push-accounts");
+  pushAccounts.onclick = () => emitAppEvent("aqm-push-accounts");
   const deploymentNote = el("#deployment-note");
   const deployment = el<HTMLInputElement>("#account-deploy-enabled");
   let savingDeployment = false;
@@ -366,7 +369,18 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     const result = el("#device-sync-result");
     if (result.dataset.device && result.dataset.device !== id) result.replaceChildren();
     el("#device-sync-preview").hidden = !path || otaActive;
-    for (const button of syncActions) button.disabled = !path || otaActive || !syncPreviews[button.dataset.sync as "push" | "pull"]?.ready;
+    const canPushAccounts = h.accounts().some(a => supportsDevice(a.provider) && a.deploy_enabled !== false);
+    pushAccounts.disabled = !path || otaActive || !canPushAccounts || !syncPreviews.push?.ready;
+    pushAccounts.title = otaActive ? "固件升级完成后可下发" : !path ? "请先连接设备" :
+      !canPushAccounts ? "没有纳入设备同步的账号" : !syncPreviews.push?.ready ? syncPreviews.push?.summary || "正在检查同步范围…" :
+      `将纳入设备同步的账号下发至 ${id}`;
+    for (const button of syncActions) {
+      const preview = syncPreviews[button.dataset.sync as "push" | "pull"];
+      button.disabled = !path || otaActive || !preview?.ready;
+      button.title = !path ? "请先连接目标设备" : otaActive ? "固件升级完成后可同步" :
+        button.disabled ? preview?.summary || "正在检查同步范围…" : `目标设备 · ${id}`;
+    }
+    el<HTMLButtonElement>("[data-sync-preview-retry]").hidden = !path || otaActive;
     connectForSync.hidden = !!path || otaActive;
     const target = path ? `同步目标 · ${id || (path.startsWith("lan://") ? "LAN" : "USB HID")}` : "";
     const note = otaActive ? "固件升级完成后可同步。" : !path ? "请先连接目标设备。" : "";
@@ -513,6 +527,7 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     }
     back.disabled = !navigation.canGoBack;
     breadcrumb();
+    updateSyncActions();
     dashboard();
     updateLibrary();
     void readMissingAccountAuth();
@@ -530,9 +545,9 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     const path = h.connection();
     const id = h.connectionDeviceId();
     const label = path ? path.startsWith("lan://") ? "LAN 已连接" : "HID 已连接" : "未连接设备";
-    el(".aside-note").textContent = id ? `${label} · ${id}` : label;
     const summary = el("#device-connection-summary");
     const detail = id ? label + " · " + id : label;
+    connectionButton.textContent = detail;
     if (summary.querySelector("span")?.textContent !== detail)
       summary.replaceChildren(textElement("small", "连接状态"), textElement("span", detail));
     updateSyncActions();

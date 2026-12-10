@@ -245,6 +245,42 @@ export const deviceCardLayouts = {
       ],
     },
   },
+  openai_usage: {
+    side: {
+      schema: "aqm.card/v3", width: 186, height: 211,
+      widgets: [
+        {"id": "provider", "type": "text", "x": 18, "y": 9, "width": 155, "height": 24, "font": 18, "text": "", "binding": "provider_name"},
+        {"id": "identity", "type": "text", "x": 10, "y": 35, "width": 104, "height": 18, "font": 12, "text": "", "binding": "display_name"},
+        {"id": "plan", "type": "badge", "x": 117, "y": 36, "width": 59, "height": 16, "font": 10, "text": "", "binding": "plan_name"},
+        {"id": "divider", "type": "line", "x": 10, "y": 57, "width": 166, "height": 1, "font": 10, "text": "", "binding": ""},
+        {"id": "cost_label", "type": "text", "x": 10, "y": 60, "width": 166, "height": 18, "font": 12, "text": "本月费用", "binding": ""},
+        {"id": "cost", "type": "value", "x": 10, "y": 78, "width": 166, "height": 24, "font": 18, "text": "", "binding": "value_unit", "metric_tag": "aqm:openai:cost"},
+        {"id": "input_label", "type": "text", "x": 10, "y": 106, "width": 166, "height": 18, "font": 12, "text": "输入", "binding": ""},
+        {"id": "input", "type": "value", "x": 10, "y": 124, "width": 166, "height": 18, "font": 12, "text": "", "binding": "value_unit", "metric_tag": "completions.input"},
+        {"id": "output_label", "type": "text", "x": 10, "y": 146, "width": 166, "height": 18, "font": 12, "text": "输出", "binding": ""},
+        {"id": "output", "type": "value", "x": 10, "y": 164, "width": 166, "height": 18, "font": 12, "text": "", "binding": "value_unit", "metric_tag": "completions.output"},
+        {"id": "requests_label", "type": "text", "x": 10, "y": 187, "width": 51, "height": 18, "font": 12, "text": "请求次数", "binding": ""},
+        {"id": "requests", "type": "value", "x": 62, "y": 187, "width": 116, "height": 18, "font": 12, "text": "", "binding": "value_unit", "metric_tag": "completions.requests"},
+      ],
+    },
+    stack: {
+      schema: "aqm.card/v3", width: 382, height: 101,
+      widgets: [
+        {"id": "provider", "type": "text", "x": 18, "y": 15, "width": 119, "height": 24, "font": 18, "text": "", "binding": "provider_name"},
+        {"id": "identity", "type": "text", "x": 10, "y": 44, "width": 127, "height": 18, "font": 12, "text": "", "binding": "display_name"},
+        {"id": "plan", "type": "badge", "x": 10, "y": 68, "width": 92, "height": 16, "font": 10, "text": "", "binding": "plan_name"},
+        {"id": "divider", "type": "line", "x": 141, "y": 12, "width": 1, "height": 77, "font": 10, "text": "", "binding": ""},
+        {"id": "cost_label", "type": "text", "x": 153, "y": 8, "width": 55, "height": 18, "font": 12, "text": "本月费用", "binding": ""},
+        {"id": "cost", "type": "value", "x": 214, "y": 8, "width": 155, "height": 18, "font": 12, "text": "", "binding": "value_unit", "metric_tag": "aqm:openai:cost"},
+        {"id": "input_label", "type": "text", "x": 153, "y": 31, "width": 55, "height": 18, "font": 12, "text": "输入", "binding": ""},
+        {"id": "input", "type": "value", "x": 214, "y": 31, "width": 155, "height": 18, "font": 12, "text": "", "binding": "value_unit", "metric_tag": "completions.input"},
+        {"id": "output_label", "type": "text", "x": 153, "y": 54, "width": 55, "height": 18, "font": 12, "text": "输出", "binding": ""},
+        {"id": "output", "type": "value", "x": 214, "y": 54, "width": 155, "height": 18, "font": 12, "text": "", "binding": "value_unit", "metric_tag": "completions.output"},
+        {"id": "requests_label", "type": "text", "x": 153, "y": 77, "width": 55, "height": 18, "font": 12, "text": "请求次数", "binding": ""},
+        {"id": "requests", "type": "value", "x": 214, "y": 77, "width": 155, "height": 18, "font": 12, "text": "", "binding": "value_unit", "metric_tag": "completions.requests"},
+      ],
+    },
+  },
   fallback: {
     side: {
       schema: "aqm.card/v3", width: 186, height: 211,
@@ -279,5 +315,6 @@ export const deviceProviderLayouts = {
   "kimi-code": "kimi_code",
   "kimi-api": "deepseek",
   "glm-coding-plan": "glm_coding_plan",
+  "openai-usage": "openai_usage",
   "fallback": "fallback"
 } as const;

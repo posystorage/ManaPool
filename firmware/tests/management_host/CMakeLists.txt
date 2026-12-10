@@ -28,6 +28,8 @@ add_executable(offline_tests offline_test.c ota_stub.c nvs_stub.c ${OFFLINE_LUA}
  "${SHARED}/runtime/aqm_runtime.c" "${SHARED}/runtime/aqm_json.c" "${SHARED}/runtime/aqm_json_select.c"
  "${ROOT}/components/management/security.c" "${ROOT}/components/management/query_evidence.c"
  "${ROOT}/components/card_layout/card_layout.c" "${CJSON_DIR}/cJSON.c")
+include("${ROOT}/cmake/openai_usage.cmake")
+embed_openai_usage(offline_tests)
 target_include_directories(offline_tests PRIVATE stubs "${ROOT}/components/ota_service/include" "${SHARED}/runtime" "${SHARED}/render" "${SHARED}/vendor/lua"
  "${ROOT}/components/management/include" "${ROOT}/components/card_layout/include"
  "${ROOT}/components/network/include" "${ROOT}/components/usb_device/include" "${CJSON_DIR}")

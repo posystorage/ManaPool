@@ -1,6 +1,5 @@
 import type { Account, Draft } from './accounts';
 import { emitAppEvent } from './app-events';
-import { appVersion } from './app-version.ts';
 import type { RefreshSettings } from './refresh';
 import { supportsDevice } from './model';
 import { brandName } from './overview';
@@ -22,8 +21,7 @@ export function mountSettingsPage(h: {
   <section class="studio-box"><h2>设备显示与连接管理</h2><p>选择目标设备、HID/LAN 连接与配对、账号顺序及左右主页卡片安排，统一使用设备页现有操作。</p><button data-settings-open="devices">打开设备管理</button></section>
   <section class="studio-box proxy-settings" data-proxy-desktop></section>
   <section class="studio-box proxy-settings" data-proxy-device></section>
-  <section class="studio-box"><h2>诊断与数据</h2><p>设置导出仅包含桌面刷新偏好与账号 ID，不含认证、查询脚本、连接地址或配对密钥。</p><button id="settings-export">导出刷新设置</button><button data-settings-open="logs">查看运行记录与脱敏诊断</button></section>
-  <section class="studio-box" id="settings-about"><h2>关于与更新</h2><p>桌面应用 ${appVersion}。设备版本与连接信息见设备页。</p></section>`;
+  <section class="studio-box"><h2>诊断与数据</h2><p>设置导出仅包含桌面刷新偏好与账号 ID，不含认证、查询脚本、连接地址或配对密钥。</p><button id="settings-export">导出刷新设置</button><button data-settings-open="logs">查看运行记录与脱敏诊断</button></section>`;
   const el = <T extends HTMLElement = HTMLElement>(id: string) => root.querySelector<T>('#' + id)!;
   const input = (id: string) => el<HTMLInputElement>(id);
   const navigate = (page: string, tab?: string) => emitAppEvent('aqm-navigate', { page, tab });

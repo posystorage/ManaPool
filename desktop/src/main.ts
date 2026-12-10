@@ -233,9 +233,19 @@ const cardEditor = mountCardEditor(root, {
   },
   message,
 });
+let messageTimer: ReturnType<typeof setTimeout> | undefined;
 function message(s: string, error = false) {
+  clearTimeout(messageTimer);
+  if (s) messageTimer = setTimeout(() => { $("#message").textContent = ""; }, error ? 12000 : 6000);
   $("#message").textContent = s;
   $("#message").classList.toggle("error", error);
+}
+document.addEventListener("aqm-route-changed", () => message(""));
+if (desktop) {
+  $("#project-link").onclick = event => {
+    event.preventDefault();
+    void invoke("open_project_repository").catch(() => message("无法打开浏览器，请复制项目地址。", true));
+  };
 }
 async function work(fn: () => Promise<void>) {
   if (busy) return;
@@ -710,7 +720,6 @@ function updateHidConnectButton() {
 }
 async function disconnectDevice() {
   await deviceConnection.disconnect(true);
-  message("设备已断开");
 }
 async function findHidDevices() {
   const list = await discover();
@@ -733,7 +742,6 @@ function renderHidDevices(list: Device[]) {
 }
 async function connectHid(next: string, hello: DeviceHello) {
   await deviceConnection.connect(next, hello);
-  if (path === next) message("已连接 " + hello.device_id);
 }
 const hidMonitor = new HidMonitor({
   target: () => ({ path, generation: deviceConnection.generation, deviceId: connectedDeviceId, presenceDeviceId }),
@@ -751,7 +759,6 @@ const hidMonitor = new HidMonitor({
   connect: connectHid,
   disconnect: () => {
     void deviceConnection.disconnect(false);
-    message("设备连接已中断，正在寻找可用设备");
   },
 });
 $("#scan").onclick = () =>
@@ -1413,7 +1420,7 @@ work(async () => {
     saveAccountDrafts(drafts);
     pathChangedAccount();
     message(deviceSyncNeeded
-      ? "内置查询脚本已更新，可用「下发到设备」同步"
+      ? "内置查询脚本已更新，可在账号管理中一键下发"
       : "内置查询脚本已更新，请重新验证");
   }
   const saved = desktop

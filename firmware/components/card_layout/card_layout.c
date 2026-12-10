@@ -225,6 +225,7 @@ const char *card_brand_name(const char *provider)
         {"kimi-code", "Kimi Code"},
         {"kimi-api", "Kimi 开放平台"},
         {"glm-coding-plan", "GLM Coding Plan"},
+        {"openai-usage", "OpenAI"},
     };
     if (!provider)
     {

@@ -113,6 +113,12 @@ export function periodLabel(m: MetricSummary): string | undefined {
   return `${seconds}秒`;
 }
 export function metricLabel(provider: string, m: MetricSummary): string {
+  if (provider === 'openai-usage') {
+    if (m.tag.startsWith('cost.')) return '本月费用';
+    if (m.tag === 'completions.input') return '输入';
+    if (m.tag === 'completions.output') return '输出';
+    if (m.tag === 'completions.requests') return '请求次数';
+  }
   if (m.tag === 'reset_credits.available_count') return '重置卡';
   if (m.tag === 'reset_credits.next_expires_at') return '最近到期';
   const balance = /^balance\.([^.]+)\.(total_balance|granted_balance|topped_up_balance|limit|used|quota_remaining)$/.exec(m.tag);

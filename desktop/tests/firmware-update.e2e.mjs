@@ -152,7 +152,6 @@ try {
   await choose(manifest);
   await page.getByText('已选升级包，等待连接设备后自动检查。').waitFor();
   await page.evaluate(()=>{window.otaMock.connected=true;window.otaMock.ports=[];});
-  await page.getByRole('button', {name:'HID 已连接 · AQM-MOCK-OTA', exact:true}).waitFor();
   await page.locator('#ota-device-state').getByText(/旧版 OTA/).waitFor();
   assert.equal(await page.locator('#ota-start').isDisabled(),true);
   assert.equal(await page.locator('#devices').inputValue(), 'fixture-hid');

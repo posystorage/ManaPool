@@ -149,7 +149,13 @@ try {
         document.addEventListener('aqm-sync-report', event => reports.push(event.detail));
         document.addEventListener('aqm-task', event => authTasks.push(event.detail));
         document.addEventListener('aqm-metrics', event => metrics.push(event.detail));
-        const sync = mountSync({ path: () => activePath, snapshots: () => [changed], merge: async (_snapshot, replace) => {
+        const unchecked = { ...original, metadata: { ...account, id: 'acc_unchecked', deploy_enabled: false } };
+        const sync = mountSync({ path: () => activePath, snapshots: () => mode === 'writes-busy' ? [changed, unchecked] : [changed],
+          ...(mode === 'writes-busy' ? {
+            display: () => { throw Error('Account push read the home arrangement'); },
+            mergeDisplay: () => { throw Error('Account push overwrote the home arrangement'); },
+          } : {}),
+          merge: async (_snapshot, replace) => {
           if (!mode.includes('draft')) throw Error('Unexpected merge');
           merges++;
           if (replace) profileDraft = undefined;
@@ -162,7 +168,11 @@ try {
           } });
         try {
           if (mode.startsWith('pull-')) await sync.pullAll();
-          else await sync.pushAccount(account.id);
+          else if (mode === 'writes-busy') {
+            const reported = new Promise(resolve => document.addEventListener('aqm-sync-report', resolve, { once: true }));
+            document.dispatchEvent(new Event('aqm-push-accounts'));
+            await reported;
+          } else await sync.pushAccount(account.id);
           if (mode === 'static-key-change') await sync.pushAccount(account.id);
           if (mode === 'interrupted-retry') { fixtureDevice = 'fixture_board'; await sync.pushAccount(account.id); }
         } catch (error) {
@@ -187,7 +197,10 @@ try {
   console.log('PASS static API key update is synchronized independently of runtime and card changes');
 
   const writesBusy = await scenario('writes-busy');
-  assert.equal(writesBusy.reports[0].items[0].status, 'success');
+  assert.deepEqual(writesBusy.reports[0].items.map(item => [item.id, item.status]), [
+    ['acc_fixture', 'success'], ['acc_unchecked', 'skipped'],
+  ]);
+  assert(!writesBusy.operations.some(op => op.id === 'acc_unchecked' || op.op.startsWith('display.')));
   for (const op of ['account.put', 'record.put', 'candidate.activate', 'cards.put']) {
     const attempts = writesBusy.operations.filter(request => request.op === op);
     assert.equal(attempts.length, 2);

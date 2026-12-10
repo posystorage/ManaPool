@@ -13,10 +13,10 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 pub fn valid_provider(p: &str) -> bool {
-    device_provider(p) || p == "openai-usage" || crate::provider_auth::supported(p)
+    device_provider(p) || crate::provider_auth::supported(p)
 }
 pub fn device_provider(p: &str) -> bool {
-    matches!(p, "deepseek" | "codex" | "claude" | "antigravity" | "newapi" | "sub2api" | "kimi-code" | "kimi-api" | "glm-coding-plan")
+    matches!(p, "deepseek" | "codex" | "claude" | "antigravity" | "newapi" | "sub2api" | "kimi-code" | "kimi-api" | "glm-coding-plan" | "openai-usage")
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

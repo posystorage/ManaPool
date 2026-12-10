@@ -57,35 +57,38 @@ export function renderDeviceWorkspace() {
           </div>
           <h3>账号显示顺序</h3>
           <div id="device-account-order"></div>
-          <p class="device-arrangement-note">此处的更改会保存在上位机。点击「下发到设备」后，主页位置和账号顺序才会在设备上生效。</p>
+          <p class="device-arrangement-note">此处的更改会保存在上位机。点击「下发」后，主页位置和账号顺序才会在设备上生效。</p>
         </section>
         <section class="studio-box">
           <h2>配置同步</h2>
-          <p id="device-sync-target" class="device-arrangement-note">请先连接目标设备。</p>
-          <div id="device-sync-preview">
-            <section data-preview="push"><h3>下发预检</h3><p role="status"></p><details hidden><summary>查看逐项范围</summary><ul></ul></details></section>
-            <section data-preview="pull"><h3>读取预检</h3><p role="status"></p><details hidden><summary>查看逐项范围</summary><ul></ul></details></section>
-          </div>
-          <button type="button" data-sync-preview-retry>重新检查</button>
           <div class="toolbar">
-            <button type="button" data-sync="push" class="primary" aria-describedby="device-sync-target" disabled>下发到设备</button>
-            <button type="button" data-sync="pull" aria-describedby="device-sync-target" disabled>从设备读取</button>
-            <button type="button" data-sync-connect>去连接设备</button>
+            <button type="button" data-sync="push" class="primary" aria-describedby="device-sync-target" disabled>下发</button>
+            <button type="button" data-sync="pull" aria-describedby="device-sync-target" disabled>读取</button>
           </div>
-          <p class="device-arrangement-note">批量同步包含账号配置与显示安排。执行前会检查目标设备、同步范围和可能覆盖的内容；发生冲突时可选择保留哪一份。</p>
+          <details id="device-sync-checks">
+            <summary>同步预检</summary>
+            <p id="device-sync-target" class="device-arrangement-note">请先连接目标设备。</p>
+            <div id="device-sync-preview">
+              <section data-preview="push"><h3>下发预检</h3><p role="status"></p><details hidden><summary>查看逐项范围</summary><ul></ul></details></section>
+              <section data-preview="pull"><h3>读取预检</h3><p role="status"></p><details hidden><summary>查看逐项范围</summary><ul></ul></details></section>
+            </div>
+            <button type="button" data-sync-preview-retry>重新检查</button>
+            <button type="button" data-sync-connect>去连接设备</button>
+            <button id="show-sync-history" hidden>查看同步详情</button>
+          </details>
           <div id="device-sync-result" aria-live="polite"></div>
         </section>
       </div>
       <div class="device-workspace-panel" data-device-panel="maintenance" hidden>
         <div data-firmware-mount></div>
-        <section class="studio-box">
-          <h2>设备诊断与配置卷维护</h2>
+        <details class="studio-box device-diagnostics">
+          <summary>设备诊断与配置卷维护</summary>
           <div class="toolbar">
             <button id="status">读取设备状态</button>
             <button id="initialize" class="danger">恢复配置卷</button>
           </div>
           <pre id="device-status">未连接。可先离线设计卡片。</pre>
-        </section>
+        </details>
       </div>
     </section>`;
 }

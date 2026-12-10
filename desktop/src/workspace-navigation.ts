@@ -1,6 +1,6 @@
 export const pageNames = {
   dashboard: "总览", accounts: "账号管理", account: "账号管理",
-  templates: "卡片模板", devices: "设备管理", settings: "设置与诊断", logs: "运行记录",
+  templates: "卡片模板", devices: "设备管理", settings: "设置与诊断", logs: "运行记录", about: "关于",
 } as const;
 
 export type WorkspaceRoute = { page: keyof typeof pageNames; account?: string; tab?: string };

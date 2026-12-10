@@ -1,4 +1,5 @@
 #include "query_service.h"
+#include "openai_usage_script.h"
 #include "aqm_runtime.h"
 #include "aqm_json_select.h"
 #include "card_layout.h"
@@ -1407,22 +1408,37 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
 #endif
   if (capture)
     c.evidence = cJSON_CreateArray();
-  if (!error) {
-    interval =
-        cJSON_GetObjectItemCaseSensitive(bundle, "interval_seconds")->valueint;
-    char *creds = cJSON_PrintUnformatted(credentials),
-         *hosts = cJSON_PrintUnformatted(
-             cJSON_GetObjectItemCaseSensitive(bundle, "hosts")),
-         *out = calloc(1, 32000);
-    if (creds && hosts && out &&
-        aqm_run(text(bundle, "script"), creds, hosts, started, platform_io,
-                clock_ms, &c, out, 32000) == 0)
-      report = aqm_json_parse(out, strlen(out));
+  if (!error)
+  {
+    const cJSON *interval_item = cJSON_GetObjectItemCaseSensitive(bundle, "interval_seconds");
+    interval = interval_item->valueint;
+    int organization_usage = strcmp(account.provider, "openai-usage");
+    const char *script = openai_usage_script;
+    const char *hosts = "[\"api.openai.com\"]";
+    char *bundle_hosts = NULL;
+    if (organization_usage != 0)
+    {
+      const cJSON *host_list = cJSON_GetObjectItemCaseSensitive(bundle, "hosts");
+      bundle_hosts = cJSON_PrintUnformatted(host_list);
+      hosts = bundle_hosts;
+      script = text(bundle, "script");
+    }
+    char *creds = cJSON_PrintUnformatted(credentials);
+    char *out = calloc(1, 32000);
+    if (creds && hosts && out)
+    {
+      int result = aqm_run(script, creds, hosts, started, platform_io, clock_ms, &c, out, 32000);
+      if (result == 0)
+      {
+        size_t length = strlen(out);
+        report = aqm_json_parse(out, length);
+      }
+    }
     if (creds) {
       memset(creds, 0, strlen(creds));
       free(creds);
     }
-    free(hosts);
+    free(bundle_hosts);
     free(out);
     if (!report)
       error = "RUNTIME_FAILED";

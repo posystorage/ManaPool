@@ -37,6 +37,8 @@
   font-size: 12px;
 }
 
+#device-sync-checks { margin-top: 14px; }
+
 #device-sync-preview, #device-sync-result {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -61,6 +63,14 @@
 #device-sync-preview p { white-space: pre-line; margin: 0; }
 #device-sync-preview details { padding-top: 8px; margin-top: 8px; }
 #device-sync-preview ul { margin: 8px 0 0; padding-inline-start: 18px; }
+
+.studio-shell .device-diagnostics > summary {
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.device-diagnostics[open] > summary { margin-bottom: 14px; }
 
 [data-device-panel="maintenance"] pre {
   max-width: 100%;

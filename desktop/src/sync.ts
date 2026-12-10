@@ -70,9 +70,12 @@ export function mountSync(h: Hooks) {
   let running = false;
   const previews: Partial<Record<'push' | 'pull', { signature: string }>> = {};
   let previewGeneration = 0;
-  let previewVisible = false;
+  let previewPage: "accounts" | "devices" | undefined;
   let otaActive = false;
-  async function execute(direction: 'push' | 'pull', accountId?: string, preview = false, generation = 0) {
+  async function execute(direction: 'push' | 'pull', options: { accountId?: string; accountsOnly?: boolean; previewGeneration?: number } = {}) {
+    const { accountId, previewGeneration: generation } = options;
+    const preview = generation !== undefined;
+    const includeDisplay = !accountId && !options.accountsOnly;
     if (running) return;
     if (!preview) { running = true; previewGeneration++; }
     const items: SyncReportItem[] = [];
@@ -85,7 +88,7 @@ export function mountSync(h: Hooks) {
       if (!path) throw Error('请先连接目标设备');
       const currentPath = () => {
         if (otaActive) throw Error('OTA_BUSY');
-        if (preview && (generation !== previewGeneration || !previewVisible)) return '';
+        if (preview && (generation !== previewGeneration || !previewPage)) return '';
         const current = h.target?.();
         if (target && (current?.id !== target.id || current.generation !== target.generation)) return '';
         return h.path();
@@ -93,7 +96,7 @@ export function mountSync(h: Hooks) {
       if (currentPath() !== path) throw Error('DEVICE_ID_MISMATCH');
       const local = structuredClone(h.snapshots()).map(s => ({...s, metadata:{...s.metadata, deploy_enabled:supportsDevice(s.metadata.provider) && s.metadata.deploy_enabled !== false}}));
       const initialDrafts = new Map(local.map(s => [s.metadata.id, structuredClone(h.profileDraft?.(s.metadata.id))]));
-      const initialDisplay = h.display ? canonical(normalizeDisplay(h.display())) : undefined;
+      const initialDisplay = includeDisplay && h.display ? canonical(normalizeDisplay(h.display())) : undefined;
       const hello = await request(path, { op: 'hello' });
       if (hello.protocol !== 3 || hello.capabilities?.dual_card_layout !== true ||
           hello.capabilities?.deferred_bundle_activation !== true || hello.capabilities?.account_display_privacy !== true)
@@ -124,6 +127,8 @@ export function mountSync(h: Hooks) {
           continue;
         }
         try {
+          if (direction === 'push' && l?.metadata.provider === 'openai-usage' && !hello.capabilities.openai_org_usage)
+            throw Error('设备尚未支持 OpenAI 组织用量与费用，请先升级固件');
           const bundle = meta ? await device.read({ op: 'record.get', id, kind: 'bundle' }) : { revision: 0, value: null };
           const card = meta ? cardRecord(await device.read({ op: 'cards.get', id })) : { revision: 0, value: null };
           const r = meta ? remoteSnapshot(meta, bundle, card) : undefined;
@@ -138,7 +143,7 @@ export function mountSync(h: Hooks) {
       }
       let plannedDisplay: unknown;
       let displayError: { detail: string; code?: string } | undefined;
-      if (!accountId && h.display && h.mergeDisplay && hello.capabilities?.display_settings) {
+      if (includeDisplay && h.display && h.mergeDisplay && hello.capabilities?.display_settings) {
         try {
           plannedDisplay = await device.read({ op: 'display.get' });
           normalizeDisplay((plannedDisplay as any)?.value);
@@ -150,22 +155,22 @@ export function mountSync(h: Hooks) {
         }
       }
       const selected = [...plan.values()].filter(entry => entry.decision && entry.decision !== 'skip').length;
-      const displayNote = accountId ? '本次不包含主页安排' : displayError
+      const displayNote = !includeDisplay ? '本次不包含主页安排' : displayError
         ? `主页安排：读取失败，将跳过（${displayError.detail}）` : plannedDisplay
         ? `主页安排：${canonical(normalizeDisplay((plannedDisplay as any).value)) === initialDisplay ? '当前一致' : '两端不同，可能覆盖目标端安排'}`
         : '主页安排：设备不支持或读取不可用';
       const failedPrechecks = [...plan.values()].filter(entry => !entry.decision).length;
       const summary = syncScopeSummary(deviceId, toPush, selected, targets.length - selected - failedPrechecks, displayNote, failedPrechecks);
       const fullSummary = [summary, ...descriptions].join('\n');
-      const planSignature = canonical({ summary, local, accounts: list.accounts, records: [...plan.entries()], display: plannedDisplay, drafts: targets.map(id => initialDrafts.get(id)) });
+      const planSignature = canonical({ includeDisplay, summary, local, accounts: list.accounts, records: [...plan.entries()], display: plannedDisplay, drafts: targets.map(id => initialDrafts.get(id)) });
       if (preview) {
         await device.verifyIdentity();
-        if (h.path() !== path || generation !== previewGeneration || !previewVisible || otaActive) return;
+        if (h.path() !== path || generation !== previewGeneration || !previewPage || otaActive) return;
         previews[direction] = { signature: planSignature };
         emitAppEvent('aqm-sync-preview', { direction, summary, details: descriptions, ready: true });
         return;
       }
-      if ((accountId || previews[direction]?.signature !== planSignature) && !window.confirm(`${direction === 'push' ? '下发' : '读取'}前检查${accountId ? '' : '（预检内容已变化）'}\n\n${fullSummary}\n\n继续执行？`)) {
+      if ((accountId || previews[direction]?.signature !== planSignature) && !window.confirm(`${direction === 'push' ? '下发' : '读取'}前检查${includeDisplay ? '（预检内容已变化）' : ''}\n\n${fullSummary}\n\n继续执行？`)) {
         cancelledBeforeWrite = true;
         h.message('已取消，本次未写入任何配置');
         return;
@@ -271,9 +276,9 @@ export function mountSync(h: Hooks) {
           if (transportFailed(error)) stopped = '设备通信中断，未执行；重新连接同一设备后可重试';
         }
       }
-      if (!accountId && displayError && h.display && h.mergeDisplay) {
+      if (includeDisplay && displayError && h.display && h.mergeDisplay) {
         items.push({ id: '__display__', name: '设备显示安排', stage: '设备显示安排', status: 'failed', ...displayError });
-      } else if (!accountId && !stopped && h.path() === path && h.display && h.mergeDisplay) {
+      } else if (includeDisplay && !stopped && h.path() === path && h.display && h.mergeDisplay) {
         try {
           if (plannedDisplay && canonical(await device.read({ op: 'display.get' })) !== canonical(plannedDisplay)) throw Error('预检后设备主页安排发生变化，请重新预检');
           if (direction === 'push' && items.some(item => item.status === 'failed' || item.status === 'conflict')) throw Error('部分账号未完全同步，主页安排未覆盖；处理失败项后可重试');
@@ -285,7 +290,7 @@ export function mountSync(h: Hooks) {
           if (transportFailed(error)) stopped = '设备通信中断，未执行';
         }
       }
-      if (!accountId && h.display && h.mergeDisplay && !items.some(item => item.id === '__display__')) {
+      if (includeDisplay && h.display && h.mergeDisplay && !items.some(item => item.id === '__display__')) {
         items.push({ id: '__display__', name: '设备显示安排', stage: '设备显示安排', status: 'skipped',
           detail: stopped || '目标连接已改变，主页安排未执行' });
       }
@@ -346,7 +351,7 @@ export function mountSync(h: Hooks) {
       }
     } catch (error) {
       if (preview) {
-        if (generation !== previewGeneration || !previewVisible || otaActive) return;
+        if (generation !== previewGeneration || !previewPage || otaActive) return;
         delete previews[direction];
         emitAppEvent('aqm-sync-preview', { direction, summary: `预检失败：${syncError(error)}`, ready: false });
         return;
@@ -496,17 +501,19 @@ export function mountSync(h: Hooks) {
     for (const direction of ['push', 'pull'] as const) emitAppEvent('aqm-sync-preview', { direction, summary: '正在检查同步范围…', ready: false });
     clearTimeout(previewTimer);
     previewTimer = setTimeout(async () => {
-      if (!h.path() || running || !previewVisible || otaActive) return;
-      await execute('push', undefined, true, generation);
-      if (generation !== previewGeneration || running) return;
-      await execute('pull', undefined, true, generation);
+      if (!h.path() || running || !previewPage || otaActive) return;
+      const accountsOnly = previewPage === 'accounts';
+      await execute('push', { accountsOnly, previewGeneration: generation });
+      if (accountsOnly || generation !== previewGeneration || running) return;
+      await execute('pull', { previewGeneration: generation });
     }, 250);
   }
   document.addEventListener('aqm-config', schedulePreview);
   document.addEventListener('aqm-library', schedulePreview);
   document.addEventListener('aqm-sync-preview-retry', schedulePreview);
   document.addEventListener('aqm-route-changed', event => {
-    previewVisible = event.detail.page === 'devices' && event.detail.tab === 'home';
+    previewPage = event.detail.page === 'accounts' ? 'accounts' :
+      event.detail.page === 'devices' && event.detail.tab === 'home' ? 'devices' : undefined;
     schedulePreview();
   });
   window.addEventListener('aqm-ota-active', event => {
@@ -514,5 +521,6 @@ export function mountSync(h: Hooks) {
     schedulePreview();
   });
   for (const direction of ['push', 'pull'] as const) document.addEventListener(`aqm-${direction}-all`, () => void h.work(() => execute(direction)));
-  return { pushAll: () => execute('push'), pullAll: () => execute('pull'), pushAccount: (id: string) => execute('push', id) };
+  document.addEventListener('aqm-push-accounts', () => void h.work(() => execute('push', { accountsOnly: true })));
+  return { pushAll: () => execute('push'), pullAll: () => execute('pull'), pushAccount: (id: string) => execute('push', { accountId: id }) };
 }

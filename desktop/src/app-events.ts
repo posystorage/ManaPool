@@ -42,6 +42,7 @@ type DocumentSignal =
   | 'aqm-config'
   | 'aqm-context'
   | 'aqm-pull-all'
+  | 'aqm-push-accounts'
   | 'aqm-push-all'
   | 'aqm-sync-preview-retry'
   | 'aqm-templates';

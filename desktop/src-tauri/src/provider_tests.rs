@@ -36,7 +36,7 @@ fn query(script: &str, credentials: Value, replay: Vec<Replay>) -> (Value, Value
 const DEEPSEEK: &str = include_str!("../../providers/deepseek.lua");
 const KIMI_CODE: &str = include_str!("../../providers/kimi-code.lua");
 const KIMI_API: &str = include_str!("../../providers/kimi-api.lua");
-const OPENAI_USAGE: &str = include_str!("../../providers/openai-usage.lua");
+const OPENAI_USAGE: &str = include_str!("../../../shared/runtime/openai-usage.lua");
 
 #[test]
 fn openai_organization_usage_pages_currencies_and_missing_data() {
@@ -67,7 +67,7 @@ fn openai_organization_usage_pages_currencies_and_missing_data() {
     let report = query(OPENAI_USAGE,json!({"api_key":"fixture"}),vec![fixture("GET",costs,401,json!({}))]).0;
     assert_eq!(report["error"],"AUTH_REQUIRED","{report}");
     assert!(crate::accounts::valid_provider("openai-usage"));
-    assert!(!crate::accounts::device_provider("openai-usage"));
+    assert!(crate::accounts::device_provider("openai-usage"));
     assert!(crate::vault::validate_import("openai-usage",&json!({"api_key":"fixture"})).is_ok());
 }
 

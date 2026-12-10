@@ -24,7 +24,7 @@ test('renewal label reflects platform capability and ownership state', () => {
 
 test('desktop-only platforms never acquire device handoff or unsupported renewal badges', () => {
   const desktopOnly = providers.filter(provider => !supportsDevice(provider));
-  assert.equal(desktopOnly.length, 12);
+  assert.equal(desktopOnly.length, 11);
   for (const provider of desktopOnly) {
     const account: Account = { id: provider, provider, account_name: '', remark: '', enabled: true };
     for (const status of [undefined, { owner: 'desktop' as const, has_refresh_token: true },

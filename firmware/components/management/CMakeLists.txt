@@ -5,3 +5,6 @@ idf_component_register(SRCS "management.c" "management_json.c" "management_recor
  REQUIRES fatfs ota_service card_layout cjson device_storage usb_device esp_hw_support esp_timer esp_app_format query_core network esp_http_client esp_http_server mbedtls nvs_flash lwip bootloader_support
  PRIV_REQUIRES esp-tls tcp_transport display_st7305 board esp_pm esp_wifi ui_events)
 
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/openai_usage.cmake")
+embed_openai_usage(${COMPONENT_LIB})
+

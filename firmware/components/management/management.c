@@ -911,6 +911,7 @@ static cJSON *hello(void)
   cJSON_AddBoolToObject(cap, "large_card_layout", true);
   cJSON_AddBoolToObject(cap, "kimi_providers", true);
   cJSON_AddBoolToObject(cap, "glm_coding_plan", true);
+  cJSON_AddBoolToObject(cap, "openai_org_usage", true);
   cJSON_AddBoolToObject(cap, "card_date_time", true);
   cJSON_AddBoolToObject(cap, "card_date_time_colon", true);
   cJSON_AddBoolToObject(cap, "query_runtime", true);

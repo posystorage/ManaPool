@@ -1,3 +1,4 @@
+import { appVersion } from "./app-version";
 import { renderDeviceWorkspace } from "./device-workspace";
 
 function navigation() {
@@ -7,6 +8,7 @@ function navigation() {
     <button data-page="templates"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18m-11 0v10"/></svg>卡片模板</button>
     <button data-page="devices"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="3"/><path d="M7 5h10v10H7zm4 14h2"/></svg>设备管理</button>
     <button data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h6m5 0h7M3 12h11m5 0h2M3 18h3m5 0h10"/><circle cx="11.5" cy="6" r="2.5"/><circle cx="16.5" cy="12" r="2.5"/><circle cx="8.5" cy="18" r="2.5"/></svg>设置与诊断</button>
+    <button type="button" class="sidebar-version" data-page="about" aria-label="关于 ManaPool，版本 ${appVersion}" title="关于 ManaPool">v${appVersion}</button>
   </nav>`;
 }
 
@@ -135,6 +137,7 @@ function accountsPage() {
         <div><h1>账号管理</h1><small id="account-count"></small></div>
         <div class="studio-page-actions">
           <button id="add-account" class="primary">添加账号</button>
+          <button id="push-accounts" type="button" disabled>一键下发账号</button>
           <button id="restore-imports">恢复未保存认证</button>
         </div>
       </div>
@@ -272,10 +275,18 @@ export function renderDesktopView(root: HTMLElement) {
         </section>
         ${logsPage()}
         <section data-page-view="settings" hidden></section>
-        <div class="actionbar">
-          <span id="message" role="status"></span>
-          <button id="show-sync-history" hidden>查看同步详情</button>
-        </div>
+        <section data-page-view="about" hidden>
+          <div class="studio-pagehead"><h1>关于</h1></div>
+          <section class="studio-box about-project">
+            <h2>灵池 ManaPool</h2>
+            <dl>
+              <dt>作者</dt><dd>posystorage</dd>
+              <dt>开源项目</dt><dd><a id="project-link" href="https://github.com/posystorage/ManaPool" target="_blank" rel="noopener noreferrer">github.com/posystorage/ManaPool</a></dd>
+              <dt>许可证</dt><dd>Apache License 2.0</dd>
+            </dl>
+          </section>
+        </section>
+        <div id="message" role="status"></div>
       </section>
     </main>`;
 }

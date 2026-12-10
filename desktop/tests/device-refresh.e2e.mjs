@@ -205,6 +205,8 @@ try {
   await page.waitForFunction(() => !document.querySelector('#refresh').disabled);
   console.log('PASS OTA active state blocks both query UI and forced handler and restores query after exit');
 
+  assert(await page.locator("#initialize").isHidden());
+  await page.getByText("设备诊断与配置卷维护", { exact: true }).click();
   await page.locator("#initialize").click();
   await page.locator('dialog[open] input').fill('AQM-123456789ABC');
   await page.locator('dialog[open]').getByRole('button', { name: '确定' }).click();

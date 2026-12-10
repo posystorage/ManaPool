@@ -54,6 +54,28 @@
         ["balance", "value", 155, 43, 213, 32, 24, "value_unit", "", 0]
       ]
     },
+    "organizationUsage": {
+      "side": [
+        ["cost_label", "text", 10, 60, 166, 18, 12, "", "本月费用"],
+        ["cost", "value", 10, 78, 166, 24, 18, "value_unit", "", 0],
+        ["input_label", "text", 10, 106, 166, 18, 12, "", "输入"],
+        ["input", "value", 10, 124, 166, 18, 12, "value_unit", "", 1],
+        ["output_label", "text", 10, 146, 166, 18, 12, "", "输出"],
+        ["output", "value", 10, 164, 166, 18, 12, "value_unit", "", 2],
+        ["requests_label", "text", 10, 187, 51, 18, 12, "", "请求次数"],
+        ["requests", "value", 62, 187, 116, 18, 12, "value_unit", "", 3]
+      ],
+      "stack": [
+        ["cost_label", "text", 153, 8, 55, 18, 12, "", "本月费用"],
+        ["cost", "value", 214, 8, 155, 18, 12, "value_unit", "", 0],
+        ["input_label", "text", 153, 31, 55, 18, 12, "", "输入"],
+        ["input", "value", 214, 31, 155, 18, 12, "value_unit", "", 1],
+        ["output_label", "text", 153, 54, 55, 18, 12, "", "输出"],
+        ["output", "value", 214, 54, 155, 18, 12, "value_unit", "", 2],
+        ["requests_label", "text", 153, 77, 55, 18, 12, "", "请求次数"],
+        ["requests", "value", 214, 77, 155, 18, 12, "value_unit", "", 3]
+      ]
+    },
     "windows": {
       "side": [
         ["q0_label", "text", 10, 64, 166, 20, 14, "", "$label0"],
@@ -157,6 +179,10 @@
       "metrics": ["aqm:glm:5h", "aqm:glm:week"],
       "labels": ["5 小时", "每周"]
     },
+    "openai-usage": {
+      "body": "organizationUsage",
+      "metrics": ["aqm:openai:cost", "completions.input", "completions.output", "completions.requests"]
+    },
     "fallback": {
       "body": "waiting"
     }
@@ -189,6 +215,11 @@
     },
     "aqm:glm:5h": {
       "preferred": ["credits.5h", "tokens.5h"]
+    },
+    "aqm:openai:cost": {
+      "preferred": ["cost.USD"],
+      "prefix": "cost.",
+      "suffix": ""
     },
     "aqm:glm:week": {
       "preferred": ["credits.week", "tokens.week"]

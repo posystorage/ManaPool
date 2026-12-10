@@ -368,6 +368,7 @@ typedef struct
   const char *amount;
   const char *unit;
   int remaining;
+  bool group_digits;
 } card_reading_t;
 
 static bool has_amount(const char *value)
@@ -392,6 +393,8 @@ static card_reading_t card_reading(const card_data_t *data, const card_metric_t 
   bool present = has_amount(value);
   reading.amount = present ? value : NULL;
   reading.unit = tagged ? metric->unit : data->unit;
+  int organization = strcmp(data->provider, "openai-usage");
+  reading.group_digits = tagged && organization == 0;
   int remaining = tagged ? metric->remaining_percent : data->remaining_percent;
   if (remaining >= 0 && remaining <= 100)
   {
@@ -459,12 +462,43 @@ static int reading_bar_width(const card_widget_t *widget, int remaining)
   return (widget->width - 2) * remaining / 100;
 }
 
+/* Metric values stay unformatted in storage and numeric comparisons. */
+static const char *group_decimal(const char *value, char *out, size_t capacity)
+{
+  size_t sign = value[0] == '-' || value[0] == '+' ? 1 : 0;
+  size_t digits = strspn(value + sign, "0123456789");
+  size_t length = strlen(value);
+  size_t end = sign + digits;
+  if (digits < 4 || (value[end] != '.' && value[end] != '\0') ||
+      length + (digits - 1) / 3 >= capacity)
+  {
+    return value;
+  }
+  size_t written = 0;
+  for (size_t index = 0; index < end; index++)
+  {
+    if (index > sign && (end - index) % 3 == 0)
+    {
+      out[written++] = ',';
+    }
+    out[written++] = value[index];
+  }
+  memcpy(out + written, value + end, length - end + 1);
+  return out;
+}
+
 static const char *reading_text(card_binding_t binding, card_reading_t reading,
                                 char *buffer, size_t capacity)
 {
+  char grouped[96];
+  if (reading.group_digits && reading.amount)
+  {
+    reading.amount = group_decimal(reading.amount, grouped, sizeof(grouped));
+  }
   if (binding == CARD_AMOUNT)
   {
-    return reading.amount ? reading.amount : "--";
+    snprintf(buffer, capacity, "%s", reading.amount ? reading.amount : "--");
+    return buffer;
   }
   if (binding == CARD_VALUE_UNIT && reading.amount)
   {

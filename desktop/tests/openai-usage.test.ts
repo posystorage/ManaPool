@@ -6,9 +6,9 @@ import { inspectCredentials } from '../src/auth.ts';
 import { resolveAccountService } from '../src/account-service.ts';
 import { resolveDraftLayouts, validateDeviceLayouts } from '../src/device-layouts.ts';
 
-test('OpenAI organization usage is a desktop-only admin-key service', () => {
+test('OpenAI organization usage is a device-capable admin-key service', () => {
   assert.ok(providers.includes('openai-usage'));
-  assert.equal(supportsDevice('openai-usage'), false);
+  assert.equal(supportsDevice('openai-usage'), true);
   assert.equal(loginKind('openai-usage'), 'key');
   assert.deepEqual(platformHosts['openai-usage'], ['api.openai.com']);
   assert.match(platformNames['openai-usage'], /组织/);
@@ -16,7 +16,13 @@ test('OpenAI organization usage is a desktop-only admin-key service', () => {
   assert.deepEqual(resolveAccountService('openai-usage', '', {api_key:'synthetic',base_url:'https://invalid.example'}).credentials, {api_key:'synthetic'});
   assert.ok(recommendedCard('openai-usage', [{tag:'cost.USD',label:'本月费用 USD',value:12.5,unit:'USD'}]).widgets.length > 0);
   const empty = recommendedCard('openai-usage', [{tag:'cost.none',label:'本月费用',value:'无已报告费用',unit:''},{tag:'completions.requests',value:0,unit:'次'}]);
-  assert.ok(empty.widgets.some(widget => widget.metric_tag === 'cost.none'));
+  const fields = ['aqm:openai:cost', 'completions.input', 'completions.output', 'completions.requests'];
+  assert.deepEqual(empty.widgets.filter(w => w.type === 'value').map(w => w.metric_tag), fields);
+  for (const shape of ['side', 'stack'] as const) {
+    const defaults = resolveDraftLayouts('openai-usage', {})[shape];
+    assert.deepEqual(defaults.widgets.filter(w => w.type === 'value').map(w => w.metric_tag), fields);
+    assert.deepEqual(recommendedCard('openai-usage', [], shape === 'stack'), defaults);
+  }
 });
 
 test('both OpenAI balance templates are selectable and preserve their bindings', () => {

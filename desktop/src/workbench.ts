@@ -9,6 +9,7 @@ import { supportsDevice, type Layout, type Provider } from "./model";
 import { platformHosts, loginKind, authHint } from "./platforms";
 import { queryDataSignature, verifiedCandidateLayout, type Account, type Draft } from "./accounts";
 import { credentialStatus } from "./credential-ownership";
+import { scripts, defaultHosts } from "./provider-runtime";
 import { safeAuthError } from "./auth";
 import { deviceCardIdentity } from "./account-privacy";
 type State = {
@@ -470,6 +471,7 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
     if (!s.path) throw Error("请先连接设备");
     const hello = await request(s.path, { op: "hello" });
     if (hello.protocol !== 3) throw Error("请使用配套的 0.14 固件");
+    if (s.provider === "openai-usage" && !hello.capabilities?.openai_org_usage) throw Error("请先升级至支持 OpenAI 组织查询的固件");
   }
   function bundle() {
     const s = h.state();
@@ -478,9 +480,9 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
       throw Error("刷新间隔应为60–86400秒");
     return {
       runtime_abi: 2,
-      script: s.script,
+      script: s.provider === "openai-usage" ? scripts[s.provider] : s.script,
       layout: s.layout,
-      hosts: allowed(),
+      hosts: s.provider === "openai-usage" ? defaultHosts(s.provider) : allowed(),
       interval_seconds: seconds,
     };
   }
@@ -756,7 +758,6 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
     if (h.state().path !== previousPath) throw Error("设备连接已变化，请重试");
     if (hello.device_id !== id || hello.protocol !== 3 || !hello.capabilities?.records) throw Error("设备身份或协议不匹配");
     await h.connect(path, hello);
-    h.message("已认证连接局域网设备 " + hello.device_id);
   });
   function reset() {
     viewGeneration++;

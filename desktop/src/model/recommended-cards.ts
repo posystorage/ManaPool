@@ -5,6 +5,7 @@ import {
   antigravityFamilies, antigravityQuotas, bucket, isAntigravityArgonQuota, mainMetrics,
   shortLabel, usable, windowName, type MetricSummary,
 } from "./metrics.ts";
+import { deviceCardLayouts } from "../device-card-defaults-data.ts";
 import type { Provider } from "./providers.ts";
 
 export function largeNarrow(layout: Layout): Layout {
@@ -104,6 +105,7 @@ export function codexQuotaCard(mode: "side" | "stack", style: "rows" | "columns"
 }
 
 export function largeWide(provider: Provider, metrics: MetricSummary[], column: boolean): Layout {
+  if (provider === "openai-usage" && !column) return structuredClone(deviceCardLayouts.openai_usage.stack);
   const layout = wideHeader(column);
   const left = column ? 154 : 10;
   const top = column ? 9 : 40;
@@ -173,6 +175,7 @@ export function largeWide(provider: Provider, metrics: MetricSummary[], column: 
 
 export function recommendedCard(provider: Provider, metrics: MetricSummary[], wide = false): Layout {
   if (wide) return largeWide(provider, metrics, false);
+  if (provider === "openai-usage") return structuredClone(deviceCardLayouts.openai_usage.side);
   if (provider === "codex") {
     const windows = mainMetrics(metrics, provider);
     if (windows.length > 0 && windows.length <= 2) {

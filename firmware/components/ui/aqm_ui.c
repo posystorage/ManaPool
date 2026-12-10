@@ -1584,13 +1584,13 @@ static void diagnostic_page(lv_obj_t *root)
 {
     if (v.page == AQM_INFO)
     {
-        lv_obj_t *brand = text(root, "POSYSTORAGE", 16, 60, 368, &ui_font_40, false);
+        lv_obj_t *brand = text(root, "灵池ManaPool", 16, 54, 368, &ui_font_40, false);
         lv_obj_set_style_text_align(brand, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_t *url = text(root, "github.com/posystorage", 16, 108, 368, &ui_font_18, false);
+        lv_obj_t *url = text(root, "github.com/posystorage/ManaPool", 16, 108, 368, &ui_font_18, false);
         lv_obj_set_style_text_align(url, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_t *copyright = text(root, "Copyright (c) POSYSTORAGE", 16, 134, 368, &ui_font_12, false);
-        lv_obj_set_style_text_align(copyright, LV_TEXT_ALIGN_CENTER, 0);
-        v.dynamic = text(root, "", 16, 157, 368, &ui_font_14, false);
+        lv_obj_t *author = text(root, "作者  posystorage", 16, 138, 368, &ui_font_24, false);
+        lv_obj_set_style_text_align(author, LV_TEXT_ALIGN_CENTER, 0);
+        v.dynamic = text(root, "", 16, 177, 368, &ui_font_18, false);
         lv_obj_set_style_text_align(v.dynamic, LV_TEXT_ALIGN_CENTER, 0);
         button(root, "storage", "存储状态", OPEN_STORAGE, 16, 242, 180, false);
         button(root, "diagnostics", "工程诊断", OPEN_DIAG, 204, 242, 180, false);
@@ -1675,8 +1675,11 @@ static void refresh_data(void) {
             !strcmp(v.snapshot[0].ota_state,"awaiting_confirmation")?"确认后才开始擦写固件":
             v.snapshot[0].ota_window?"接收窗口 120 秒，请在电脑选择固件":
             v.snapshot[0].ota_busy?"请保持供电，校验时暂不可取消":"请开启接收窗口后在电脑操作");
-    } else if (v.page == AQM_INFO)
-        snprintf(s, sizeof(s), "灵池设备\n固件 %s\nID %s", v.snapshot[0].version, v.snapshot[0].device_id);
+    }
+    else if (v.page == AQM_INFO)
+    {
+        snprintf(s, sizeof(s), "固件 %s\nID %s", v.snapshot[0].version, v.snapshot[0].device_id);
+    }
     else if (v.page == AQM_POWER)
     {
         int percent = estimate_battery(v.snapshot[0].battery_mv);

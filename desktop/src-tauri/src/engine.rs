@@ -73,7 +73,7 @@ pub struct Query {
 }
 pub fn restrict_provider_query(provider: &str, query: &mut Query) {
     if provider == "openai-usage" {
-        query.script = include_str!("../../providers/openai-usage.lua").into();
+        query.script = include_str!("../../../shared/runtime/openai-usage.lua").into();
         query.hosts = vec!["api.openai.com".into()];
     }
 }
@@ -91,7 +91,7 @@ pub fn is_builtin_api_key_query(provider: &str, query: &Query) -> bool {
         "kimi-code" => include_str!("../../providers/kimi-code.lua"),
         "kimi-api" => include_str!("../../providers/kimi-api.lua"),
         "glm-coding-plan" => include_str!("../../providers/glm-coding-plan.lua"),
-        "openai-usage" => include_str!("../../providers/openai-usage.lua"),
+        "openai-usage" => include_str!("../../../shared/runtime/openai-usage.lua"),
         _ => return false,
     };
     query.script.trim() == script.trim()

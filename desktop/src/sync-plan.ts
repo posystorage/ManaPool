@@ -24,6 +24,7 @@ export function describeSyncAccount(name: string, provider: Provider, direction:
   if (decision === 'skip') return `${name}：缺少已启用的配置，跳过`;
   if (decision === 'same') notes.push('配置一致');
   else notes.push(direction === 'push' ? '将下发配置' : '将读取设备配置');
+  if (direction === 'push' && provider === 'openai-usage') notes.push('复制组织 Admin API Key，电脑与设备可独立查询');
   if (direction === 'push' && loginKind(provider) === 'oauth') notes.push('检查认证，可能将续期权移交给此设备');
   if (decision === 'conflict') notes.push('两端配置存在冲突，执行时需选择');
   if (draftFields.length && (decision === 'conflict' || direction === 'pull' && decision !== 'same')) notes.push(`使用设备配置将覆盖未保存的账号资料草稿：${describeProfileDraft(draftFields)}`);

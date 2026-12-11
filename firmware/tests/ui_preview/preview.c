@@ -581,7 +581,15 @@ static void exercise_retained_oauth_cards(void)
         card_data_parse(parsed, &fixture_providers[index]);
         cJSON_Delete(parsed);
         fixture_providers[index].status_icon = CARD_STATUS_ICON_LEFT;
-        snprintf(fixture_providers[index].caption, sizeof(fixture_providers[index].caption), "STALE / OFFLINE CACHE");
+        int caption = snprintf(fixture_providers[index].caption, sizeof(fixture_providers[index].caption),
+                               "STALE / OFFLINE CACHE");
+        assert(caption > 0);
+        if (index == 0)
+        {
+            int stamp = snprintf(fixture_providers[index].updated, sizeof(fixture_providers[index].updated),
+                                 "1800000000");
+            assert(stamp == 10);
+        }
     }
     update_fixture();
     first = aqm_ui_find_control("card_a");
@@ -642,7 +650,9 @@ static void exercise_retained_oauth_cards(void)
             click("card_a");
             lv_obj_t *screen = lv_screen_active();
             bool action = label_contains(screen, "在电脑同步最新快照");
-            assert(action && requests == before);
+            bool known = label_contains(screen, "01/15 08:00 UTC");
+            bool unknown = label_contains(screen, "时间未知");
+            assert(action && known && unknown && requests == before);
             click("cancel");
         }
     }

@@ -92,6 +92,13 @@ fn grok_normalized_credits_keep_product_pools_and_real_zero() {
     assert_eq!(r["ok"],true,"{r}");assert_eq!(metric(&r,"weeklyCredits")["value"],0);assert_eq!(metric(&r,"product.id.636f64696e67")["value"],15);assert_eq!(metric(&r,"product.id.63686174")["remaining_percent"],60);
 }
 #[test]
+fn grok_refresh_rate_limit_retains_credential_and_reason() {
+    let initial=normalized("grok",json!({"access_token":"old","refresh_token":"rt","expires_at":1}));
+    let (report, after)=run(GROK,initial,vec![fixture("POST","https://auth.x.ai/oauth2/token",429,json!({}))]);
+    assert_eq!(report["error"],"AUTH_REFRESH_RATE_LIMITED");
+    assert_eq!(after["refresh_token"],"rt");
+}
+#[test]
 fn grok_refresh_commit_survives_empty_quota_and_does_not_invent_expiry() {
     let c=normalized("grok",json!({"access_token":"old","refresh_token":"rt","expires_at":1}));
     let (r,c)=run(GROK,c,vec![fixture("POST","https://auth.x.ai/oauth2/token",200,json!({"access_token":"new","refresh_token":"rotated"})),fixture("GET",GROK_USAGE,200,json!({"config":{"currentPeriod":{"type":"WEEKLY","start":"2026-10-01","end":"2026-10-08"}}}))]);

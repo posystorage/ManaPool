@@ -231,7 +231,8 @@ static void wrap_field(lua_State *L, const char *field, lua_CFunction wrapper)
   lua_pushcclosure(L, wrapper, 1);
   lua_setfield(L, -2, field);
 }
-static int script_fail(lua_State *L) {
+static int script_fail(lua_State *L)
+{
   const char *code = luaL_checkstring(L, 1);
   const char *codes[] = {"AUTH_REQUIRED",
                          "AUTH_RELOGIN_REQUIRED",
@@ -243,6 +244,7 @@ static int script_fail(lua_State *L) {
                          "REGION_MISMATCH",
                          "QUERY_RANGE_REQUIRED",
                          "AUTH_REFRESH_DEVICE_REQUIRED",
+                         "AUTH_REFRESH_RATE_LIMITED",
                          "BASE_URL_REQUIRED",
                          "RUNTIME_FEATURE_REQUIRED",
                          "SUBSCRIPTION_REQUIRED",
@@ -261,9 +263,16 @@ static int script_fail(lua_State *L) {
                          "CURRENCY_MISSING",
                          NULL};
   for (int i = 0; codes[i]; i++)
-    if (!strcmp(code, codes[i]))
-      return fail(L, codes[i]);
-  return fail(L, "SCRIPT_FAILED");
+  {
+    int compared = strcmp(code, codes[i]);
+    if (compared == 0)
+    {
+      int failure = fail(L, codes[i]);
+      return failure;
+    }
+  }
+  int failure = fail(L, "SCRIPT_FAILED");
+  return failure;
 }
 static void hook(lua_State *L, lua_Debug *ar) {
   (void)ar;

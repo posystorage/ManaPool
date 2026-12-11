@@ -123,6 +123,132 @@ static void snapshot_roundtrip(void)
     (void)logged;
 }
 
+static void verify_auth_pause(unsigned id, const char *expected)
+{
+    cJSON *report = query_result(id);
+    const char *error = management_json_string(report, "error");
+    int match = strcmp(error, expected);
+    assert(match == 0 && s_slots[id].auth_blocked);
+    cJSON_Delete(report);
+    net_state = NET_ERROR;
+    card_data_t card = {0};
+    query_card(id, &card);
+    const char *reason = strstr(card.caption, expected);
+    assert(reason && card.valid && card.metric_count);
+    net_state = NET_CONNECTED;
+    int64_t deadline = INT64_MAX;
+    s_next_account = id;
+    s_auto_served = 0;
+    s_home_priority[id] = 1;
+    int selected = select_automatic_query(simulated_wall_time, INT64_C(1000000000000), &deadline, id + 1);
+    assert(selected != (int)id);
+    s_home_priority[id] = 0;
+}
+
+static void exercise_access_expiry(unsigned id, const char *provider, const char *extra)
+{
+    simulated_wall_time = 1800000100;
+    unsigned requests = http_fixture.requests;
+    run_automatic_query(id);
+    int copilot = strcmp(provider, "copilot");
+    const char *expected = copilot == 0 ? "AUTH_REQUIRED" : "AUTH_RELOGIN_REQUIRED";
+    verify_auth_pause(id, expected);
+    assert(http_fixture.requests == requests);
+    char request[640];
+    int length = snprintf(request, sizeof(request), "{\"op\":\"credential.copy_static\"," TEST_TARGET
+        "\"transfer_id\":\"replaced\",\"revision\":1,\"value\":{\"provider\":\"%s\","
+        "\"access_token\":\"replacement\"%s}}", provider, extra);
+    assert(length > 0 && (size_t)length < sizeof(request));
+    cJSON *reply = command_ok(request);
+    cJSON_Delete(reply);
+    assert(!s_slots[id].auth_blocked);
+    http_fixture.requests = 0;
+    run_automatic_query(id);
+    assert(http_fixture.requests == requests && s_slots[id].card.data.valid && !s_slots[id].auth_blocked);
+    simulated_wall_time = 1800000000;
+}
+
+static void grok_handoff_after_reboot(unsigned id)
+{
+    const char *backup = "{\"op\":\"credential.backup\"," TEST_TARGET "\"transfer_id\":\"fixture\"}";
+    const char *freeze = "{\"op\":\"credential.reclaim\"," TEST_TARGET "\"transfer_id\":\"fixture\"}";
+    const char *commit = "{\"op\":\"credential.reclaim.commit\"," TEST_TARGET
+        "\"transfer_id\":\"fixture\",\"revision\":3}";
+    cJSON *saved = handoff_request(backup, true, NULL);
+    const cJSON *credentials = cJSON_GetObjectItemCaseSensitive(saved, "credentials");
+    const char *token = management_json_string(credentials, "refresh_token");
+    int rotated = strcmp(token, "rotated-rt");
+    const cJSON *revision = cJSON_GetObjectItemCaseSensitive(saved, "revision");
+    double number = cJSON_GetNumberValue(revision);
+    assert(rotated == 0 && number == 2);
+    cJSON *frozen = handoff_request(freeze, false, NULL);
+    const cJSON *copy = cJSON_GetObjectItemCaseSensitive(frozen, "credentials");
+    bool equal = cJSON_Compare(credentials, copy, true);
+    assert(equal);
+    cJSON_Delete(frozen);
+    simulate_reboot();
+    cJSON *reply = handoff_request(commit, true, NULL);
+    assert_completed_handoff(reply);
+    cJSON_Delete(reply);
+    reply = handoff_request(commit, false, NULL);
+    assert_completed_handoff(reply);
+    cJSON_Delete(reply);
+    command_error(backup, true, "CREDENTIAL_RECLAIMED");
+    simulated_wall_time = 1800004000;
+    http_fixture.requests = 0;
+    run_automatic_query(id);
+    verify_auth_pause(id, "AUTH_REFRESH_DEVICE_REQUIRED");
+    assert(http_fixture.requests == 0);
+
+    char *payload = cJSON_PrintUnformatted(credentials);
+    assert(payload);
+    char request[1024];
+    int length = snprintf(request, sizeof(request), "{\"op\":\"credential.transfer\"," TEST_TARGET
+        "\"transfer_id\":\"second\",\"revision\":4,\"value\":%s}", payload);
+    assert(length > 0 && (size_t)length < sizeof(request));
+    free(payload);
+    cJSON_Delete(saved);
+    reply = command_ok(request);
+    cJSON_Delete(reply);
+    assert(!s_slots[id].auth_blocked);
+    length = snprintf(request, sizeof(request), "{\"op\":\"candidate.activate\"," TEST_TARGET
+        "\"account_revision\":%u,\"candidate_revision\":1,\"revision\":1,\"auth_revision\":5,\"deferred\":true}",
+        (unsigned)s_accounts[id].revision);
+    assert(length > 0 && (size_t)length < sizeof(request));
+    reply = command_ok(request);
+    cJSON_Delete(reply);
+    http_fixture.override_response = true;
+    http_fixture.status = 429;
+    http_fixture.responses[0] = "{}";
+    int64_t started = clock_ms(NULL);
+    run_automatic_query(id);
+    cJSON *limited = query_result(id);
+    const char *reason = management_json_string(limited, "error");
+    int throttled = strcmp(reason, "AUTH_REFRESH_RATE_LIMITED");
+    assert(throttled == 0 && http_fixture.requests == 1 && !s_slots[id].auth_blocked);
+    assert(s_slots[id].due >= started + 60000);
+    cJSON_Delete(limited);
+    simulated_wall_time += 60;
+    http_fixture.requests = 0;
+    http_fixture.override_response = false;
+    http_fixture.responses[0] = "{\"access_token\":\"second-at\",\"refresh_token\":\"second-rt\",\"expires_in\":3600}";
+    run_automatic_query(id);
+    assert(http_fixture.requests == 2 && !s_slots[id].auth_blocked && s_slots[id].card.data.valid);
+    simulate_reboot();
+    command_error(backup, true, "TRANSFER_MISMATCH");
+    reply = handoff_request("{\"op\":\"credential.backup\"," TEST_TARGET "\"transfer_id\":\"second\"}", true, NULL);
+    credentials = cJSON_GetObjectItemCaseSensitive(reply, "credentials");
+    token = management_json_string(credentials, "refresh_token");
+    rotated = strcmp(token, "second-rt");
+    revision = cJSON_GetObjectItemCaseSensitive(reply, "revision");
+    number = cJSON_GetNumberValue(revision);
+    assert(rotated == 0 && number == 6 && s_slots[id].card.data.valid);
+    cJSON_Delete(reply);
+    simulated_wall_time = 1800000000;
+    int logged = puts("PASS Grok rotation, restart, backup, frozen restart, reclaim retry, redeployment and second rotation");
+    (void)logged;
+}
+
 static void extended_provider_replay(void)
 {
     static const char renewal[] = "{\"access_token\":\"rotated\",\"refresh_token\":\"rotated-rt\",\"expires_in\":3600}";
@@ -174,7 +300,7 @@ static void extended_provider_replay(void)
         cJSON *reply = command_ok(command);
         cJSON_Delete(reply);
         const char *transfer = cases[i].rotate ? "transfer" : "copy_static";
-        const char *auth = cases[i].rotate ? ",\"expires_at\":1,\"refresh_token\":\"fixture\",\"client_id\":\"test\"" : "";
+        const char *auth = cases[i].rotate ? ",\"expires_at\":1,\"refresh_token\":\"fixture\",\"client_id\":\"test\"" : ",\"expires_at\":1800000100";
         written = snprintf(command, sizeof(command), "{\"op\":\"credential.%s\"," TEST_TARGET
             "\"transfer_id\":\"fixture\",\"revision\":0,\"value\":{\"provider\":\"%s\","
             "\"access_token\":\"fixture\"%s%s}}", transfer, cases[i].provider, cases[i].extra, auth);
@@ -215,11 +341,22 @@ static void extended_provider_replay(void)
         cJSON *credentials = management_record(id, MANAGEMENT_RECORD_CREDENTIALS, &revision);
         assert(credentials && revision == (cases[i].rotate ? 2U : 1U));
         cJSON_Delete(credentials);
+        int grok = strcmp(cases[i].provider, "grok");
+        if (grok == 0)
+        {
+            grok_handoff_after_reboot(id);
+        }
+        if (!cases[i].rotate)
+        {
+            exercise_access_expiry(id, cases[i].provider, cases[i].extra);
+        }
         delete_test_account(id);
     }
     void *cleared = memset(&http_fixture, 0, sizeof(http_fixture));
     assert(cleared == &http_fixture);
     simulated_clock = false;
+    int expiry_log = puts("PASS Copilot, ZCode and four Trae variants stop polling on expiry and resume on replacement");
+    (void)expiry_log;
     int logged = puts("PASS 11 extended providers, six renewal paths including Kiro social/IdC, pinned scripts and reboot");
     (void)logged;
 }

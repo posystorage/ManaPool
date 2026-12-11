@@ -1339,6 +1339,24 @@ static void mark_query_report_failed(cJSON *report, const char *error)
   cJSON_AddStringToObject(report, "error", error);
 }
 
+/* Keep manual retry available, but wait for authorization before retrying automatically. */
+static bool needs_authorization(const char *code)
+{
+  static const char *const errors[] = {
+    "AUTH_REQUIRED", "AUTH_RELOGIN_REQUIRED", "AUTH_EXPIRED", "AUTH_METHOD_MISMATCH",
+    "AUTH_BINDING_REQUIRED", "AUTH_REFRESH_DEVICE_REQUIRED", "ACCOUNT_FORBIDDEN"
+  };
+  for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++)
+  {
+    int match = strcmp(code, errors[i]);
+    if (match == 0)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 /* The paired desktop can narrow the host list. The firmware script constructs
  * the actual endpoints from its own closed set of providers and regions. */
 static const char *extended_script(const char *provider)
@@ -1702,11 +1720,9 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
   if (!candidate && !ok)
   {
     int not_active = strcmp(code, "CONFIG_NOT_ACTIVE");
-    int auth_expired = strcmp(code, "AUTH_REQUIRED");
+    bool auth_required = needs_authorization(code);
     s->config_missing = not_active == 0;
-    int relogin = strcmp(code, "AUTH_RELOGIN_REQUIRED");
-    int expired = strcmp(code, "AUTH_EXPIRED");
-    s->auth_blocked = s->auth_blocked || auth_expired == 0 || relogin == 0 || expired == 0;
+    s->auth_blocked = s->auth_blocked || auth_required;
     if (!prerequisite_error && s->failures < 6)
     {
       s->failures++;
@@ -1725,7 +1741,8 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
     static const int retry_seconds[] = {10, 10, 30, 60, 120, 240, 300};
     int backoff = retry_seconds[s->failures];
     int rate_limited = strcmp(code, "RATE_LIMIT");
-    if (rate_limited == 0 && backoff < 60)
+    int refresh_limited = strcmp(code, "AUTH_REFRESH_RATE_LIMITED");
+    if ((rate_limited == 0 || refresh_limited == 0) && backoff < 60)
     {
       backoff = 60;
     }
@@ -2417,6 +2434,10 @@ bool query_card_for_account(unsigned id, const char *expected_id, card_data_t *o
   if (slot->snapshot_only)
   {
     waiting = out->valid ? NULL : "WAITING_SNAPSHOT";
+  }
+  else if (slot->auth_blocked)
+  {
+    waiting = NULL;
   }
   else if (slot->config_missing)
   {

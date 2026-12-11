@@ -1,5 +1,6 @@
 return function(ctx)
   local c=ctx.credentials
+  if c.provider and c.provider~="zcode" and c.provider~="zai" and c.provider~="bigmodel" then ctx.fail("PROVIDER_MISMATCH") end
   local token=c.zcode_jwt_token or (c.auth_method=="zcode-jwt" and c.access_token)
   if not token or token=="" then ctx.fail("AUTH_METHOD_MISMATCH") end
   if tonumber(c.expires_at) and tonumber(c.expires_at)<=ctx.now then ctx.fail("AUTH_RELOGIN_REQUIRED") end

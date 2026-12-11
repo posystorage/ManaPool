@@ -3,63 +3,109 @@ return function(ctx)
   local hosts={codebuddy="www.codebuddy.ai",["codebuddy-cn"]="www.codebuddy.cn",workbuddy="copilot.tencent.com"}
   if not hosts[c.provider] then ctx.fail("PROVIDER_MISMATCH") end
   local base="https://"..hosts[c.provider]
-  local ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+  local work=c.provider=="workbuddy"
+  local org=c.enterprise_id
+  local function headers()
+    return {Authorization="Bearer "..c.access_token,Accept="application/json",["Content-Type"]="application/json",["User-Agent"]="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"}
+  end
+  local renewed=false
   local function renew()
     if c.refresh_owner=="device" then ctx.fail("AUTH_REFRESH_DEVICE_REQUIRED") end
-    if not c.refresh_token or not c.access_token then ctx.fail("AUTH_REQUIRED") end
-    local h={Authorization="Bearer "..c.access_token,["X-Refresh-Token"]=c.refresh_token,["X-Auth-Refresh-Source"]=c.provider=="codebuddy" and "ide-main" or "plugin",["Content-Type"]="application/json",Accept="application/json"}
-    h["User-Agent"]=ua
-    if c.domain then h["X-Domain"]=c.domain end
-    local r=ctx.request("POST",base.."/v2/plugin/auth/token/refresh",h,{})
+    if renewed or not c.refresh_token or not c.access_token then ctx.fail("AUTH_REQUIRED") end
+    renewed=true
+    local h=headers()
+    h["X-Refresh-Token"]=c.refresh_token
+    h["X-Auth-Refresh-Source"]=work and "plugin" or "ide-main"
+    h["X-Domain"]=c.domain or (work and hosts.workbuddy or nil)
+    local r=ctx.request("POST",base.."/v2/plugin/auth/token/refresh",h,work and {} or nil)
+    if r.status==429 then ctx.fail("AUTH_REFRESH_RATE_LIMITED") end
+    if r.status>=500 then ctx.fail("HTTP_STATUS") end
     if r.status~=200 or type(r.body)~="table" then ctx.fail("AUTH_REQUIRED") end
     if r.body.code and tonumber(r.body.code)~=0 and tonumber(r.body.code)~=200 then ctx.fail("AUTH_REQUIRED") end
     local b=r.body.data or r.body;local at=b.accessToken or b.access_token
     if type(at)~="string" or at=="" then ctx.fail("AUTH_REQUIRED") end
     local n={};for k,v in pairs(c) do n[k]=v end
-    n.access_token=at;n.refresh_token=b.refreshToken or b.refresh_token or c.refresh_token
-    local expiry=tonumber(b.expiresAt or b.expires_at);if expiry and expiry>100000000000 then expiry=expiry/1000 end
+    n.access_token=at
+    local rt=b.refreshToken or b.refresh_token
+    if type(rt)=="string" and rt~="" then n.refresh_token=rt end
+    local expiry=tonumber(b.expiresAt or b.expires_at);if expiry and expiry>100000000000 then expiry=expiry//1000 end
     local ttl=tonumber(b.expiresIn or b.expires_in);n.expires_at=expiry or (ttl and ctx.now+ttl or nil)
     ctx.commit_credentials(n);c=n
   end
   if not c.access_token or (tonumber(c.expires_at) and tonumber(c.expires_at)<=ctx.now) then renew() end
-  local enterprise=type(c.enterprise_id)=="string" and c.enterprise_id~=""
-  local path=enterprise and "/v2/billing/meter/get-enterprise-user-usage" or "/v2/billing/meter/get-user-resource"
-  local body={}
-  if not enterprise then
-    body={PageNumber=1,PageSize=100,ProductCode="p_tcaca",Status={0,3}}
-    if c.provider=="workbuddy" then body.OnlyValidPeriod=true
-    else
-      -- Explicit range supplied by the desktop normalizer; Lua has no local-time formatter.
-      if not c.package_end_time_begin or not c.package_end_time_end then ctx.fail("QUERY_RANGE_REQUIRED") end
-      body.PackageEndTimeRangeBegin=c.package_end_time_begin;body.PackageEndTimeRangeEnd=c.package_end_time_end
+  local function post(path,body)
+    local h=headers()
+    h["X-User-Id"]=c.uid
+    if work or org then h["X-Domain"]=c.domain end
+    if org then h["X-Enterprise-Id"]=org;h["X-Tenant-Id"]=c.tenant_id or org end
+    local r=ctx.request("POST",base..path,h,body)
+    if r.status==401 then renew();return post(path,body) end
+    if r.status==403 then ctx.fail("ACCOUNT_FORBIDDEN") end
+    if r.status==429 then ctx.fail("RATE_LIMIT") end
+    if r.status~=200 then ctx.fail("HTTP_STATUS") end
+    local b=r.body
+    if type(b)~="table" or (b.code and tonumber(b.code)~=0 and tonumber(b.code)~=200) then ctx.fail("RESPONSE_SCHEMA") end
+    local d=b.data or b
+    return d.data or d
+  end
+  local function date(t)
+    local z=t//86400+719468
+    local e=z//146097;local d=z%146097
+    local y=(d-d//1460+d//36524-d//146096)//365
+    d=d-(365*y+y//4-y//100)
+    local m=(5*d+2)//153
+    d=d-(153*m+2)//5+1
+    return string.format("%04d-%02d-%02d %02d:%02d:%02d",y+e*400+(m>=10 and 1 or 0),(m+2)%12+1,d,t//3600%24,t//60%60,t%60)
+  end
+  local now=ctx.now+(c.utc_offset_minutes or 480)*60
+  local resources,seen={},{}
+  local partial=false
+  local function pages(path,body)
+    local count,total=0
+    for i=1,2 do
+      body.PageNumber=i
+      local d=post(path,body)
+      d=d.Response and d.Response.Data or d
+      local rows=d.Accounts or d.resources or {}
+      if type(rows)~="table" then ctx.fail("RESPONSE_SCHEMA") end
+      for _,q in ipairs(rows) do
+        local id=q.ResourceId
+        if type(id)=="number" then id=string.format("%.17g",id) end
+        if not id or id=="" or not seen[id] then
+          if id then seen[id]=true end
+          resources[#resources+1]=q
+          if #resources>24 then partial=true;return end
+        end
+      end
+      count=count+#rows;total=tonumber(d.TotalCount) or total
+      if total and total>0 then
+        if count>=total then return end
+      elseif #rows<body.PageSize then return end
     end
+    partial=true
   end
-  local function get()
-    local h={Authorization="Bearer "..c.access_token,Accept="application/json, text/plain, */*",["Content-Type"]="application/json"}
-    h["User-Agent"]=ua
-    if c.uid then h["X-User-Id"]=c.uid end
-    if c.provider=="workbuddy" and c.domain then h["X-Domain"]=c.domain end
-    if enterprise then h["X-Enterprise-Id"]=c.enterprise_id;h["X-Tenant-Id"]=c.tenant_id or c.enterprise_id;if c.domain then h["X-Domain"]=c.domain end end
-    return ctx.request("POST",base..path,h,body)
+  if org then
+    local d=post("/v2/billing/meter/get-enterprise-user-usage",{})
+    resources={{PackageName="Enterprise",CycleCapacitySizePrecise=d.limit_num or d.limitNum,CycleCapacityUsedPrecise=d.used_num or d.usedNum or d.credit,CycleResetTime=d.cycle_reset_time or d.cycleResetTime}}
+  elseif work then
+    local path="/billing/meter/get-user-resource-"
+    local summary=post(path.."summary",{})
+    if summary.Packages and type(summary.Packages)~="table" then ctx.fail("RESPONSE_SCHEMA") end
+    local day=string.sub(date(now),1,10)
+    pages(path.."paid-packages",{PageSize=200,Status={0,3},NeedRenewInfo=true,PackageCodes={"TCACA_code_002_AkiJS3ZHF5","TCACA_code_005_maRGyrHhw1","TCACA_code_003_FAnt7lcmRT","TCACA_code_023_4xbGhMrE6q","TCACA_code_026_BaESVICNoi","TCACA_code_027_0FCGVA6vSa","TCACA_code_043_6oIkxT7Z0S","TCACA_code_009_0XmEQc2xOf","TCACA_code_038_OhvqZtiPKr","TCACA_code_036_lupO5WgNdG"}})
+    pages(path.."free-packages",{PageSize=200,Status={0,3},SlicePeriodStartTime=day.." 00:00:00",SlicePeriodEndTime=day.." 23:59:59",PackageCodes={"TCACA_code_001_PqouKr6QWV","TCACA_code_008_cfWoLwvjU4","TCACA_code_035_ArVxJcGDsm","TCACA_code_006_DbXS0lrypC","TCACA_code_039_KRcQj7wUat","TCACA_code_040_mi9rCYg46x","TCACA_code_007_nzdH5h4Nl0","TCACA_code_028_NtpWi0jzXs","TCACA_code_037_WxOD3MpI2o","TCACA_code_029_6wCGEWquYy","TCACA_code_030_BjSt89qTvr"}})
+    if #resources==0 and summary.Packages then resources=summary.Packages;partial=true end
+  else
+    pages("/v2/billing/meter/get-user-resource",{PageSize=100,ProductCode="p_tcaca",Status={0,3},PackageEndTimeRangeBegin=date(now),PackageEndTimeRangeEnd=date(now+365*101*86400)})
   end
-  local r=get();if r.status==401 then renew();r=get() end
-  if r.status==401 then ctx.fail("AUTH_REQUIRED") end
-  if r.status==403 then ctx.fail("ACCOUNT_FORBIDDEN") end
-  if r.status==429 then ctx.fail("RATE_LIMIT") end
-  if r.status~=200 then ctx.fail("HTTP_STATUS") end
-  if type(r.body)~="table" then ctx.fail("RESPONSE_SCHEMA") end
-  local b=r.body;if b.code and tonumber(b.code)~=0 and tonumber(b.code)~=200 then ctx.fail("RESPONSE_SCHEMA") end
-  local data=b.data or b;if type(data.data)=="table" then data=data.data end
-  local resources=data.resources or (data.Response and data.Response.Data and data.Response.Data.Accounts)
-  if enterprise then resources={{PackageName="Enterprise",CycleCapacitySizePrecise=data.limit_num or data.limitNum,CycleCapacityUsedPrecise=data.used_num or data.usedNum or data.credit,CycleResetTime=data.cycle_reset_time or data.cycleResetTime}} end
-  local metrics={};local partial=false;local identities={}
-  for i,q in ipairs(type(resources)=="table" and resources or {}) do
+  local metrics,identities={},{}
+  for i,q in ipairs(resources) do
     if i>24 then partial=true;break end
+    if type(q)~="table" then ctx.fail("RESPONSE_SCHEMA") end
     local total=tonumber(q.CycleCapacitySizePrecise or q.CycleCapacitySize)
     local used=tonumber(q.CycleCapacityUsedPrecise or q.CycleCapacityUsed)
     local left=tonumber(q.CycleCapacityRemainPrecise or q.CycleCapacityRemain)
     local cycle=total or used or left
-    -- Non-cycle capacity belongs to a different scope: never mix the two.
     if not total and not used and not left then
       total=tonumber(q.CapacitySizePrecise or q.CapacitySize)
       used=tonumber(q.CapacityUsedPrecise or q.CapacityUsed)

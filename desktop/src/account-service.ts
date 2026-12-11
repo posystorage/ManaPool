@@ -36,6 +36,12 @@ export function resolveAccountService(provider: Provider, override: string, cred
   try { url = new URL(candidate); } catch { throw Error('服务地址格式无效，请输入完整的 HTTPS 地址'); }
   if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.search || url.hash || candidate.includes('?') || candidate.includes('#') || /[\s\\]/.test(candidate))
     throw Error('服务地址必须使用 HTTPS，且不能包含用户名、密码、查询参数或片段');
+  // URL normalizes an explicit :443 away. The shared Lua runtime rejects
+  // every colon in the authority, including IPv6 literals.
+  if (url.port || url.hostname.includes(':'))
+    throw Error('服务地址仅支持 HTTPS 默认端口 443，请使用域名或 IPv4 地址');
+  if (!/^[a-z0-9.-]{1,253}$/.test(url.hostname))
+    throw Error('服务地址主机名含有不支持的字符或过长');
   const baseUrl = url.toString().replace(/\/+$/, '');
   if (policy.kind === 'official-choice' && !glmPlanServices.some((service) => service.url === baseUrl))
     throw Error('请选择 GLM Coding Plan 的中国区或国际区官方服务');

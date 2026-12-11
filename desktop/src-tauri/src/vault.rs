@@ -222,11 +222,15 @@ fn save_authorization_inner(id:&str,value:&Value,browser:bool)->Result<(),String
     storage.put(&key,&credential_update(value,existing,true)?)
 }
 #[tauri::command]
-pub async fn credential_import(account: String, credentials: Value) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || import_locked(account, credentials))
+pub async fn credential_import(account: String, credentials: Value, query: crate::engine::Query) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let metadata = crate::accounts::get(&account)?;
+        probe_inner(metadata, ImportSource::Replacement(credentials), query, true, None)
+    })
         .await.map_err(|_| "IMPORT_TASK")?
 }
 
+#[cfg(test)]
 pub(crate) fn import_locked(account: String, credentials: Value) -> Result<(), String> {
     let _account = lock_account(&account)?;
     let record = crate::accounts::get(&account)?;
@@ -235,6 +239,7 @@ pub(crate) fn import_locked(account: String, credentials: Value) -> Result<(), S
 }
 enum ImportSource {
     Credentials(Value),
+    Replacement(Value),
     Recovery(String),
 }
 
@@ -290,15 +295,33 @@ fn probe_inner(
     let _account = lock_account(&requested_account.id)?;
     let mut account = crate::accounts::prepare_draft(requested_account.clone())?;
     crate::engine::restrict_provider_query(&account.provider, &mut query);
-    if crate::accounts::get(&account.id).is_ok() {return Err("ACCOUNT_ALREADY_EXISTS".into());}
+    let replacing = matches!(&source, ImportSource::Replacement(_));
+    if replacing {
+        account = crate::accounts::get(&account.id)?;
+        if account.provider != requested_account.provider { return Err("ACCOUNT_PROVIDER_IMMUTABLE".into()); }
+    } else if crate::accounts::get(&account.id).is_ok() {return Err("ACCOUNT_ALREADY_EXISTS".into());}
     if query.replay.is_some(){return Err("IMPORT_REQUIRES_REAL_QUERY".into());}
     let (fingerprint, _recovery, normalized) = match source {
-        ImportSource::Credentials(credentials) => {
+        ImportSource::Credentials(credentials) | ImportSource::Replacement(credentials) => {
             // Keep pre-upgrade recovery entries reachable by their original
             // input so the latest rotated credentials can still be recovered.
             let legacy = crate::engine::digest(format!("{}\0{}", account.provider, credentials).as_bytes());
             let canonical = import_fingerprint(&account.provider, &credentials);
             let normalized = normalize_import(&account.provider, credentials)?;
+            // Static replacements cannot rotate a token. Do not persist an unverified
+            // key, even as a recoverable import, or disturb a separate wizard draft.
+            if replacing && refresh_identity(&normalized).is_none() {
+                crate::provider_auth::bind_query(&account.provider, &normalized, &mut query, true)?;
+                query.credentials = normalized.clone();
+                if normalized.get("api_key").is_some() && !crate::engine::is_builtin_api_key_query(&account.provider, &query) {
+                    return Err("IMPORT_REQUIRES_BUILTIN".into());
+                }
+                let (mut report, _) = crate::engine::execute(query)?;
+                verify_replacement(&report)?;
+                save_authorization(&account.id, &normalized)?;
+                crate::accounts::decorate(&mut report, &account);
+                return Ok(json!({"account":account,"report":report}));
+            }
             let (fingerprint, recovery) = lock_import_recovery(&canonical, &legacy)?;
             (fingerprint, recovery, normalized)
         }
@@ -327,6 +350,7 @@ fn probe_inner(
             normalized
         };
         ensure_refresh_owner(&account, &recovered, false)?;
+        crate::provider_auth::bind_query(&account.provider, &recovered, &mut query, true)?;
         register_import(&storage, &recovery_key, &account, &recovered, &query.hosts)?;
         recovered
     };
@@ -346,25 +370,33 @@ fn probe_inner(
     if is_cancelled()||token.load(std::sync::atomic::Ordering::Acquire){return Err("IMPORT_CANCELLED".into());}
     DRAFTS.lock().map_err(|_|"AUTH_BUSY")?.insert(account.id.clone(),(fingerprint,updated.clone(),std::time::Instant::now(),token.clone()));
     if commit {
+        if replacing { verify_replacement(&report)?; }
         if report["ok"]!=true || report["data"].is_null(){return Err("IMPORT_QUERY_FAILED".into());}
         let storage = lock_storage()?;
         if is_cancelled() || token.load(std::sync::atomic::Ordering::Acquire) {
             return Err("IMPORT_CANCELLED".into());
         }
         ensure_refresh_owner(&account,&updated,false)?;
-        let mut saved=credential_update(&updated,None,false)?;
-        saved["refresh_identities"]=json!(refresh_identities(&get(&recovery_key)?));
-        remember_refresh_identity(&mut saved);
         let key = format!("account:{}", account.id);
-        persistence::copy_history(&persistence::Native, &recovery_key, &key)?;
+        let previous = if replacing && exists(&key)? { Some(get(&key)?) } else { None };
+        let mut saved = credential_update(&updated, previous, replacing)?;
+        let mut identities = refresh_identities(&saved);
+        for identity in refresh_identities(&get(&recovery_key)?) {
+            if !identities.contains(&identity) { identities.push(identity); }
+        }
+        saved["refresh_identities"] = json!(identities);
+        remember_refresh_identity(&mut saved);
+        if !replacing { persistence::copy_history(&persistence::Native, &recovery_key, &key)?; }
         storage.put(&key, &saved)?;
-        account = match crate::accounts::save_with_storage(requested_account, &storage) {
-            Ok(saved) => saved,
-            Err(error) => {
-                let _ = storage.remove(&key);
-                return Err(error);
-            }
-        };
+        if !replacing {
+            account = match crate::accounts::save_with_storage(requested_account, &storage) {
+                Ok(saved) => saved,
+                Err(error) => {
+                    let _ = storage.remove(&key);
+                    return Err(error);
+                }
+            };
+        }
         discard_draft(&account.id);
         let _ = storage.remove(&recovery_key);
         if let Ok(mut index) = pending_keys() {
@@ -374,6 +406,20 @@ fn probe_inner(
     }
     crate::accounts::decorate(&mut report, &account);
     Ok(json!({"account":account,"report":report}))
+}
+fn verify_replacement(report: &Value) -> Result<(), String> {
+    if report["ok"] != true || !report["data"].is_object() || report["data"]["valid"] == false {
+        return Err("IMPORT_QUERY_FAILED".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_successful_live_data_can_replace_saved_credentials() {
+    for report in [json!({"ok":false}), json!({"ok":true}), json!({"ok":true,"data":{"valid":false}})] {
+        assert_eq!(verify_replacement(&report).unwrap_err(), "IMPORT_QUERY_FAILED");
+    }
+    assert!(verify_replacement(&json!({"ok":true,"data":{"metrics":[{"tag":"used","value":0}]}})).is_ok());
 }
 fn pending_keys()->Result<Vec<String>,String>{
     if !exists("import-pending")?{return Ok(Vec::new());}
@@ -469,21 +515,32 @@ fn credential_status_with_store(account: &str, store: &impl persistence::Store) 
         return Err("ACCOUNT_NOT_FOUND".into());
     }
     let _account = lock_account(account)?;
-    crate::accounts::get(account)?;
+    let metadata = crate::accounts::get(account)?;
     let storage = lock_storage()?;
     let key = format!("account:{account}");
     if store.read(&key)?.is_none() {
         let history=persistence::history_metadata(store,&key)?;
         let count=history.as_array().map_or(0,Vec::len);
         let quarantine_count=persistence::quarantine_count(store,&key)?;
-        return Ok(json!({"state":"missing","has_refresh_token":false,"has_access_token":false,"has_api_key":false,"refresh_history":history,"backup_count":count,"backup_revision":null,"quarantine_count":quarantine_count}));
+        return Ok(json!({"state":"missing","approval_version":"absent","has_refresh_token":false,"has_access_token":false,"has_api_key":false,"refresh_history":history,"backup_count":count,"backup_revision":null,"quarantine_count":quarantine_count}));
     }
     let v = storage.account_transfer_state_with_store(store, &key)?;
     let history=persistence::account_history(store,&key,&v)?;
     let backup_count=history.as_array().map_or(0,Vec::len);
     let quarantine_count=persistence::quarantine_count(store,&key)?;
+    let provider = metadata.provider.as_str();
+    let hosts = crate::provider_auth::supported(provider)
+        .then(|| crate::provider_auth::device_hosts(provider, &v["credentials"]));
+    let status_error = |access| {
+        if !matches!(v["owner"].as_str(), Some("desktop" | "transfer_pending")) { return None; }
+        if matches!(&hosts, Some(Err(_))) { return Some("DEVICE_PROVIDER_BINDING".to_owned()); }
+        crate::credential_device::delivery_payload(provider, &v["credentials"], access).err()
+    };
     Ok(
-        json!({"owner":v["owner"],"device_id":v["device_id"],"device_refresh_bound":device_refresh_bound(&v),"refresh_owner":if v["owner"]=="desktop" {"desktop"}else{"device"},"expires_at":v["credentials"]["expires_at"],"has_refresh_token":v["owner"]=="desktop" && v["credentials"]["refresh_token"].is_string(),"has_backup_refresh_token":v["owner"]!="desktop" && v["credentials"]["refresh_token"].is_string(),"has_access_token":v["credentials"]["access_token"].is_string(),"has_api_key":v["credentials"]["api_key"].is_string(),"refresh_history":history,"backup_count":backup_count,"backup_revision":v["backup_revision"],"quarantine_count":quarantine_count}),
+        json!({"approval_version":crate::credential_device::approval_version(&v),
+               "device_hosts":hosts.as_ref().and_then(|h|h.as_ref().ok()),
+               "delivery_error":status_error(false), "access_error":status_error(true),
+               "owner":v["owner"],"device_id":v["device_id"],"device_refresh_bound":device_refresh_bound(&v),"refresh_owner":if v["owner"]=="desktop" {"desktop"}else{"device"},"expires_at":v["credentials"]["expires_at"],"has_refresh_token":v["owner"]=="desktop" && v["credentials"]["refresh_token"].is_string(),"has_backup_refresh_token":v["owner"]!="desktop" && v["credentials"]["refresh_token"].is_string(),"has_access_token":v["credentials"]["access_token"].is_string(),"has_api_key":v["credentials"]["api_key"].is_string(),"refresh_history":history,"backup_count":backup_count,"backup_revision":v["backup_revision"],"quarantine_count":quarantine_count}),
     )
 }
 #[tauri::command]

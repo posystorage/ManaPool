@@ -1,11 +1,14 @@
 -- GitHub root OAuth token is not the short-lived derived Copilot token.
 return function(ctx)
   local c=ctx.credentials
+  if c.auth_mode and c.auth_mode~="github_root" then ctx.fail("AUTH_METHOD_MISMATCH") end
   local token=c.github_access_token or c.access_token
   if not token or token=="" or (tonumber(c.expires_at) and tonumber(c.expires_at)<=ctx.now) then ctx.fail("AUTH_REQUIRED") end
   local headers={Authorization="token "..token,Accept="application/json",["X-GitHub-Api-Version"]="2025-04-01",["User-Agent"]="antigravity-cockpit-tools"}
   local function get(url,optional)
-    local r=ctx.request("GET",url,headers)
+    local request=optional and ctx.optional_request or ctx.request
+    local r=request("GET",url,headers)
+    if optional and not r then return nil end
     if optional and (r.status~=200 or type(r.body)~="table") then return nil end
     if r.status==401 then ctx.fail("AUTH_REQUIRED") end
     if r.status==403 then ctx.fail("ACCOUNT_FORBIDDEN") end

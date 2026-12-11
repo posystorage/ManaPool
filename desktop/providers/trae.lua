@@ -4,14 +4,15 @@ return function(ctx)
   local products={trae=true,["trae-solo"]=true,["trae-cn"]=true,["trae-solo-cn"]=true}
   if not products[c.provider] then ctx.fail("PROVIDER_MISMATCH") end
   local cn=c.provider=="trae-cn" or c.provider=="trae-solo-cn"
-  local region=c.routing_region or c.store_region or c.login_region
+  local solo=c.provider=="trae-solo" or c.provider=="trae-solo-cn"
+  if (c.product and c.product~=(solo and "solo" or "trae")) or c.client_id==(solo and "ono9krqynydwx5" or "en1oxy7wnw8j9n") then ctx.fail("PROVIDER_MISMATCH") end
+  local region=c.routing_region or c.login_region or c.store_region
   local routes=cn and {CN="api.trae.cn",["CN-ICUBE"]="api.trae.com.cn"} or {NORMAL="grow-normal.trae.ai",SG="growsg-normal.trae.ai",US="growsg-normal.trae.ai",USTTP="grow-normal.traeapi.us"}
   if type(region)=="string" then region=string.upper(region) end
   if not routes[region] then ctx.fail("REGION_MISMATCH") end
   if not c.access_token or c.access_token=="" or (tonumber(c.expires_at) and tonumber(c.expires_at)<=ctx.now) then ctx.fail("AUTH_RELOGIN_REQUIRED") end
   local base="https://"..routes[region].."/trae/api/"..(cn and "v2" or "v1").."/pay/"
   local h={Authorization="Cloud-IDE-JWT "..c.access_token,Accept="application/json",["Content-Type"]="application/json",["User-Agent"]="Trae/1.0.0 antigravity-cockpit-tools"}
-  if c.cookie then h.Cookie=c.cookie end
   local function post(path,body)
     local r=ctx.request("POST",base..path,h,body)
     if r.status==401 then ctx.fail("AUTH_RELOGIN_REQUIRED") end

@@ -147,6 +147,8 @@ fn snapshot(account: &str, state: &Value, remote: &Value, reclaim: bool) -> Repl
         "token_endpoint",
         "base_url",
         "account_id",
+        "provider", "auth_method", "profile_arn", "runtime_region", "idc_region",
+        "registration_expires_at", "product", "uid", "enterprise_id", "tenant_id", "domain",
     ] {
         if credentials.get(key) != state["credentials"].get(key) {
             return Err("CREDENTIAL_BINDING_CHANGED".into());
@@ -248,13 +250,51 @@ fn confirm_offer(path: &str, account: &str, device: &str, operation: &str,
     Err(error)
 }
 
-fn copy_static(account: &str, path: &str, key: &str, mut state: Value, remote: &Value) -> Reply {
+pub(crate) fn delivery_payload(provider: &str, credentials: &Value, access_only: bool) -> Reply {
+    let mut payload = credentials.clone();
+    let fields = payload.as_object_mut().ok_or("CREDENTIAL_SCHEMA")?;
+    fields.remove("refresh_owner");
+    if access_only {
+        if !fields.get("access_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+            return Err("AUTH_ACCESS_ONLY_UNAVAILABLE".into());
+        }
+        for field in ["refresh_token", "refresh_owner", "client_secret", "client_secret_expires_at",
+            "registration_expires_at", "client_registration_expires_at", "api_key", "cookie"] {
+            fields.remove(field);
+        }
+    }
+    // Pre-upgrade ZCode records stored a second copy of the same quota JWT.
+    if provider == "zcode" && fields.contains_key("access_token") && fields.get("zcode_jwt_token") == fields.get("access_token") {
+        fields.remove("zcode_jwt_token");
+        fields.insert("auth_method".into(), json!("zcode-jwt"));
+    }
+    if fields.len() > 32 || fields.iter().any(|(key, value)| {
+        key.len() > 64 || key.contains('\0') || key.starts_with('_') ||
+            match value {
+                Value::Bool(_) | Value::Number(_) => false,
+                Value::String(s) => s.len() > 3072 || s.contains('\0'),
+                _ => true,
+            }
+    }) || payload.to_string().len() > 4096 {
+        return Err("DEVICE_CREDENTIAL_BOUNDS".into());
+    }
+    Ok(payload)
+}
+
+pub(crate) fn approval_version(state: &Value) -> String {
+    // Only compare approvals within this process. Never expose a stable credential fingerprint.
+    static NONCE: std::sync::LazyLock<u128> = std::sync::LazyLock::new(rand::random);
+    let material = format!("{:032x}:{}:{}:{}", *NONCE, state["owner"], state["device_id"], state["credentials"]);
+    crate::engine::digest(material.as_bytes())
+}
+
+fn copy_static(account: &str, path: &str, key: &str, mut state: Value, remote: &Value, payload: &Value) -> Reply {
     let device = field(remote, "device_id")?;
     let current = revision(remote, "revision")?;
     if remote["has_refresh_token"] == true || remote["frozen"] == true {
         return Err("DEVICE_REFRESH_TOKEN_PROTECTED".into());
     }
-    let credentials = vault::static_payload(&state["credentials"])?;
+    let credentials = vault::static_payload(payload)?;
     let digest = crate::engine::digest(credentials.to_string().as_bytes());
     let previous = &state["static_copies"][device];
     if current > 0 && previous["digest"] == digest && previous["transfer_id"].is_string() &&
@@ -279,7 +319,7 @@ fn copy_static(account: &str, path: &str, key: &str, mut state: Value, remote: &
     Ok(json!({"owner":"desktop","revision":rev,"changed":true}))
 }
 
-fn transfer(account: &str, path: &str, expected_device: Option<&str>) -> Reply {
+fn transfer(account: &str, path: &str, expected_device: Option<&str>, access_only: bool, expected_version: Option<&str>) -> Reply {
     let provider = accounts::get(account)?.provider;
     if !accounts::device_provider(&provider) {
         return Err("PROVIDER_DESKTOP_ONLY".into());
@@ -292,12 +332,16 @@ fn transfer(account: &str, path: &str, expected_device: Option<&str>) -> Reply {
     if provider == "openai-usage" && hello["capabilities"]["openai_org_usage"] != true {
         return Err("请先升级至支持 OpenAI 组织查询的固件".into());
     }
+    if crate::provider_auth::supported(&provider) && hello["capabilities"]["extended_providers"] != true {
+        return Err("请先升级至支持扩展平台的固件".into());
+    }
     let old = metadata(account, path)?;
     let device = field(&old, "device_id")?;
     if hello["device_id"] != device || expected_device.is_some_and(|expected| expected != device) {
         return Err("TRANSFER_DEVICE_ID_MISMATCH".into());
     }
     if !vault::exists(&key)? {
+        if expected_version.is_some_and(|v| v != "absent") { return Err("AUTH_CREDENTIALS_CHANGED".into()); }
         let rev = revision(&old, "revision")?;
         if rev > 0 && old["frozen"] != true && old["reclaimed"] != true {
             return Ok(json!({"revision":rev,"changed":false}));
@@ -305,6 +349,12 @@ fn transfer(account: &str, path: &str, expected_device: Option<&str>) -> Reply {
         return Err("AUTH_REQUIRED".into());
     }
     let mut state = vault::lock_storage()?.account_transfer_state(&key)?;
+    if expected_version != Some(approval_version(&state).as_str()) {
+        return Err("AUTH_CREDENTIALS_CHANGED".into());
+    }
+    if access_only && state["owner"] != "desktop" {
+        return Err("DEVICE_REFRESH_TOKEN_PROTECTED".into());
+    }
     if !matches!(state["owner"].as_str(), Some("desktop" | "device" | "transfer_pending")) {
         return Err("AUTH_NOT_OWNED_BY_DESKTOP".into());
     }
@@ -321,8 +371,12 @@ fn transfer(account: &str, path: &str, expected_device: Option<&str>) -> Reply {
         }
         return Ok(json!({"owner":"device","revision":rev,"changed":false}));
     }
-    if !oauth && state["owner"] == "desktop" {
-        return copy_static(account, path, &key, state, &old);
+    if crate::provider_auth::supported(&provider) {
+        crate::provider_auth::device_hosts(&provider, &state["credentials"])?;
+    }
+    let payload = delivery_payload(&provider, &state["credentials"], access_only)?;
+    if (!oauth || access_only) && state["owner"] == "desktop" {
+        return copy_static(account, path, &key, state, &old, &payload);
     }
     require_capability(&hello)?;
     let previous = (state["owner"] == "desktop").then(|| state.clone());
@@ -351,7 +405,7 @@ fn transfer(account: &str, path: &str, expected_device: Option<&str>) -> Reply {
     {
         Ok(old)
     } else {
-        confirm_offer(path, account, device, "credential.transfer", &attempt, &state["credentials"])
+        confirm_offer(path, account, device, "credential.transfer", &attempt, &payload)
     };
     let mut ack = match response {
         Ok(packet) => packet,
@@ -608,8 +662,28 @@ async fn run(
 }
 
 #[tauri::command]
-pub async fn credential_transfer(account: String, path: String, device_id: Option<String>) -> Reply {
-    run(account, path, move |a, p| transfer(a, p, device_id.as_deref())).await
+pub async fn credential_transfer(account: String, path: String, device_id: Option<String>,
+                                 access_only: Option<bool>, approval_version: Option<String>) -> Reply {
+    run(account, path, move |a, p| transfer(a, p, device_id.as_deref(),
+        access_only.unwrap_or(false), approval_version.as_deref())).await
+}
+
+#[test]
+fn access_only_keeps_renewal_material_off_device_and_on_desktop() {
+    let full = json!({"provider":"kiro","access_token":"fixture","refresh_token":"fixture",
+        "client_secret":"fixture","profile_arn":"fixture","auth_method":"idc"});
+    let limited = delivery_payload("kiro", &full, true).unwrap();
+    assert_eq!(limited["access_token"], full["access_token"]);
+    assert_eq!(limited["profile_arn"], full["profile_arn"]);
+    assert!(limited.get("refresh_token").is_none() && limited.get("client_secret").is_none());
+    assert_eq!(delivery_payload("kiro", &full, false).unwrap(), full);
+    assert!(delivery_payload("kiro", &json!({"access_token":"x".repeat(3073)}), true).is_err());
+    assert!(delivery_payload("kiro", &json!({"refresh_token":"fixture"}), true).is_err());
+    let original = json!({"owner":"desktop","credentials":full});
+    assert_eq!(approval_version(&original), approval_version(&original));
+    let mut changed = original.clone();
+    changed["credentials"]["access_token"] = json!("fixture-new");
+    assert_ne!(approval_version(&original), approval_version(&changed));
 }
 #[tauri::command]
 pub async fn credential_sync_backup(account: String, path: String) -> Reply {

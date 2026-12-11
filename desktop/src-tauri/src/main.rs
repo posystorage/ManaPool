@@ -139,7 +139,9 @@ async fn run_query(account: String, mut query: engine::Query) -> Result<Value, S
             drop(guard);
             engine::execute(query)?.0
         } else {
-            query.credentials = vault::credentials(&account)?;
+            let credentials = vault::credentials(&account)?;
+            provider_auth::bind_query(&metadata.provider, &credentials, &mut query, false)?;
+            query.credentials = credentials;
             if engine::is_builtin_api_key_query(&metadata.provider, &query) {
                 let key = format!("account:{account}");
                 let version = vault::version(&key)?;

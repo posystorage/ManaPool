@@ -50,8 +50,9 @@ test('self-hosted platforms require an instance while all managed providers igno
 });
 
 test('service URLs reject invalid or credential-bearing input before querying', () => {
-  const invalid = ['garbage', 'http://example.com', 'ftp://example.com', 'https://user@example.com', 'https://user:secret@example.com', 'https://example.com?token=secret', 'https://example.com#secret', 'https://example.com?', 'https://example.com#', 'https://exa mple.com', 'https://example.com\\route'];
+  const invalid = ['https://example.test:8443', 'https://[::1]', 'https://invalid_host.test', 'garbage', 'http://example.com', 'ftp://example.com', 'https://user@example.com', 'https://user:secret@example.com', 'https://example.com?token=secret', 'https://example.com#secret', 'https://example.com?', 'https://example.com#', 'https://exa mple.com', 'https://example.com\\route'];
   for (const provider of ['deepseek', 'newapi', 'sub2api'] as const) {
+    assert.equal(resolveAccountService(provider, 'https://example.test:443', {}).baseUrl, 'https://example.test');
     for (const url of invalid) {
       assert.throws(() => resolveAccountService(provider, url, {}), /服务地址/);
       assert.throws(() => resolveAccountService(provider, '', { base_url: url }), /服务地址/);

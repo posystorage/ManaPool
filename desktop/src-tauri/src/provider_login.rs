@@ -71,6 +71,41 @@ fn safe_url(raw: &str, allowed: &str) -> Result<String, String> {
     }
     Ok(u.to_string())
 }
+fn buddy_login_url(provider: &str, state: &str, data: &Value) -> Result<String, String> {
+    let api = url::Url::parse(host(provider)?).map_err(|_| "PROVIDER_LOGIN_URL")?;
+    let api_host = api.host_str().ok_or("PROVIDER_LOGIN_URL")?;
+    let work = provider == "workbuddy";
+    let login_host = if work { "www.workbuddy.cn" } else { api_host };
+    let candidate = ["authUrl", "auth_url", "url"].into_iter()
+        .filter_map(|k| data[k].as_str()).find(|value| !value.trim().is_empty());
+    let mut page = if let Some(raw) = candidate {
+        let mut page = url::Url::parse(raw).map_err(|_| "PROVIDER_LOGIN_URL")?;
+        if work && page.host_str() == Some(api_host) && matches!(page.path(), "/login" | "/login/") {
+            safe_url(raw, api_host)?;
+            page.set_host(Some(login_host)).map_err(|_| "PROVIDER_LOGIN_URL")?;
+        }
+        safe_url(page.as_str(), login_host)?;
+        page
+    } else {
+        let mut fallback = url::Url::parse(&format!("https://{login_host}/login"))
+            .map_err(|_| "PROVIDER_LOGIN_URL")?;
+        fallback.query_pairs_mut().append_pair("state", state);
+        if work {
+            fallback.query_pairs_mut().append_pair("platform", "workbuddy");
+        }
+        fallback
+    };
+    if !page.query_pairs().any(|(key, _)| key == "loginSessionId") {
+        let mut bytes = rand::random::<[u8; 16]>();
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+        let id = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+        page.query_pairs_mut().append_pair("loginSessionId", &id);
+    }
+    Ok(page.to_string())
+}
+
 fn xai_url(raw: &str) -> Result<String, String> {
     let u = url::Url::parse(raw).map_err(|_| "PROVIDER_LOGIN_URL")?;
     let h = u.host_str().ok_or("PROVIDER_LOGIN_URL")?;
@@ -134,7 +169,7 @@ fn buddy_context(
     let body = response(req.send().map_err(|_| "PROVIDER_LOGIN_CONTEXT_REQUIRED")?)?;
     let data = &body["data"];
     if !matches!(body["code"].as_i64(), Some(0 | 200))
-        || !data["uid"].as_str().is_some_and(|s| !s.is_empty())
+        || !(data["uid"].as_str().is_some_and(|s| !s.is_empty()) || data["uid"].is_u64())
     {
         return Err("PROVIDER_LOGIN_CONTEXT_REQUIRED_IMPORT_ACCOUNT".into());
     }
@@ -209,7 +244,7 @@ fn authorization_guard(s: &Session, provider: &str, version: &str) -> Result<(),
     }
     Ok(())
 }
-fn poll(s: Arc<Session>, endpoint: String, secret: String, mut interval: u64) {
+fn poll(s: Arc<Session>, endpoint: String, secret: String, mut interval: u64, offset: Option<i32>) {
     let result = (|| -> Result<(), String> {
         let http = client()?;
         let mut failures = 0;
@@ -273,8 +308,17 @@ fn poll(s: Arc<Session>, endpoint: String, secret: String, mut interval: u64) {
                     } else {
                         buddy_context(&http, &s.account.provider, &secret, body["data"].clone())?
                     };
-                    if let Some(n) = c["expiresIn"].as_i64().or(c["expires_in"].as_i64()) {
-                        c["expires_at"] = json!(now().saturating_add(n.max(0)));
+                    if s.account.provider != "grok" {
+                        if let Some(offset) = offset {
+                            c["utc_offset_minutes"] = json!(offset);
+                        }
+                    }
+                    if c["expiresAt"].is_null() && c["expires_at"].is_null() {
+                        let ttl = ["expiresIn", "expires_in"].into_iter()
+                            .find_map(|key| c[key].as_i64().or_else(|| c[key].as_str()?.parse().ok()));
+                        if let Some(n) = ttl {
+                            c["expires_at"] = json!(now().saturating_add(n.max(0)));
+                        }
                     }
                     return finish(&s, c);
                 }
@@ -289,6 +333,7 @@ fn poll(s: Arc<Session>, endpoint: String, secret: String, mut interval: u64) {
 pub async fn provider_login_start(
     account: String,
     draft: Option<Account>,
+    utc_offset_minutes: Option<i32>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move||{
  let (record,version)={let _account=vault::lock_account(&account)?;let record=if let Some(d)=draft.clone(){if d.id!=account||crate::accounts::get(&account).is_ok(){return Err("PROVIDER_LOGIN_DRAFT_ACCOUNT".into());}crate::accounts::prepare_draft(d)?}else{crate::accounts::get(&account)?};let version=vault::version(&format!("account:{account}"))?;(record,version)};
@@ -304,8 +349,8 @@ pub async fn provider_login_start(
   (endpoint,text(&body,"device_code")?,uri,complete,Some(text(&body,"user_code")?),body["interval"].as_u64().unwrap_or(5).max(5),body["expires_in"].as_u64().unwrap_or(600).clamp(1,1800))
  }else{let base=host(&record.provider)?;let platform=if record.provider=="workbuddy"{"workbuddy"}else{"ide"};
   let body=response(http.post(format!("{base}/v2/plugin/auth/state")).query(&[("platform",platform)]).header("X-No-Authorization","true").header("X-No-User-Id","true").header("X-No-Enterprise-Id","true").header("X-No-Department-Info","true").json(&json!({})).send().map_err(|_|"PROVIDER_LOGIN_HTTP")?)?;
-  let data=&body["data"];let state=text(data,"state")?;let mut fallback=url::Url::parse(&format!("{base}/login")).map_err(|_|"PROVIDER_LOGIN_URL")?;fallback.query_pairs_mut().append_pair("state",&state);
-  let raw=data["authUrl"].as_str().or(data["auth_url"].as_str()).or(data["url"].as_str()).unwrap_or(fallback.as_str());let allowed=url::Url::parse(base).unwrap();let uri=safe_url(raw,allowed.host_str().unwrap())?;
+  let data=&body["data"];let state=text(data,"state")?;
+  let uri=buddy_login_url(&record.provider, &state, data)?;
   (format!("{base}/v2/plugin/auth/token"),state,uri.clone(),Some(uri),None,2,600)
  };
  let id=format!("login_{:032x}",rand::random::<u128>());
@@ -315,7 +360,7 @@ pub async fn provider_login_start(
   SESSIONS.lock().map_err(|_|"PROVIDER_LOGIN_BUSY")?.remove(&id);
   return Err(error);
  }
- std::thread::spawn(move||poll(s,endpoint,secret,interval));
+ std::thread::spawn(move||poll(s,endpoint,secret,interval,utc_offset_minutes));
  Ok(json!({"session":id,"provider":record.provider,"verification_uri":uri,"verification_uri_complete":complete,"user_code":user_code,"interval_seconds":interval,"expires_in":ttl}))
  }).await.map_err(|_|"PROVIDER_LOGIN_TASK")?
 }
@@ -394,6 +439,18 @@ mod tests {
         assert!(xai_url("https://x.ai.evil.test/login").is_err());
         assert!(host("trae").is_err());
         assert_ne!(host("codebuddy").unwrap(), host("codebuddy-cn").unwrap());
+    }
+    #[test]
+    fn workbuddy_separates_browser_entry_from_api() {
+        for data in [json!({}), json!({"authUrl":"https://copilot.tencent.com/login?state=fixture"}),
+            json!({"auth_url":"https://www.workbuddy.cn/login?state=fixture"})] {
+            let page = buddy_login_url("workbuddy", "fixture", &data).unwrap();
+            assert!(page.starts_with("https://www.workbuddy.cn/login?state=fixture&"));
+            assert!(page.contains("loginSessionId="));
+        }
+        assert!(buddy_login_url("workbuddy", "state", &json!({"authUrl":"https://www.workbuddy.cn.evil.test/login"})).is_err());
+        assert!(buddy_login_url("codebuddy-cn", "state", &json!({"authUrl":"https://www.codebuddy.ai/login"})).is_err());
+        assert!(buddy_login_url("codebuddy", "state", &json!({})).unwrap().starts_with("https://www.codebuddy.ai/login?state=state&"));
     }
     #[test]
     fn synthetic_protocol_responses_preserve_pending_and_terminal_semantics() {

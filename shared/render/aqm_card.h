@@ -13,6 +13,17 @@ bool aqm_card_layout_shows_primary_reading(const card_layout_t *layout, const ca
 lv_obj_t *aqm_card_status_create(lv_obj_t *parent);
 void aqm_card_status_update(lv_obj_t *icon, const card_layout_t *layout,
                             const card_data_t *data, lv_obj_t **widgets);
+typedef enum
+{
+  AQM_CARD_CURRENT,
+  AQM_CARD_CACHED,
+  AQM_CARD_NETWORK,
+  AQM_CARD_AUTH,
+  AQM_CARD_PARTIAL,
+  AQM_CARD_SNAPSHOT,
+  AQM_CARD_WAIT_SNAPSHOT
+} aqm_card_state_t;
+aqm_card_state_t aqm_card_state(const char *caption);
 bool aqm_card_status_spinning(const card_data_t *data);
 void aqm_card_status_set_phase(lv_obj_t *icon, uint8_t phase);
 int aqm_card_pixels(const char *layout_json,const char *data_json,unsigned char *pixels,size_t capacity,int *width,int *height);

@@ -78,6 +78,53 @@ bool aqm_card_status_spinning(const card_data_t *data)
   return running == 0 || queued == 0;
 }
 
+static const uint16_t status_network[STATUS_SIZE] = {
+  0x0000, 0x3f80, 0x4060, 0x80c0, 0x1f80, 0x2300, 0x0640, 0x0f00, 0x1800, 0x3400, 0x0000
+};
+static const uint16_t status_auth[STATUS_SIZE] = {
+  0x0e00, 0x1100, 0x2080, 0x2080, 0x7fc0, 0x4040, 0x4440, 0x4440, 0x4040, 0x4040, 0x7fc0
+};
+static const uint16_t status_snapshot[STATUS_SIZE] = {
+  0x0000, 0xffe0, 0x8020, 0x8020, 0x8020, 0x8020, 0x8020, 0xffe0, 0x0400, 0x1f00, 0x0000
+};
+
+aqm_card_state_t aqm_card_state(const char *caption)
+{
+  int stale = strncmp(caption, "STALE / ", 8);
+  const char *reason = stale == 0 ? caption + 8 : caption;
+  int snapshot = strcmp(reason, "DESKTOP_SNAPSHOT");
+  int waiting = strcmp(reason, "WAITING_SNAPSHOT");
+  if (snapshot == 0 || waiting == 0)
+  {
+    return snapshot == 0 ? AQM_CARD_SNAPSHOT : AQM_CARD_WAIT_SNAPSHOT;
+  }
+  int auth = strncmp(reason, "AUTH_", 5);
+  int forbidden = strcmp(reason, "ACCOUNT_FORBIDDEN");
+  int limited = strcmp(reason, "AUTH_REFRESH_RATE_LIMITED");
+  if ((auth == 0 && limited != 0) || forbidden == 0)
+  {
+    return AQM_CARD_AUTH;
+  }
+  int network = strncmp(reason, "NETWORK_", 8);
+  int clock = strcmp(reason, "TIME_NOT_SYNCED");
+  int transport = strncmp(reason, "HTTP_TRANSPORT", 14);
+  if (network == 0 || clock == 0 || transport == 0)
+  {
+    return AQM_CARD_NETWORK;
+  }
+  int models = strncmp(reason, "MODELS_", 7);
+  int summary = strncmp(reason, "SUMMARY_", 8);
+  int credits = strncmp(reason, "RESET_CREDITS_", 14);
+  int partial = strcmp(reason, "partial");
+  int truncated = strcmp(reason, "METRICS_TRUNCATED");
+  int incomplete = strcmp(reason, "QUOTA_INCOMPLETE");
+  if (models == 0 || summary == 0 || credits == 0 || partial == 0 || truncated == 0 || incomplete == 0)
+  {
+    return AQM_CARD_PARTIAL;
+  }
+  return stale == 0 ? AQM_CARD_CACHED : AQM_CARD_CURRENT;
+}
+
 static const uint16_t *status_glyph(const card_data_t *data)
 {
   const char *caption = data->caption;
@@ -86,14 +133,25 @@ static const uint16_t *status_glyph(const card_data_t *data)
   {
     return status_spinner[data->status_phase % AQM_CARD_STATUS_PHASE_COUNT];
   }
-  int stale = strncmp(caption, "STALE / ", 8);
-  if (stale == 0)
+  aqm_card_state_t state = aqm_card_state(caption);
+  switch (state)
   {
-    return status_cached;
+    case AQM_CARD_CACHED:
+      return status_cached;
+    case AQM_CARD_AUTH:
+      return status_auth;
+    case AQM_CARD_NETWORK:
+      return status_network;
+    case AQM_CARD_PARTIAL:
+      return status_warning;
+    case AQM_CARD_SNAPSHOT:
+    case AQM_CARD_WAIT_SNAPSHOT:
+      return status_snapshot;
+    default:
+      break;
   }
-  int partial = strncmp(caption, "MODELS_HTTP_", 12);
   int unavailable = strcmp(caption, "QUERY_UNAVAILABLE");
-  if (partial == 0 || unavailable == 0)
+  if (unavailable == 0)
   {
     return status_warning;
   }

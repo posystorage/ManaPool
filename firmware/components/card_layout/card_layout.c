@@ -100,6 +100,16 @@ const card_metric_t *card_layout_metric(const card_data_t *data, const char *tag
   {
     return metric;
   }
+  int indexed = strncmp(tag, "aqm:metric:", 11);
+  if (indexed == 0 && tag[11] >= '1' && tag[11] <= '6' && tag[12] == 0)
+  {
+    unsigned index = (unsigned)(tag[11] - '1');
+    if (index < data->metric_count)
+    {
+      return &data->metrics[index];
+    }
+    return NULL;
+  }
   for (size_t i = 0; i < sizeof(device_aliases) / sizeof(device_aliases[0]); i++)
   {
     const card_default_alias_t *alias = &device_aliases[i];

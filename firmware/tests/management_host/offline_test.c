@@ -245,6 +245,7 @@ static struct
     bool models_unavailable;
     bool summary_unavailable;
     bool organization_usage;
+    const char *responses[AQM_MAX_HTTP_REQUESTS];
     bool override_response;
     bool empty_json_body;
     bool complete_headers;
@@ -303,6 +304,14 @@ static int fixture_http_perform(esp_http_client_handle_t handle)
 {
     assert(handle == &http_fixture);
     unsigned step = http_fixture.requests++;
+    if (http_fixture.responses[0])
+    {
+        assert(step < AQM_MAX_HTTP_REQUESTS && http_fixture.responses[step]);
+        const char *body = http_fixture.responses[step];
+        size_t length = strlen(body);
+        esp_err_t accepted = fixture_http_feed(handle, body, (int)length);
+        return accepted;
+    }
     if (http_fixture.organization_usage)
     {
         const char *paths[] = {
@@ -2694,6 +2703,8 @@ static void verify_boot_priority(void)
     puts("PASS persisted home order drives automatic query selection before UI startup");
 }
 
+#include "snapshot_and_providers.inc"
+
 int main(int argc, char **argv)
 {
 #ifdef AQM_COLD_HOME_FRAME_TEST
@@ -2802,5 +2813,7 @@ int main(int argc, char **argv)
     reclaim_cache_after_revision_skip();
     runtime_boundaries();
     organization_usage_query();
+    snapshot_roundtrip();
+    extended_provider_replay();
     return 0;
 }

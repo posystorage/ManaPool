@@ -614,6 +614,16 @@ management_cache_status_t management_cache_store(unsigned id, const management_a
   double previous_time = cJSON_GetNumberValue(prior_time);
   bool same_binding = cache_matches_query(account, prior, snapshot->bundle_revision,
                                          snapshot->credential_identity);
+  int snapshot_source = strcmp(snapshot->credential_identity, MANAGEMENT_SNAPSHOT_SOURCE);
+  if (snapshot_source == 0 && previous_time >= (double)snapshot->queried_at)
+  {
+    bool identical = cJSON_Compare(prior_data, snapshot->data, true);
+    if (previous_time > (double)snapshot->queried_at || !identical)
+    {
+      result = MANAGEMENT_CACHE_STALE;
+      goto done;
+    }
+  }
   if (same_binding && previous_time == (double)snapshot->queried_at)
   {
     bool same_data = cJSON_Compare(prior_data, snapshot->data, true);
@@ -680,7 +690,10 @@ management_cache_status_t management_cache_restore(unsigned id, const management
     cJSON *updated_field = cJSON_AddStringToObject(display, "updated", updated);
     added_time = updated_field != NULL;
   }
-  cJSON *status_field = cJSON_AddStringToObject(display, "status", "STALE / OFFLINE CACHE");
+  const char *binding = management_json_string(value, "credential_identity");
+  int desktop = strcmp(binding, MANAGEMENT_SNAPSHOT_SOURCE);
+  const char *caption = desktop == 0 ? "STALE / DESKTOP_SNAPSHOT" : "STALE / OFFLINE CACHE";
+  cJSON *status_field = cJSON_AddStringToObject(display, "status", caption);
   cJSON *owner = cJSON_AddStringToObject(display, "id", account->id);
   if (!added_time || !status_field || !owner)
   {
@@ -694,6 +707,11 @@ management_cache_status_t management_cache_restore(unsigned id, const management
   {
     cJSON_Delete(cache);
     return incomplete ? MANAGEMENT_CACHE_RETRY : MANAGEMENT_CACHE_OK;
+  }
+  if (account->snapshot_only)
+  {
+    cJSON_Delete(cache);
+    return MANAGEMENT_CACHE_OK;
   }
   if (display_only)
   {
@@ -738,4 +756,99 @@ management_cache_status_t management_cache_restore(unsigned id, const management
   cJSON_Delete(auth);
   cJSON_Delete(cache);
   return MANAGEMENT_CACHE_OK;
+}
+
+/* The caller holds the same lock and volume lease as candidate activation. */
+const char *management_snapshot_put(unsigned id, const management_account_t *account, const cJSON *request,
+                                    uint32_t active_revision, cJSON **result)
+{
+  const cJSON *account_rev = cJSON_GetObjectItemCaseSensitive(request, "account_revision");
+  const cJSON *bundle_rev = cJSON_GetObjectItemCaseSensitive(request, "bundle_revision");
+  double expected_account = cJSON_GetNumberValue(account_rev);
+  double expected_bundle = cJSON_GetNumberValue(bundle_rev);
+  if (!active_revision || expected_account != account->revision || expected_bundle != active_revision)
+  {
+    return "REVISION_CONFLICT";
+  }
+  const cJSON *value = cJSON_GetObjectItemCaseSensitive(request, "value");
+  const cJSON *timestamp = cJSON_GetObjectItemCaseSensitive(value, "queried_at");
+  const cJSON *data = cJSON_GetObjectItemCaseSensitive(value, "data");
+  double seconds = cJSON_GetNumberValue(timestamp);
+  double integral = floor(seconds);
+  bool valid = card_data_valid(data);
+  bool quota = management_cache_has_quota(data);
+  if (!valid || !quota || !(seconds >= 1700000000.0 && seconds <= 253402300799.0) || integral != seconds)
+  {
+    return "INVALID_SNAPSHOT";
+  }
+  management_cache_snapshot_t snapshot = {0};
+  bool captured = management_cache_capture(data, (int64_t)seconds, MANAGEMENT_SNAPSHOT_SOURCE,
+                                           account, active_revision, &snapshot);
+  if (!captured || !snapshot.data)
+  {
+    return "OUT_OF_MEMORY";
+  }
+  /* The desktop clock is authoritative even when the device cannot use SNTP. */
+  cJSON_DeleteItemFromObjectCaseSensitive(snapshot.data, "updated");
+  management_cache_status_t saved = management_cache_store(id, account, &snapshot);
+  cJSON_Delete(snapshot.data);
+  if (saved == MANAGEMENT_CACHE_STALE)
+  {
+    return "SNAPSHOT_STALE";
+  }
+  if (saved == MANAGEMENT_CACHE_PRESERVED)
+  {
+    return "SNAPSHOT_INCOMPLETE";
+  }
+  if (saved != MANAGEMENT_CACHE_OK)
+  {
+    return "STORAGE_WRITE_FAILED";
+  }
+  cJSON *reply = cJSON_CreateObject();
+  *result = reply;
+  cJSON *source = cJSON_AddStringToObject(*result, "source", MANAGEMENT_SNAPSHOT_SOURCE);
+  cJSON *queried = cJSON_AddNumberToObject(*result, "queried_at", seconds);
+  if (!source || !queried)
+  {
+    return "OUT_OF_MEMORY";
+  }
+  return NULL;
+}
+
+const char *management_snapshot_read(unsigned id, const management_account_t *account, cJSON **result)
+{
+  record_read_status_t status = RECORD_MISSING;
+  cJSON *cache = management_record_store_read_cache(id, account, NULL, &status);
+  const char *error = management_record_read_error(status);
+  const cJSON *value = cJSON_GetObjectItemCaseSensitive(cache, "value");
+  const char *identity = management_json_string(value, "credential_identity");
+  int snapshot = strcmp(identity, MANAGEMENT_SNAPSHOT_SOURCE);
+  const cJSON *timestamp = cJSON_GetObjectItemCaseSensitive(value, "queried_at");
+  double seconds = cJSON_GetNumberValue(timestamp);
+  if (!error && (snapshot != 0 || !(seconds >= 1700000000.0 && seconds <= 253402300799.0)))
+  {
+    error = "SNAPSHOT_MISSING";
+  }
+  if (!error)
+  {
+    cJSON *reply = cJSON_CreateObject();
+    *result = reply;
+    cJSON *source = cJSON_AddStringToObject(*result, "source", MANAGEMENT_SNAPSHOT_SOURCE);
+    cJSON *queried = cJSON_AddNumberToObject(*result, "queried_at", seconds);
+    cJSON *ok = cJSON_AddBoolToObject(*result, "ok", true);
+    cJSON *name = cJSON_AddStringToObject(*result, "id", account->id);
+    const cJSON *data = cJSON_GetObjectItemCaseSensitive(value, "data");
+    cJSON *display = cache_projection(data);
+    bool attached = cJSON_AddItemToObject(*result, "data", display);
+    if (!attached)
+    {
+      cJSON_Delete(display);
+    }
+    if (!source || !queried || !ok || !name || !attached)
+    {
+      error = "OUT_OF_MEMORY";
+    }
+  }
+  cJSON_Delete(cache);
+  return error;
 }

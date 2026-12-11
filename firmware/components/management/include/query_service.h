@@ -32,4 +32,4 @@ esp_err_t query_quiesce(void);
 void query_resume(void);
 bool query_forget(unsigned account);
 bool query_cache_generation_matches(unsigned account, uint32_t generation);
-void query_account_changed(unsigned account, bool enabled, const char *account_id);
+void query_account_changed(unsigned account, bool enabled, const char *account_id, bool snapshot_only);

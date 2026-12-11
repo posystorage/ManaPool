@@ -17,7 +17,11 @@ export function deviceDefaultLayout(provider: string, stacked: boolean): Layout 
 }
 
 export function isSupersededDeviceDefault(provider: string, layout: Layout): boolean {
-  if (provider === "openai-usage") {
+  if (provider === "deepseek") {
+    const previous = deviceCardLayouts.newapi;
+    return [previous.side, previous.stack].some(item => canonical(layout) === canonical(item));
+  }
+  if (provider === "openai-usage" || deviceProviderLayouts[provider as keyof typeof deviceProviderLayouts] === "copilot") {
     const waiting = deviceCardLayouts.fallback;
     const value = canonical(layout);
     return value === canonical(waiting.side) || value === canonical(waiting.stack);

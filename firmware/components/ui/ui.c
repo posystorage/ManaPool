@@ -130,6 +130,7 @@ static void collect_proxy_status(void)
   s_data.proxy_available = status == ESP_OK;
   s_data.proxy_enabled = s_data.proxy_available && proxy.enabled;
   s_data.proxy_revision = s_data.proxy_available ? proxy.revision : 0;
+  s_data.proxy_socks5 = s_data.proxy_available && proxy.scheme == DEVICE_PROXY_SOCKS5;
   if (s_data.proxy_revision)
   {
     const char *colon = strchr(proxy.host, ':');

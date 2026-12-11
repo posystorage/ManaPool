@@ -37,8 +37,9 @@ bool query_cache_generation_matches(unsigned id, uint32_t generation)
     (void)id;
     return generation == 0;
 }
-void query_account_changed(unsigned id, bool enabled, const char *account_id)
+void query_account_changed(unsigned id, bool enabled, const char *account_id, bool snapshot_only)
 {
+    (void)snapshot_only;
     (void)id;
     (void)enabled;
     (void)account_id;

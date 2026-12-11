@@ -36,6 +36,51 @@
     ]
   },
   "bodies": {
+    "quotaList": {
+      "side": [
+        ["metric0_label","text",10,65,78,18,12,"metric_label","",0],
+        ["metric0_value","value",90,65,86,18,12,"value_unit","",0],
+        ["metric0_bar","bar",10,87,166,5,10,"remaining_percent","",0],
+        ["metric1_label","text",10,100,78,18,12,"metric_label","",1],
+        ["metric1_value","value",90,100,86,18,12,"value_unit","",1],
+        ["metric1_bar","bar",10,122,166,5,10,"remaining_percent","",1],
+        ["metric2_label","text",10,135,78,18,12,"metric_label","",2],
+        ["metric2_value","value",90,135,86,18,12,"value_unit","",2],
+        ["metric2_bar","bar",10,157,166,5,10,"remaining_percent","",2],
+        ["metric3_label","text",10,170,78,18,12,"metric_label","",3],
+        ["metric3_value","value",90,170,86,18,12,"value_unit","",3],
+        ["metric3_bar","bar",10,192,166,5,10,"remaining_percent","",3]
+      ],
+      "stack": [
+        ["metric0_label","text",154,9,99,18,12,"metric_label","",0],
+        ["metric0_value","value",256,9,116,18,12,"value_unit","",0],
+        ["metric1_label","text",154,30,99,18,12,"metric_label","",1],
+        ["metric1_value","value",256,30,116,18,12,"value_unit","",1],
+        ["metric2_label","text",154,51,99,18,12,"metric_label","",2],
+        ["metric2_value","value",256,51,116,18,12,"value_unit","",2],
+        ["metric3_label","text",154,72,99,18,12,"metric_label","",3],
+        ["metric3_value","value",256,72,116,18,12,"value_unit","",3]
+      ]
+    },
+    "deepseekBalance": {
+      "side": [
+        ["balance_label","text",10,66,166,20,14,"","总可用额度"],
+        ["balance","value",10,87,166,32,24,"value_unit","",0],
+        ["balance_line","line",10,129,166,1,10,"",""],
+        ["granted_label","text",10,143,62,18,12,"","赠送余额",1],
+        ["granted","value",75,143,101,18,12,"value_unit","",1],
+        ["topped_label","text",10,171,62,18,12,"","充值余额",2],
+        ["topped","value",75,171,101,18,12,"value_unit","",2]
+      ],
+      "stack": [
+        ["balance_label","text",154,13,82,20,14,"","总可用额度"],
+        ["balance","value",236,8,136,32,24,"value_unit","",0],
+        ["granted_label","text",154,46,72,18,12,"","赠送余额",1],
+        ["granted","value",236,46,136,18,12,"value_unit","",1],
+        ["topped_label","text",154,69,72,18,12,"","充值余额",2],
+        ["topped","value",236,69,136,18,12,"value_unit","",2]
+      ]
+    },
     "waiting": {
       "side": [
         ["waiting", "text", 10, 116, 166, 20, 14, "", "等待查询"]
@@ -139,8 +184,8 @@
   },
   "providers": {
     "deepseek": {
-      "body": "balance",
-      "metrics": ["aqm:balance:total"]
+      "body": "deepseekBalance",
+      "metrics": ["aqm:balance:total","aqm:balance:granted","aqm:balance:topped"]
     },
     "codex": {
       "body": "windows",
@@ -183,6 +228,17 @@
       "body": "organizationUsage",
       "metrics": ["aqm:openai:cost", "completions.input", "completions.output", "completions.requests"]
     },
+    "copilot": {"body":"quotaList","metrics":["aqm:metric:1","aqm:metric:2","aqm:metric:3","aqm:metric:4"]},
+    "kiro": {"body":"quotaList","metrics":["aqm:metric:1","aqm:metric:2","aqm:metric:3","aqm:metric:4"]},
+    "grok": {"body":"quotaList","metrics":["aqm:metric:1","aqm:metric:2","aqm:metric:3","aqm:metric:4"]},
+    "codebuddy": {"body":"quotaList","metrics":["aqm:metric:1","aqm:metric:2","aqm:metric:3","aqm:metric:4"]},
+    "codebuddy-cn": {"body":"quotaList","metrics":["aqm:metric:1","aqm:metric:2","aqm:metric:3","aqm:metric:4"]},
+    "workbuddy": {"body":"quotaList","metrics":["aqm:metric:1","aqm:metric:2","aqm:metric:3","aqm:metric:4"]},
+    "zcode": {"body":"quotaList","metrics":["aqm:metric:1","aqm:metric:2","aqm:metric:3","aqm:metric:4"]},
+    "trae": {"body":"quotaList","metrics":["aqm:metric:1","aqm:metric:2","aqm:metric:3","aqm:metric:4"]},
+    "trae-solo": {"body":"quotaList","metrics":["aqm:metric:1","aqm:metric:2","aqm:metric:3","aqm:metric:4"]},
+    "trae-cn": {"body":"quotaList","metrics":["aqm:metric:1","aqm:metric:2","aqm:metric:3","aqm:metric:4"]},
+    "trae-solo-cn": {"body":"quotaList","metrics":["aqm:metric:1","aqm:metric:2","aqm:metric:3","aqm:metric:4"]},
     "fallback": {
       "body": "waiting"
     }
@@ -192,6 +248,12 @@
       "preferred": ["balance.CNY.total_balance"],
       "prefix": "balance.",
       "suffix": ".total_balance"
+    },
+    "aqm:balance:granted": {
+      "preferred": ["balance.CNY.granted_balance"], "prefix": "balance.", "suffix": ".granted_balance"
+    },
+    "aqm:balance:topped": {
+      "preferred": ["balance.CNY.topped_up_balance"], "prefix": "balance.", "suffix": ".topped_up_balance"
     },
     "aqm:antigravity:claude-5h": {
       "preferred": ["quota.3p-5h", "quota.3p_3a5h", "quota.claude-5h", "quota.claude_3a5h"]

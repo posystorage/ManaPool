@@ -17,6 +17,8 @@ case "${1:-}" in
     [[ "${OTA_PUBLIC:-}" =~ ^04[[:xdigit:]]{128}$ ]] || { echo "Expected an uncompressed P-256 public key" >&2; exit 1; }
     printf '%s\n' "$OTA_PUBLIC" > "$key_file"
     cp -R firmware shared workspace/build/source/
+    mkdir -p workspace/build/source/desktop/providers
+    cp desktop/providers/{copilot,kiro,grok,codebuddy,zcode,trae}.lua workspace/build/source/desktop/providers/
     idf.py -C workspace/build/source/firmware -B "$build" \
       -D "SDKCONFIG=$build/sdkconfig" -D "MANAPOOL_OTA_PUBLIC_KEY_FILE=$key_file" build size
     ;;

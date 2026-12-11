@@ -1,5 +1,6 @@
 #include "query_service.h"
 #include "openai_usage_script.h"
+#include "extended_scripts.h"
 #include "aqm_runtime.h"
 #include "aqm_json_select.h"
 #include "card_layout.h"
@@ -39,7 +40,7 @@
 typedef struct
 {
   bool enabled, pending, candidate, running, capture, auth_blocked, config_missing;
-  bool boot_refresh_pending;
+  bool boot_refresh_pending, snapshot_only;
   bool activating_offline, credential_transition;
   bool power_failed_candidate;
   query_transport_diagnostic_t transport_diagnostic;
@@ -1338,6 +1339,31 @@ static void mark_query_report_failed(cJSON *report, const char *error)
   cJSON_AddStringToObject(report, "error", error);
 }
 
+/* The paired desktop can narrow the host list. The firmware script constructs
+ * the actual endpoints from its own closed set of providers and regions. */
+static const char *extended_script(const char *provider)
+{
+  static const struct
+  {
+    const char *provider;
+    const char *script;
+  } builtins[] = {
+    {"copilot", builtin_copilot}, {"kiro", builtin_kiro}, {"grok", builtin_grok},
+    {"codebuddy", builtin_codebuddy}, {"codebuddy-cn", builtin_codebuddy}, {"workbuddy", builtin_codebuddy},
+    {"zcode", builtin_zcode}, {"trae", builtin_trae}, {"trae-cn", builtin_trae},
+    {"trae-solo", builtin_trae}, {"trae-solo-cn", builtin_trae}
+  };
+  for (unsigned i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++)
+  {
+    int same = strcmp(builtins[i].provider, provider);
+    if (same == 0)
+    {
+      return builtins[i].script;
+    }
+  }
+  return NULL;
+}
+
 static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool automatic,
                 query_transport_diagnostic_t transport_diagnostic, unsigned max_http_requests)
 {
@@ -1359,6 +1385,10 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
   {
     error = "STORAGE_UNAVAILABLE";
   }
+  if (!error && account.snapshot_only)
+  {
+    error = "SNAPSHOT_ONLY";
+  }
   if (!error && (!account_present || (!candidate && !account.enabled)))
   {
     error = "ACCOUNT_UNAVAILABLE";
@@ -1369,6 +1399,15 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
     if (!bundle && !error)
     {
       error = candidate ? "CONFIG_OR_AUTH_MISSING" : "CONFIG_NOT_ACTIVE";
+    }
+  }
+  if (!error)
+  {
+    const cJSON *mode = cJSON_GetObjectItemCaseSensitive(bundle, "snapshot_only");
+    bool snapshot = cJSON_IsTrue(mode);
+    if (snapshot)
+    {
+      error = "SNAPSHOT_ONLY";
     }
   }
   if (!error)
@@ -1384,6 +1423,16 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
       {
         error = "CONFIG_OR_AUTH_MISSING";
       }
+    }
+  }
+  const char *pinned = extended_script(account.provider);
+  if (!error && pinned)
+  {
+    const char *binding = text(credentials, "provider");
+    int same = strcmp(binding, account.provider);
+    if (*binding && same != 0)
+    {
+      error = "PROVIDER_MISMATCH";
     }
   }
   if (!error && transport_diagnostic != QUERY_TRANSPORT_DIAGNOSTIC_NONE)
@@ -1421,7 +1470,11 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
       const cJSON *host_list = cJSON_GetObjectItemCaseSensitive(bundle, "hosts");
       bundle_hosts = cJSON_PrintUnformatted(host_list);
       hosts = bundle_hosts;
-      script = text(bundle, "script");
+      script = pinned;
+      if (!script)
+      {
+        script = text(bundle, "script");
+      }
     }
     char *creds = cJSON_PrintUnformatted(credentials);
     char *out = calloc(1, 32000);
@@ -1504,13 +1557,24 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
                               "LIMIT_OR_QUERY_STRING");
     }
   }
-  if (bundle) {
+  if (bundle)
+  {
     uint8_t hash[32];
     char hex[65];
-    const char *script = text(bundle, "script");
-    management_hash(script, strlen(script), hash);
-    management_hex(hash, 32, hex);
-    cJSON_AddStringToObject(report, "script_sha256", hex);
+    int organization = strcmp(account.provider, "openai-usage");
+    const char *script = organization == 0 ? openai_usage_script : pinned;
+    if (!script)
+    {
+      script = text(bundle, "script");
+    }
+    size_t script_size = strlen(script);
+    bool hashed = management_hash(script, script_size, hash);
+    if (hashed)
+    {
+      management_hex(hash, 32, hex);
+      cJSON *digest = cJSON_AddStringToObject(report, "script_sha256", hex);
+      (void)digest;
+    }
     if (candidate)
     {
       const cJSON *layout = cJSON_GetObjectItemCaseSensitive(bundle, "layout");
@@ -1640,7 +1704,9 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
     int not_active = strcmp(code, "CONFIG_NOT_ACTIVE");
     int auth_expired = strcmp(code, "AUTH_REQUIRED");
     s->config_missing = not_active == 0;
-    s->auth_blocked = s->auth_blocked || auth_expired == 0;
+    int relogin = strcmp(code, "AUTH_RELOGIN_REQUIRED");
+    int expired = strcmp(code, "AUTH_EXPIRED");
+    s->auth_blocked = s->auth_blocked || auth_expired == 0 || relogin == 0 || expired == 0;
     if (!prerequisite_error && s->failures < 6)
     {
       s->failures++;
@@ -1868,7 +1934,7 @@ static int select_automatic_query(time_t now, int64_t monotonic_now, int64_t *ne
   {
     unsigned i = (s_next_account + offset) % limit;
     slot_t *slot = &s_slots[i];
-    if (!slot->enabled || slot->auth_blocked || slot->config_missing ||
+    if (slot->snapshot_only || !slot->enabled || slot->auth_blocked || slot->config_missing ||
         slot->activating_offline || slot->credential_transition)
     {
       continue;
@@ -2139,6 +2205,7 @@ esp_err_t query_service_init(void)
     if (present)
     {
       strcpy(s_slots[i].card.data.id, account.id);
+      s_slots[i].snapshot_only = account.snapshot_only;
     }
     const char *display_name = management_account_display_name(&account);
     snprintf(s_slots[i].card.data.name, sizeof(s_slots[i].card.data.name), "%s", display_name);
@@ -2225,7 +2292,7 @@ bool query_schedule_capture(unsigned id, bool candidate, bool capture,
                       s->transport_diagnostic == diagnostic &&
                       s->max_http_requests == max_http_requests;
   bool ok =
-      (s->enabled || candidate) && !s_paused && !s->activating_offline && !s->credential_transition &&
+      (s->enabled || candidate) && !s->snapshot_only && !s_paused && !s->activating_offline && !s->credential_transition &&
       (join_active || (!s->running && (!s->pending || same_pending)));
   bool queued = false;
   if (ok)
@@ -2347,7 +2414,11 @@ bool query_card_for_account(unsigned id, const char *expected_id, card_data_t *o
     }
   }
   card_compact_expand(&slot->card, out);
-  if (slot->config_missing)
+  if (slot->snapshot_only)
+  {
+    waiting = out->valid ? NULL : "WAITING_SNAPSHOT";
+  }
+  else if (slot->config_missing)
   {
     waiting = "CONFIG_NOT_ACTIVE";
   }
@@ -2521,8 +2592,12 @@ void query_offline_activation_finish(unsigned id, uint32_t revision)
     s->auth_blocked = false;
     s->config_missing = false;
     s->failures = 0;
-    snprintf(s->card.data.caption, sizeof(s->card.data.caption), "%sWAITING_FIRST_QUERY",
-             s->card.data.valid ? "STALE / " : "");
+    if (!s->snapshot_only)
+    {
+      int formatted = snprintf(s->card.data.caption, sizeof(s->card.data.caption), "%sWAITING_FIRST_QUERY",
+                               s->card.data.valid ? "STALE / " : "");
+      (void)formatted;
+    }
   }
   s->activating_offline = false;
   xSemaphoreGive(s_mutex);
@@ -2639,7 +2714,7 @@ bool query_cache_generation_matches(unsigned id, uint32_t generation)
   bool matches = current_generation == generation;
   return matches;
 }
-void query_account_changed(unsigned id, bool enabled, const char *account_id)
+void query_account_changed(unsigned id, bool enabled, const char *account_id, bool snapshot_only)
 {
   unsigned limit = management_account_limit();
   if (id >= limit || !s_mutex || !s_slots)
@@ -2649,6 +2724,15 @@ void query_account_changed(unsigned id, bool enabled, const char *account_id)
   xSemaphoreTake(s_mutex, portMAX_DELAY);
   slot_t *slot = &s_slots[id];
   slot->enabled = enabled;
+  slot->snapshot_only = snapshot_only;
+  if (snapshot_only)
+  {
+    slot->cache_restore = true;
+    slot->cache_restore_due = 0;
+    slot->cache_live_card = false;
+    slot->cache_query_attempted = false;
+    slot->cache_freshness_pending = false;
+  }
   slot->account_update_generation++;
   if (!account_id)
   {

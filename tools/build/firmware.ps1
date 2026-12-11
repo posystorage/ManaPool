@@ -79,6 +79,11 @@ $stage = Join-Path $base 'firmware-source'
 foreach ($module in @('firmware', 'shared')) {
     Sync-BuildSource (Join-Path $ProjectRoot $module) (Join-Path $stage $module)
 }
+$providerStage = Join-Path $stage 'desktop/providers'
+Initialize-WorkspaceDirectory $providerStage
+foreach ($provider in 'copilot','kiro','grok','codebuddy','zcode','trae') {
+    Copy-Item -LiteralPath (Join-Path $ProjectRoot "desktop/providers/$provider.lua") -Destination $providerStage -Force
+}
 $source = Join-Path $stage 'firmware'
 $build = Join-Path $base 'firmware-build'
 Initialize-WorkspaceDirectory $build

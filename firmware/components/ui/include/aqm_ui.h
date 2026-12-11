@@ -94,7 +94,7 @@ typedef struct {
     int wifi_rssi;
     bool wifi_rssi_valid, wifi_link_issue;
     char ssid[40], ip[48], ap_ssid[40], ap_password[24], setup_url[80], wifi_error[96];
-    bool proxy_available, proxy_enabled, proxy_pending;
+    bool proxy_available, proxy_enabled, proxy_pending, proxy_socks5;
     uint32_t proxy_revision;
     char proxy_address[262];
 } aqm_snapshot_t;

@@ -499,7 +499,11 @@ static void exercise_proxy_controls(void)
     int written = snprintf(data.proxy_address, sizeof(data.proxy_address), "[2001:db8::5]:1080");
     assert(written > 0);
     update_fixture();
-    bool shown = label_contains(lv_screen_active(), data.proxy_address);
+    lv_obj_t *screen = lv_screen_active();
+    bool shown = label_contains(screen, data.proxy_address);
+    bool hint = label_contains(screen, "电脑的设备管理");
+    bool scheme = label_contains(screen, "HTTP");
+    assert(hint && scheme);
     assert(shown);
     click("proxy_toggle");
     assert(requests == before + 1 && last_command == AQM_PROXY_TOGGLE);
@@ -586,12 +590,21 @@ static void exercise_retained_oauth_cards(void)
     bool second_value = label_contains(second, "42%");
     assert(first_value && second_value);
     save("home-oauth-restored");
-    const char *states[] = {"QUERY_RUNNING", "STALE / AUTH_REQUIRED", "STALE / NETWORK_UNAVAILABLE"};
+    static unsigned char restored_pixels[sizeof(pixels)];
+    void *restored = memcpy(restored_pixels, pixels, sizeof(pixels));
+    assert(restored == restored_pixels);
+    const char *states[] = {"QUERY_RUNNING", "STALE / AUTH_REQUIRED", "STALE / QUOTA_INCOMPLETE",
+                            "STALE / DESKTOP_SNAPSHOT", "STALE / NETWORK_UNAVAILABLE"};
+    const char *images[] = {"home-querying", "home-oauth-auth", "home-oauth-partial",
+                            "home-oauth-snapshot", "home-oauth-stale"};
+    const char *labels[] = {"", "需授权", "不完整", "快照", "待联网"};
+    static unsigned char auth_pixels[sizeof(pixels)];
     for (unsigned state = 0; state < sizeof(states) / sizeof(states[0]); state++)
     {
         for (unsigned index = 0; index < 2; index++)
         {
-            snprintf(fixture_providers[index].caption, sizeof(fixture_providers[index].caption), "%s", states[state]);
+            int length = snprintf(fixture_providers[index].caption, sizeof(fixture_providers[index].caption), "%s", states[state]);
+            assert(length > 0);
         }
         update_fixture();
         first = aqm_ui_find_control("card_a");
@@ -599,8 +612,42 @@ static void exercise_retained_oauth_cards(void)
         first_value = label_contains(first, "71%");
         second_value = label_contains(second, "42%");
         assert(first_value && second_value);
+        save(images[state]);
+        int changed = memcmp(pixels, restored_pixels, sizeof(pixels));
+        assert(changed != 0);
+        if (state > 0)
+        {
+            lv_obj_t *summary = aqm_ui_find_control("card_state");
+            bool present = label_contains(summary, labels[state]);
+            assert(present);
+        }
+        if (state == 1)
+        {
+            void *copied = memcpy(auth_pixels, pixels, sizeof(pixels));
+            assert(copied == auth_pixels);
+            click("card_state");
+            lv_obj_t *screen = lv_screen_active();
+            bool action = label_contains(screen, "在电脑重新授权");
+            assert(action);
+            click("cancel");
+        }
+        else if (state > 1)
+        {
+            changed = memcmp(pixels, auth_pixels, sizeof(pixels));
+            assert(changed != 0);
+        }
+        if (state == 3)
+        {
+            unsigned before = requests;
+            click("card_a");
+            lv_obj_t *screen = lv_screen_active();
+            bool action = label_contains(screen, "在电脑同步最新快照");
+            assert(action && requests == before);
+            click("cancel");
+        }
     }
-    save("home-oauth-stale");
+    int logged = puts("PASS distinct cache, auth, partial, snapshot and network frames; values retained and guidance opens");
+    (void)logged;
     data = saved;
     memcpy(fixture_providers, saved_providers, sizeof(saved_providers));
     memcpy(fixture_layouts, saved_layouts, sizeof(saved_layouts));

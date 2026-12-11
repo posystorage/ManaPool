@@ -2,6 +2,11 @@
 
 #include "management_query_store.h"
 
+#define MANAGEMENT_SNAPSHOT_SOURCE "desktop_snapshot"
+const char *management_snapshot_read(unsigned id, const management_account_t *account, cJSON **result);
+const char *management_snapshot_put(unsigned id, const management_account_t *account, const cJSON *request,
+                                    uint32_t active_revision, cJSON **result);
+
 bool management_cache_value_valid(const cJSON *value);
 bool management_cache_account_matches(unsigned id, const management_account_t *account,
                                        const cJSON *value);

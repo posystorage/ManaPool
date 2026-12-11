@@ -60,6 +60,7 @@ typedef enum {
     NEXT,
     CARD_A,
     CARD_B,
+    CARD_STATE,
     BACK,
     OPEN_DISPLAY,
     OPEN_INFO,
@@ -142,7 +143,7 @@ static struct {
     char dialog_title[48], dialog_text[256];
     bool confirm;
     uint32_t generation;
-    lv_obj_t *dynamic, *wifi_setting;
+    lv_obj_t *dynamic, *wifi_setting, *card_state, *card_summary[2];
     lv_obj_t *proxy_state, *proxy_address, *proxy_toggle, *proxy_toggle_label;
     lv_obj_t *storage_flash, *storage_cfg, *storage_sd, *storage_sd_capacity, *storage_slot;
     lv_obj_t *storage_button, *storage_button_label;
@@ -1209,6 +1210,100 @@ static void settle_home(int direction)
     /* Prime the first frame before the next TE. Further steps wait for completion. */
     step_home();
 }
+static const card_data_header_t *visible_header(unsigned slot)
+{
+    unsigned id = page_account(slot);
+    if (id >= AQM_ACCOUNT_MAX)
+    {
+        return NULL;
+    }
+    bool preview = home_preview(v.snapshot, id);
+    const card_data_header_t *header = aqm_home_cards_header(v.snapshot->home_cards, id, preview);
+    return header;
+}
+
+static const char *card_position(unsigned slot)
+{
+    if (v.vertical)
+    {
+        return slot ? "下" : "上";
+    }
+    return slot ? "右" : "左";
+}
+
+static void card_state_text(unsigned slot, bool detail, char *out, size_t size)
+{
+    static const char *const names[] = {"", "缓存", "待联网", "需授权", "不完整", "快照", "待同步"};
+    static const char *const actions[] = {
+        "", "点击卡片重试", "检查网络和代理", "在电脑重新授权",
+        "在电脑核对完整额度", "在电脑同步最新快照", "在电脑首次同步快照"
+    };
+    out[0] = 0;
+    const card_data_header_t *header = visible_header(slot);
+    if (!header)
+    {
+        return;
+    }
+    aqm_card_state_t state = aqm_card_state(header->caption);
+    if (state == AQM_CARD_CURRENT)
+    {
+        return;
+    }
+    const char *position = card_position(slot);
+    char date[32];
+    bool known = card_date_time(header->updated, 0, "", date, sizeof(date));
+    int length;
+    if (detail)
+    {
+        const char *stamp = known ? date : "时间未知";
+        const char *zone = known ? " UTC" : "";
+        length = snprintf(out, size, "%s · %s  %s%s\n%s", position, names[state], stamp, zone, actions[state]);
+    }
+    else
+    {
+        const char *stamp = known ? date + 6 : "--:--";
+        length = snprintf(out, size, "%s %s %s", position, names[state], stamp);
+    }
+    (void)length;
+}
+
+static void refresh_card_state(void)
+{
+    bool visible = false;
+    for (unsigned i = 0; i < 2; i++)
+    {
+        char line_text[64];
+        card_state_text(i, false, line_text, sizeof(line_text));
+        set_text(v.card_summary[i], line_text);
+        visible = visible || line_text[0];
+    }
+    bool hidden = lv_obj_has_flag(v.card_state, LV_OBJ_FLAG_HIDDEN);
+    if (visible && hidden)
+    {
+        lv_obj_remove_flag(v.card_state, LV_OBJ_FLAG_HIDDEN);
+    }
+    else if (!visible && !hidden)
+    {
+        lv_obj_add_flag(v.card_state, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void show_card_state(void)
+{
+    char first[112];
+    char second[112];
+    char message[240];
+    card_state_text(0, true, first, sizeof(first));
+    card_state_text(1, true, second, sizeof(second));
+    if (first[0] || second[0])
+    {
+        const char *separator = first[0] && second[0] ? "\n" : "";
+        int length = snprintf(message, sizeof(message), "%s%s%s", first, separator, second);
+        (void)length;
+        aqm_ui_message("额度状态", message);
+    }
+}
+
 static void turn_home(int direction)
 {
     prepare_home_neighbor(direction);
@@ -1242,6 +1337,7 @@ static void turn_home(int direction)
         unsigned pages = page_count();
         snprintf(counter, sizeof(counter), "%u / %u", v.home_page + 1, pages);
         set_text(v.dynamic, counter);
+        refresh_card_state();
     }
     else
     {
@@ -1264,6 +1360,13 @@ static void home(lv_obj_t *root)
     }
 
     line(root, 8, 259, 384);
+    lv_obj_t *state = control(root, "card_state", CARD_STATE, 5, 256, 92, 44, false, 0, 0);
+    lv_obj_set_style_bg_opa(state, LV_OPA_TRANSP, 0);
+    lv_obj_t *first = text(state, "", 2, 6, 90, &ui_font_12, false);
+    lv_obj_t *second = text(state, "", 2, 23, 90, &ui_font_12, false);
+    v.card_state = state;
+    v.card_summary[0] = first;
+    v.card_summary[1] = second;
     static const lv_point_precise_t previous[] = {{7, 2}, {2, 8}, {7, 14}};
     static const lv_point_precise_t next[] = {{2, 2}, {7, 8}, {2, 14}};
     lv_obj_t *left = control(root, "previous", PREV, 98, 256, 44, 44, false, 0, 0);
@@ -1309,7 +1412,9 @@ static void proxy_page(lv_obj_t *root)
     v.proxy_state = text(root, "", 16, 68, 368, &ui_font_18, false);
     v.proxy_address = text(root, "", 16, 106, 368, &ui_font_14, false);
     lv_label_set_long_mode(v.proxy_address, LV_LABEL_LONG_WRAP);
-    lv_obj_set_height(v.proxy_address, 132);
+    lv_obj_set_height(v.proxy_address, 105);
+    lv_obj_t *hint = text(root, "在电脑的设备管理中修改代理配置", 16, 217, 368, &ui_font_14, false);
+    (void)hint;
     v.proxy_toggle = button(root, "proxy_toggle", "", TOGGLE_PROXY, 16, 249, 368, true);
     v.proxy_toggle_label = lv_obj_get_child(v.proxy_toggle, 0);
 }
@@ -1328,6 +1433,14 @@ static void refresh_proxy(void)
     else if (!configured)
     {
         address = "请在电脑上配置代理地址";
+    }
+    char summary[64];
+    if (snapshot->proxy_available && configured)
+    {
+        const char *scheme = snapshot->proxy_socks5 ? "SOCKS5" : "HTTP";
+        int length = snprintf(summary, sizeof(summary), "%s · %s", scheme, state);
+        (void)length;
+        state = summary;
     }
     set_text(v.proxy_state, state);
     size_t length = strlen(address);
@@ -1391,7 +1504,8 @@ static void display_page(lv_obj_t *root) {
     a = text(r, "上下分屏", 0, 65, 180, &ui_font_18, v.vertical);
     lv_obj_set_style_text_align(a, LV_TEXT_ALIGN_CENTER, 0);
     text(root, "布局立即生效，重启后保留。", 16, 222, 368, &ui_font_14, false);
-    button(root, "display_done", "返回设置", BACK, 16, 249, 368, true);
+    lv_obj_t *hint = text(root, "在电脑的主页布局中调整卡片顺序。", 16, 249, 368, &ui_font_14, false);
+    (void)hint;
 }
 static lv_obj_t *storage_row(lv_obj_t *root, const char *label, int y)
 {
@@ -1616,10 +1730,15 @@ static void dialog(lv_obj_t *root)
     text(root, v.dialog_title, 24, 67, 352, &ui_font_24, false);
     line(root, 24, 107, 352);
     text(root, v.dialog_text, 24, 128, 352, &ui_font_18, false);
-    button(root, "cancel", v.confirm ? "取消" : "知道了", CANCEL, 24, 238, v.confirm ? 168 : 352, false);
+    bool shutdown = v.confirm && v.confirm_command == AQM_SHUTDOWN;
+    lv_obj_t *cancel = button(root, "cancel", v.confirm ? "取消" : "知道了", CANCEL,
+                              24, 238, v.confirm ? 168 : 352, shutdown);
+    (void)cancel;
     if (v.confirm)
     {
-        button(root, "confirm", "确认", CONFIRM, 208, 238, 168, true);
+        const char *label = shutdown ? "确认关机" : "确认";
+        lv_obj_t *proceed = button(root, "confirm", label, CONFIRM, 208, 238, 168, !shutdown);
+        (void)proceed;
     }
 }
 static void refresh_data(void) {
@@ -1651,6 +1770,7 @@ static void refresh_data(void) {
     else if (v.page == AQM_HOME)
     {
         refresh_home_cards();
+        refresh_card_state();
         unsigned pages = page_count();
         snprintf(s, sizeof(s), "%u / %u", v.home_page + 1, pages);
     } else if (v.page == AQM_WIFI) {
@@ -1917,6 +2037,9 @@ void aqm_ui_process(void) {
         }
         break;
     }
+    case CARD_STATE:
+        show_card_state();
+        break;
     case CARD_A:
     case CARD_B:
         if (v.home_settling || v.home_dragged)
@@ -1926,7 +2049,17 @@ void aqm_ui_process(void) {
         v.provider = page_account(a == CARD_B);
         if (v.provider < AQM_ACCOUNT_MAX)
         {
-            command(AQM_REFRESH);
+            const card_data_header_t *header = visible_header(a == CARD_B);
+            const char *caption = header ? header->caption : "";
+            aqm_card_state_t state = aqm_card_state(caption);
+            if (state == AQM_CARD_SNAPSHOT || state == AQM_CARD_WAIT_SNAPSHOT)
+            {
+                show_card_state();
+            }
+            else
+            {
+                command(AQM_REFRESH);
+            }
         }
         break;
     case BACK:

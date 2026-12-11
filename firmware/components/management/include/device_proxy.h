@@ -26,6 +26,7 @@ typedef struct
 typedef struct
 {
   bool enabled;
+  device_proxy_scheme_t scheme;
   uint32_t revision;
   uint16_t port;
   char host[254];

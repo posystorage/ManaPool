@@ -31,6 +31,7 @@ typedef enum
   MANAGEMENT_CACHE_RETRY,
   MANAGEMENT_CACHE_PRESERVED,
   MANAGEMENT_CACHE_BUSY,
+  MANAGEMENT_CACHE_STALE,
 } management_cache_status_t;
 
 typedef struct

@@ -99,6 +99,13 @@ static bool request_device_matches(const cJSON *request)
   return !claimed || match == 0;
 }
 
+static bool snapshot_bundle(const cJSON *bundle)
+{
+  const cJSON *field = cJSON_GetObjectItemCaseSensitive(bundle, "snapshot_only");
+  bool enabled = cJSON_IsTrue(field);
+  return enabled;
+}
+
 static void account_decode(unsigned slot, const cJSON *v, uint32_t rev)
 {
   s_home_order_dirty = true;
@@ -191,7 +198,7 @@ static void begin_account_reset(unsigned slot)
   s_account_slots[slot] = ACCOUNT_SLOT_RESETTING;
   s_home_order_dirty = true;
   ++s_account_list_revision;
-  query_account_changed(slot, false, NULL);
+  query_account_changed(slot, false, NULL, false);
   card_capture_forget(slot);
   invalidate_layout(slot, true);
 }
@@ -259,7 +266,19 @@ static void load_account(unsigned slot)
   }
   if (record)
   {
+    record_read_status_t bundle_status = RECORD_MISSING;
+    cJSON *bundle = management_record_store_read_checked(slot, MANAGEMENT_RECORD_BUNDLE, &bundle_status);
+    if (bundle_status == RECORD_READ_FAILED)
+    {
+      cJSON_Delete(bundle);
+      cJSON_Delete(record);
+      return;
+    }
+    const cJSON *active = cJSON_GetObjectItemCaseSensitive(bundle, "value");
     account_decode(slot, value, revision);
+    bool snapshot_only = snapshot_bundle(active);
+    previous->snapshot_only = snapshot_only;
+    cJSON_Delete(bundle);
   }
   else if (status != RECORD_VALID)
   {
@@ -273,7 +292,7 @@ static void load_account(unsigned slot)
   s_account_slots[slot] = status == RECORD_CORRUPT ? ACCOUNT_SLOT_CORRUPT : ACCOUNT_SLOT_RESOLVED;
   cJSON_Delete(record);
   const char *account_id = previous->present ? previous->id : NULL;
-  query_account_changed(slot, previous->enabled, account_id);
+  query_account_changed(slot, previous->enabled, account_id, previous->snapshot_only);
 }
 
 static void load_accounts(void)
@@ -382,6 +401,15 @@ static cJSON *account_json(unsigned slot)
   cJSON *revision = cJSON_AddNumberToObject(o, "revision", a->revision);
   cJSON *deploy_enabled = cJSON_AddBoolToObject(o, "deploy_enabled", a->deploy_enabled);
   cJSON *slot_field = cJSON_AddNumberToObject(o, "slot", slot);
+  if (a->snapshot_only)
+  {
+    cJSON *snapshot = cJSON_AddBoolToObject(o, "snapshot_only", true);
+    if (!snapshot)
+    {
+      cJSON_Delete(o);
+      return NULL;
+    }
+  }
   if (!id || !provider || !name || !remark || (a->has_device_display_name && !display_field) ||
       !enabled || !revision || !deploy_enabled || !slot_field)
   {
@@ -928,6 +956,10 @@ static cJSON *hello(void)
   cJSON_AddBoolToObject(cap, "account_registry", true);
   cJSON *pager = cJSON_AddBoolToObject(cap, "account_list_paged", true);
   (void)pager;
+  cJSON *snapshots = cJSON_AddBoolToObject(cap, "quota_snapshots", true);
+  cJSON *providers = cJSON_AddBoolToObject(cap, "extended_providers", true);
+  (void)snapshots;
+  (void)providers;
   cJSON *privacy_capability = cJSON_AddBoolToObject(cap, "account_display_privacy", true);
   (void)privacy_capability;
   cJSON_AddBoolToObject(cap, "credential_transfer", true);
@@ -955,7 +987,12 @@ static const char *activate_deferred(unsigned id, uint32_t revision,
   const char *api_key = management_json_string(credentials, "api_key");
   const char *access_token = management_json_string(credentials, "access_token");
   const char *refresh_token = management_json_string(credentials, "refresh_token");
-  if (!*api_key && !*access_token && !*refresh_token)
+  bool snapshot = snapshot_bundle(candidate);
+  if (snapshot && credentials)
+  {
+    return "SNAPSHOT_CREDENTIAL_CONFLICT";
+  }
+  if (!snapshot && !*api_key && !*access_token && !*refresh_token)
   {
     return "CONFIG_OR_AUTH_MISSING";
   }
@@ -987,6 +1024,13 @@ static const char *activate_deferred(unsigned id, uint32_t revision,
     return "STORAGE_WRITE_FAILED";
   }
   card_capture_forget(id);
+  management_account_t *account = &s_accounts[id];
+  if (account->snapshot_only != snapshot)
+  {
+    account->snapshot_only = snapshot;
+    ++s_account_list_revision;
+    query_account_changed(id, account->enabled, account->id, snapshot);
+  }
   query_offline_activation_finish(id, next_revision);
   return NULL;
 }
@@ -1152,7 +1196,7 @@ static cJSON *config_repair_command(const char *op, const cJSON *request, bool p
 static bool uses_config_records(const char *op)
 {
   static const char *const prefixes[] = {
-    "account.", "display.", "cards.", "card.", "query.", "candidate.", "record.", "credential."
+    "account.", "display.", "cards.", "card.", "query.", "candidate.", "record.", "credential.", "snapshot."
   };
   for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++)
   {
@@ -1215,6 +1259,17 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
       char *response = reply(NULL, error);
       return response;
     }
+  }
+  int snapshot_match = strcmp(op, "snapshot.put");
+  bool device_matches = request_device_matches(q);
+  const char *target_device = management_json_string(q, "device_id");
+  bool secure_target = (physical || authenticated_lan) && device_matches && *target_device;
+  if (snapshot_match == 0 && !secure_target)
+  {
+    cJSON_Delete(q);
+    const char *reason = physical || authenticated_lan ? "DEVICE_ID_MISMATCH" : "SNAPSHOT_SECURE_TRANSPORT_REQUIRED";
+    char *response = reply(NULL, reason);
+    return response;
   }
   int activation_match = strcmp(op, "candidate.activate");
   if (activation_match == 0)
@@ -1750,7 +1805,9 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
     }
     /* Tombstone is durable before clearing old records. A reused slot is only
      * published after all previous credential/config files have been removed. */
+    bool snapshot_only = a->snapshot_only && !identity_changes;
     account_decode(id, value, next);
+    a->snapshot_only = snapshot_only;
     if (deleting)
     {
       bool cleared = management_record_store_remove_account(id);
@@ -1768,7 +1825,7 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
       invalidate_layout(id, true);
     }
     const char *account_id = a->present ? a->id : NULL;
-    query_account_changed(id, a->enabled, account_id);
+    query_account_changed(id, a->enabled, account_id, a->snapshot_only);
     if(!error) {result=cJSON_CreateObject();cJSON_AddNumberToObject(result,"revision",next);}
     goto done;
   }
@@ -1928,20 +1985,41 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
                             esp_timer_get_time() / 1000000);
     goto done;
   }
-  if (!strcmp(op, "refresh") || !strcmp(op, "candidate.test") ||
-      !strcmp(op, "query.result")) {
+  int refresh_match = strcmp(op, "refresh");
+  int candidate_match = strcmp(op, "candidate.test");
+  int result_match = strcmp(op, "query.result");
+  if (refresh_match == 0 || candidate_match == 0 || result_match == 0)
+  {
     int id = lookup_command_account(q);
     uint32_t job = 0;
     if (id < 0)
+    {
       error = "INVALID_RECORD";
-    else if (!strcmp(op, "query.result")) {
+    }
+    else if (s_accounts[id].snapshot_only)
+    {
+      if (result_match != 0)
+      {
+        error = "SNAPSHOT_ONLY";
+        goto done;
+      }
+      esp_err_t volume = device_storage_config_begin(2500);
+      if (volume != ESP_OK)
+      {
+        error = "STORAGE_UNAVAILABLE";
+        goto done;
+      }
+      lease = true;
+      error = management_snapshot_read(id, &s_accounts[id], &result);
+    }
+    else if (result_match == 0)
+    {
       result = query_result(id);
       refresh_query_account_metadata(result, &s_accounts[id]);
       bound_query_result(result);
     }
     else
     {
-      int candidate_match = strcmp(op, "candidate.test");
       bool candidate = candidate_match == 0;
       const cJSON *requested = cJSON_GetObjectItemCaseSensitive(q, "transport_diagnostic");
       query_transport_diagnostic_t diagnostic = QUERY_TRANSPORT_DIAGNOSTIC_NONE;
@@ -1990,13 +2068,20 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
       else
       {
         result = cJSON_CreateObject();
-        cJSON_AddNumberToObject(result, "job", job);
+        cJSON *job_field = cJSON_AddNumberToObject(result, "job", job);
+        if (!job_field)
+        {
+          error = "OUT_OF_MEMORY";
+        }
       }
     }
     goto done;
   }
-  if (strcmp(op, "record.get") && strcmp(op, "record.put") && !credential_command &&
-      strcmp(op, "candidate.activate")) {
+  int record_read = strcmp(op, "record.get");
+  int record_write = strcmp(op, "record.put");
+  if (record_read != 0 && record_write != 0 && !credential_command &&
+      activation_match != 0 && snapshot_match != 0)
+  {
     error = "UNKNOWN_OPERATION";
     goto done;
   }
@@ -2007,11 +2092,12 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
   {
     kind = MANAGEMENT_RECORD_CREDENTIALS;
   }
-  else if (activation_match == 0)
+  else if (activation_match == 0 || snapshot_match == 0)
   {
     kind = MANAGEMENT_RECORD_BUNDLE;
   }
-  if (id < 0 || kind < 0) {
+  if (id < 0 || kind < 0)
+  {
     error = "INVALID_RECORD";
     goto done;
   }
@@ -2020,7 +2106,9 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
     error = "USE_CARDS_RECORD";
     goto done;
   }
-  if (device_storage_config_begin(2500) != ESP_OK) {
+  esp_err_t record_volume = device_storage_config_begin(2500);
+  if (record_volume != ESP_OK)
+  {
     error = "STORAGE_UNAVAILABLE";
     goto done;
   }
@@ -2032,18 +2120,47 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
   {
     goto done;
   }
-  uint32_t rev =
-      old ? (uint32_t)cJSON_GetObjectItemCaseSensitive(old, "revision")
-                ->valuedouble
-          : 0;
+  const cJSON *stored_revision = cJSON_GetObjectItemCaseSensitive(old, "revision");
+  uint32_t rev = stored_revision ? (uint32_t)stored_revision->valuedouble : 0;
   const cJSON *current_value = cJSON_GetObjectItemCaseSensitive(old, "value");
-  if (access_match == 0)
+  if (snapshot_match == 0)
+  {
+    bool snapshot = snapshot_bundle(current_value);
+    if (!snapshot || !s_accounts[id].snapshot_only)
+    {
+      error = "SNAPSHOT_NOT_ACTIVE";
+    }
+    else
+    {
+      error = management_snapshot_put(id, &s_accounts[id], q, rev, &result);
+      if (!error)
+      {
+        query_account_changed(id, s_accounts[id].enabled, s_accounts[id].id, true);
+      }
+    }
+  }
+  else if (access_match == 0)
   {
     error = management_credential_access(s_accounts[id].id, current_value, rev, &result);
   }
   else if (transfer_match == 0 || static_match == 0)
   {
-    error = management_credential_receive(id, s_accounts[id].id, q, current_value, rev, static_match == 0, &result);
+    if (s_accounts[id].snapshot_only)
+    {
+      record_read_status_t status = RECORD_MISSING;
+      cJSON *candidate = management_record_store_read_checked(id, MANAGEMENT_RECORD_CANDIDATE, &status);
+      const cJSON *value = cJSON_GetObjectItemCaseSensitive(candidate, "value");
+      bool snapshot = snapshot_bundle(value);
+      if (!candidate || snapshot || status != RECORD_VALID)
+      {
+        error = "SNAPSHOT_ONLY";
+      }
+      cJSON_Delete(candidate);
+    }
+    if (!error)
+    {
+      error = management_credential_receive(id, s_accounts[id].id, q, current_value, rev, static_match == 0, &result);
+    }
   }
   else if (credential_command)
   {
@@ -2091,7 +2208,16 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
       {
         const cJSON *credentials = cJSON_GetObjectItemCaseSensitive(auth, "value");
         credential_state_t state = management_credential_state(credentials);
-        if (state != CREDENTIAL_ACTIVE)
+        bool snapshot = snapshot_bundle(value);
+        if (snapshot && !secure_target)
+        {
+          error = physical || authenticated_lan ? "DEVICE_ID_MISMATCH" : "SNAPSHOT_SECURE_TRANSPORT_REQUIRED";
+        }
+        else if (snapshot && auth_status != RECORD_MISSING)
+        {
+          error = "SNAPSHOT_CREDENTIAL_CONFLICT";
+        }
+        else if (!snapshot && state != CREDENTIAL_ACTIVE)
         {
           error = "CONFIG_OR_AUTH_MISSING";
         }
@@ -2112,7 +2238,9 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
     }
     cJSON_Delete(candidate);
     cJSON_Delete(auth);
-  } else if (!strcmp(op, "record.get")) {
+  }
+  else if (record_read == 0)
+  {
     result = cJSON_CreateObject();
     cJSON_AddStringToObject(result,"device_id",s_id);
     cJSON_AddNumberToObject(result, "revision", rev);
@@ -2189,7 +2317,7 @@ done:
   {
     static const char *const visible_writes[] = {
       "account.put", "account.delete", "display.put", "cards.put", "card.show",
-      "candidate.activate", "record.put"
+      "candidate.activate", "record.put", "snapshot.put"
     };
     for (size_t i = 0; i < sizeof(visible_writes) / sizeof(visible_writes[0]); ++i)
     {

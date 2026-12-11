@@ -29,6 +29,8 @@ def build_layout(source, provider, shape):
                       font=font, text=text, binding=binding)
         if metric:
             widget["metric_tag"] = provider["metrics"][metric[0]]
+            if provider["body"] == "quotaList" or (provider["body"] == "deepseekBalance" and metric[0] > 0):
+                widget["hide_when_unavailable"] = True
         if x < 0 or y < 0 or width < 1 or height < 1 or x + width > layout["width"] or y + height > layout["height"]:
             raise ValueError(f"{shape}: widget {widget_id} exceeds the layout")
         layout["widgets"].append(widget)

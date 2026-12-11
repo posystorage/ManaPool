@@ -8,7 +8,7 @@ typedef struct {
   char id[49], provider[32], account_name[193], remark[193];
   char device_display_name[193];
   bool has_device_display_name;
-  bool present, enabled, deploy_enabled;
+  bool present, enabled, deploy_enabled, snapshot_only;
   uint32_t revision;
 } management_account_t;
 typedef struct

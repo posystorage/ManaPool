@@ -414,6 +414,7 @@ esp_err_t device_proxy_get_status(device_proxy_status_t *out)
   if (status == ESP_OK)
   {
     out->enabled = s_config.enabled;
+    out->scheme = s_config.scheme;
     out->revision = s_config.scheme == DEVICE_PROXY_UNCONFIGURED ? 0 : s_config.revision;
     out->port = s_config.port;
     memcpy(out->host, s_config.host, sizeof(out->host));

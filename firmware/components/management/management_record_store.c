@@ -283,6 +283,12 @@ static bool valid_script_value(const cJSON *value)
 
 static bool valid_bundle_value(const cJSON *value)
 {
+  const cJSON *snapshot = cJSON_GetObjectItemCaseSensitive(value, "snapshot_only");
+  bool is_bool = cJSON_IsBool(snapshot);
+  if (snapshot && !is_bool)
+  {
+    return false;
+  }
   const cJSON *abi = cJSON_GetObjectItemCaseSensitive(value, "runtime_abi");
   const cJSON *interval = cJSON_GetObjectItemCaseSensitive(value, "interval_seconds");
   const cJSON *hosts = cJSON_GetObjectItemCaseSensitive(value, "hosts");

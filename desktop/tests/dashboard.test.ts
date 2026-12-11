@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDashboardCard } from '../src/dashboard-model.ts';
+import { buildDashboardCard, dashboardSummary } from '../src/dashboard-model.ts';
 import type { Account, Draft, Metric } from '../src/accounts.ts';
 import type { Provider } from '../src/model.ts';
 import { formatLocalDate } from '../src/overview.ts';
@@ -23,6 +23,27 @@ test('dashboard preserves every quota and distinguishes repeated labels and pool
   assert.equal(result.metrics[0].identity, 'general · general.0');
   assert.match(result.metrics[0].reset!, /1时0分后重置/);
   assert.equal(result.updated, `上次成功查询 ${formatLocalDate(1800000000)} · 桌面`);
+  const summary = dashboardSummary(result);
+  assert.equal(summary.visible.length, 6);
+  assert.equal(summary.hidden, 1);
+  assert.equal(summary.columns, true);
+  metrics[6].reset_at = 1800000010;
+  const urgent = dashboardSummary(buildDashboardCard(account('codex'), draft(metrics), 1800000000));
+  assert.equal(urgent.visible[0].tag, 'general.0');
+  assert.equal(urgent.visible.at(-1)?.tag, 'general.6');
+});
+
+test('DeepSeek total appears first and the summary limits text rows without losing currency details', () => {
+  const metrics = ['granted_balance', 'topped_up_balance', 'total_balance'].flatMap(field =>
+    ['CNY', 'USD'].map(unit => ({ tag: `balance.${unit}.${field}`, label: field, value: 2, unit })));
+  const card = buildDashboardCard(account('deepseek'), draft(metrics));
+  const summary = dashboardSummary(card);
+  assert.deepEqual(summary.visible.map(m => m.tag), [
+    'balance.CNY.total_balance', 'balance.CNY.granted_balance', 'balance.CNY.topped_up_balance', 'balance.USD.total_balance',
+  ]);
+  assert.equal(summary.hidden, 2);
+  assert.equal(card.details.length, 6);
+  assert.equal(summary.columns, false);
 });
 
 test('Antigravity cards show four account windows and a fifth only for the verified Argon bucket', () => {
@@ -41,6 +62,8 @@ test('Antigravity cards show four account windows and a fifth only for the verif
     const before = structuredClone(incoming);
     const result = buildDashboardCard(account('antigravity'), draft(incoming), 1800000000);
     assert.deepEqual(result.metrics.map(metric => metric.tag), tags);
+    assert.equal(result.details.length, tags.length + 1);
+    assert.equal(dashboardSummary(result).hidden, 1);
     assert(result.metrics.every(metric => metric.percent !== undefined && metric.reset));
     assert.equal(result.metrics.find(metric => metric.tag === argon)?.quotaGroup, tags.includes(argon) ? 'argon' : undefined);
     assert.equal(result.metrics.find(metric => metric.tag === windows[0])?.windowLabel, '5小时');
@@ -137,4 +160,14 @@ test('organization usage shows reported costs and counts without a quota denomin
   const result = buildDashboardCard(account('openai-usage'), draft(metrics));
   assert.deepEqual(result.metrics.map(metric => metric.text), ['$36.24', '1,284 次']);
   assert(result.metrics.every(metric => metric.percent === undefined));
+  for (const status of ['UTC 本月，含今日未完成数据', 'ok']) {
+    const card = buildDashboardCard(account('openai-usage'), draft(metrics, { status }));
+    assert.equal(card.status, undefined);
+    assert.equal(card.verified, true);
+    assert.match(card.note!, /UTC.*今日数据尚未结算/);
+  }
+  const unknown = buildDashboardCard(account('openai-usage'), draft(metrics, { status: 'PRIVATE_UNRECOGNIZED' }));
+  assert.match(unknown.status!, /状态未知.*诊断/);
+  assert.doesNotMatch(unknown.status!, /PRIVATE/);
+  assert.equal(unknown.verified, false);
 });

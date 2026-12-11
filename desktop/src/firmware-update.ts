@@ -27,13 +27,20 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
   const visible = () => !document.hidden && !page.hidden && !panel.hidden;
   const box = document.createElement('section');
   box.className = 'studio-box firmware-update';
-  box.innerHTML = `<h2>固件升级</h2>
+  box.innerHTML = `<h2>固件升级 · 在线升级</h2>
     <p>连接 USB 或已配对的 Wi-Fi 设备，选择发布包 app.bin。确认后，设备会自动传输、校验、重启并回报自检结果。</p>
     <p id="ota-device-state" role="status">设备未连接</p>
-    <p id="ota-rom-help" hidden>如需有线恢复，按住 BOOT，按一下 EN，再松开 BOOT。运行 <code>Flash-ESP32-recovery.cmd</code>，由脚本确认 ROM 下载握手和恢复条件。</p>
+    <section id="ota-rom-help" hidden>
+      <h3>保留数据，先恢复连接</h3>
+      <p>检测到 USB 下载接口时，先松开 BOOT，按 EN 重启。如果原固件能正常运行，请重新连接，使用兼容的签名包在线升级。若无法启动，请停止写入，核对本版本说明。当前未提供保留数据的有线恢复脚本。</p>
+      <h3>整片擦除并初始化</h3>
+      <p class="error">初始化会清除设备账号、凭据、网络与配对信息。请先备份配置并取回续期凭据。无法取回时，先确认各账号可以重新授权。</p>
+      <p>确认接受数据丢失后，按同版本 README 第五节的说明，使用 <code>Flash-ManaPool-initialize.cmd</code> 和配套的 <code>ManaPool-initialization.hex</code>。此页面不会执行整片擦除。</p>
+      <button type="button" id="ota-project">查看项目说明与发布附件</button>
+    </section>
     <div class="firmware-files"><label>升级固件 app.bin<input id="ota-image" type="file" accept=".bin"></label></div>
     <p id="ota-package-info">尚未选择升级包</p>
-    <p class="firmware-development">请选择带签名的 ManaPool OTA 发布包。分区或共享资源变更需使用对应的有线恢复流程。</p>
+    <p class="firmware-development">请选择带签名的 ManaPool OTA 发布包。分区或共享资源不匹配时，请先查阅同版本初始化说明，切勿直接擦除。</p>
     <div class="toolbar">
       <button id="ota-start" class="primary" disabled>确认升级</button>
       <button id="ota-abort" disabled>取消升级</button>
@@ -47,6 +54,7 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
     <p id="ota-log-state" role="status"></p><pre id="ota-log" tabindex="0"></pre></details>`);
   mount.append(box);
   const el = <T extends HTMLElement>(id: string) => box.querySelector<T>(`#${id}`)!;
+  el("ota-project").onclick = () => document.getElementById("project-link")?.click();
   const image = el<HTMLInputElement>('ota-image');
   const progress = el<HTMLProgressElement>('ota-progress');
   const setText = (id: string, text: string) => {

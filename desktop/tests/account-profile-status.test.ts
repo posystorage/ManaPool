@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { latestRealQuotaTime, querySuccessDraft, type Account, type Draft } from '../src/accounts.ts';
 import { profileFieldEqual } from '../src/account-profile.ts';
 import { credentialLabel } from '../src/credential-label.ts';
-import { providers, supportsDevice } from '../src/model/providers.ts';
+import { providers, supportsDevice, accessOnlyProvider, canRenew } from '../src/model/providers.ts';
 
 test('profile comparisons match the saved normalization', () => {
   assert.equal(profileFieldEqual('account_name', '  Alice ', 'Alice'), true);
@@ -15,25 +15,23 @@ test('profile comparisons match the saved normalization', () => {
 test('renewal label reflects platform capability and ownership state', () => {
   const account: Account = { id: 'fixture', provider: 'trae', account_name: '', remark: '', enabled: true };
   const desktop = { owner: 'desktop' as const, has_refresh_token: true };
-  assert.equal(credentialLabel(account, desktop), undefined);
+  assert.equal(credentialLabel(account, desktop), '令牌失效后重新授权');
   assert.equal(credentialLabel({ ...account, provider: 'codex' }, desktop), '桌面可尝试续期');
   assert.equal(credentialLabel(account, { state: 'missing' }), '未配置认证');
   assert.equal(credentialLabel({ ...account, provider: 'codex' }, { owner: 'device', device_refresh_bound: false }), '续期归属未确认');
   assert.equal(credentialLabel({ ...account, provider: 'codex' }, { owner: 'transfer_pending' }), '续期移交待确认');
 });
 
-test('desktop-only platforms never acquire device handoff or unsupported renewal badges', () => {
-  const desktopOnly = providers.filter(provider => !supportsDevice(provider));
-  assert.equal(desktopOnly.length, 11);
-  for (const provider of desktopOnly) {
+test('deployment and device renewal are independent capabilities', () => {
+  assert.equal(providers.filter(supportsDevice).length, 21);
+  assert.equal(providers.filter(canRenew).length, 8);
+  assert.equal(providers.filter(accessOnlyProvider).length, 6);
+  for (const provider of providers) {
     const account: Account = { id: provider, provider, account_name: '', remark: '', enabled: true };
-    for (const status of [undefined, { owner: 'desktop' as const, has_refresh_token: true },
-      { owner: 'desktop' as const, has_refresh_token: false }, { owner: 'device' as const, device_refresh_bound: true },
-      { owner: 'transfer_pending' as const }, { owner: 'reclaim_pending' as const }, { owner: 'device_removed' as const }]) {
-      assert.equal(credentialLabel(account, status), undefined, provider);
-    }
-    assert.equal(credentialLabel(account, { state: 'missing' }), '未配置认证', provider);
-    assert.equal(credentialLabel(account, { state: 'unavailable' }), '认证状态不可读', provider);
+    if (canRenew(provider)) assert.equal(credentialLabel(account, {owner:'device',device_refresh_bound:true}), '设备续期');
+    if (accessOnlyProvider(provider)) assert.match(credentialLabel(account, {owner:'desktop'})!, /重新授权/);
+    assert.equal(credentialLabel(account, { state: 'missing' }), '未配置认证');
+    assert.equal(credentialLabel(account, { state: 'unavailable' }), '认证状态不可读');
   }
 });
 

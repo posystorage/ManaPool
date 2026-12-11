@@ -103,11 +103,18 @@ export class SyncDevice {
 
   async activate(id: string, base: number, candidate: number, account: number, auth: number,
                  matchesRuntime: (stored: any) => boolean, progress: SyncProgress) {
-    return this.committed({ op: 'candidate.activate', id, revision: base, candidate_revision: candidate,
+    return this.committed({ op: 'candidate.activate', id, device_id: this.deviceId, revision: base, candidate_revision: candidate,
       deferred: true, account_revision: account, auth_revision: auth }, base + 1, progress, async () => {
       const stored = await this.read({ op: 'record.get', id, kind: 'bundle' });
       return stored.revision === base + 1 && matchesRuntime(stored.value);
     }, true);
+  }
+
+  async putSnapshot(id: string, account: number, bundle: number, value: import('./delivery.ts').QuotaSnapshot, progress: SyncProgress) {
+    const op = {op:'snapshot.put', id, device_id:this.deviceId, account_revision:account, bundle_revision:bundle, value};
+    if (!this.deviceId || new TextEncoder().encode(JSON.stringify(op)).length > this.maxMessage) throw Error('设备标识缺失或快照过大');
+    const reply = await this.retry(op, progress);
+    if (reply?.source !== 'desktop_snapshot' || reply.queried_at !== value.queried_at) throw Error('未确认设备保存了本次快照');
   }
 
   async display(base: number, value: DisplaySettings, progress: SyncProgress) {

@@ -1,5 +1,9 @@
 export type CredentialOwner = 'desktop' | 'device' | 'transfer_pending' | 'reclaim_pending' | 'device_removed';
 export type CredentialStatus = {
+  approval_version?: string;
+  device_hosts?: string[];
+  delivery_error?: string;
+  access_error?: string;
   owner?: CredentialOwner;
   device_id?: string;
   device_refresh_bound?: boolean;
@@ -19,6 +23,12 @@ export function credentialStatus(value: unknown): CredentialStatus {
   if (!value || typeof value !== 'object') return { state: 'unavailable' };
   const data = value as Record<string, unknown>;
   const result: CredentialStatus = {};
+  if (typeof data.approval_version === 'string' && /^(absent|[a-f0-9]{64})$/.test(data.approval_version)) result.approval_version = data.approval_version;
+  if (Array.isArray(data.device_hosts) && data.device_hosts.length <= 8 &&
+      data.device_hosts.every(host => typeof host === 'string' && /^[a-z0-9.-]{1,253}$/.test(host))) result.device_hosts = [...data.device_hosts];
+  for (const field of ['delivery_error', 'access_error'] as const) {
+    if (typeof data[field] === 'string') result[field] = /^[A-Z_]{1,64}$/.test(data[field]) ? data[field] : 'CREDENTIAL_SCHEMA';
+  }
   if (data.owner === 'desktop' || data.owner === 'device' || data.owner === 'transfer_pending' ||
       data.owner === 'reclaim_pending' || data.owner === 'device_removed') result.owner = data.owner;
   if (data.state === 'missing' || data.state === 'unavailable') result.state = data.state;
@@ -95,7 +105,7 @@ export async function confirmDeviceRemoval(
     mayHoldRefresh ? '设备上的续期凭据将被删除。历史备份可能已经失效，之后可能需要重新授权。' :
     '设备账号、凭据和配置将被删除，桌面账号会保留。';
   const label = reclaim ? '确认取回并移除' : mayHoldRefresh ? '确认不取回并移除' : '确认从设备移除';
-  if (await confirm('确认从设备移除？', reason, [cancel, { choice: 'continue', label, danger: true }]) !== 'continue') return null;
+  if (await confirm('确认从设备移除？', reason + ' 此设备将取消勾选该账号，以后需要手动重新勾选才能再次下发。', [cancel, { choice: 'continue', label, danger: true }]) !== 'continue') return null;
   return { reclaim };
 }
 

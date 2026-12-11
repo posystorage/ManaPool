@@ -17,8 +17,9 @@ try {
   await server.listen();
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
   browser = await chromium.launch({ channel: process.env.AQM_BROWSER ?? 'msedge', headless: true });
-  for (const mode of ['schema', 'storage', 'timeout', 'identity', 'ota']) {
+  for (const mode of ['schema', 'storage', 'timeout', 'identity', 'ota', 'display-only']) {
     for (const direction of ['push', 'pull']) {
+      if (mode === 'display-only' && direction === 'pull') continue;
       const context = await browser.newContext();
       try {
         const page = await context.newPage();
@@ -39,6 +40,7 @@ try {
           const ops = [], reports = [], previews = [], merges = [];
           let target = 'fixture';
           window.__TAURI_INTERNALS__ = { invoke: async (command, values) => {
+            if (mode === 'display-only' && command !== 'device_request') throw Error('unexpected credential change');
             if (command === 'credential_transfer') return { owner: 'desktop', revision: 1, changed: false };
             if (command === 'credential_status') return { owner: 'desktop' };
             if (command !== 'device_request') throw Error('unexpected command');
@@ -61,7 +63,11 @@ try {
               case 'record.get': result = { revision: 1, value: runtimeValue(fixture.find(s => s.metadata.id === req.id).bundle) }; break;
               case 'cards.get': result = { revision: 1, value: cards }; break;
               case 'query.result': result = { ok: true, queried_at: 2000, data: { metrics: [] } }; break;
+              case 'display.put':
+                if (mode !== 'display-only' || req.value.home_left !== 'one' || req.value.home_right !== 'two') throw Error('wrong arrangement');
+                result = {revision:1}; break;
               case 'display.get':
+                if (mode === 'display-only') return {ok:true, result:{revision:0,value:{order:[],home_left:null,home_right:null}}};
                 if (mode === 'identity') { target = 'changed'; throw Error('DEVICE_ID_MISMATCH'); }
                 if (mode === 'ota') { window.dispatchEvent(new CustomEvent('aqm-ota-active', { detail: true })); throw Error('STORAGE_READ_FAILED'); }
                 if (mode === 'timeout') throw Error('DEVICE_TIMEOUT');
@@ -89,10 +95,14 @@ try {
             document.dispatchEvent(new CustomEvent('aqm-route-changed', { detail: { page: 'devices', tab: 'home' } }));
           });
           let error;
-          try { await (direction === 'push' ? sync.pushAll() : sync.pullAll()); } catch (e) { error = String(e); }
+          try { await (mode === 'display-only' ? sync.applyHome() : direction === 'push' ? sync.pushAll() : sync.pullAll()); } catch (e) { error = String(e); }
           return { ops, reports, previews, error, merges, metadata };
         }, { mode, direction });
-        if (mode === 'schema' || mode === 'storage') {
+        if (mode === 'display-only') {
+          assert.deepEqual(result.ops.filter(op => op.endsWith('.put')),['display.put']);
+          assert.deepEqual(result.reports[0].items.map(item=>item.id),['__display__']);
+          assert.equal(result.reports[0].items[0].status,'success');
+        } else if (mode === 'schema' || mode === 'storage') {
           const preview = result.previews.find(p => p.direction === direction && p.ready);
           assert.match(preview?.summary ?? '', /主页安排：读取失败/);
           const items = result.reports[0].items;

@@ -8,12 +8,12 @@ import {
   legacyAntigravityTemplateMode,
   builtins,
   providers,
-  supportsDevice,
   validateLayout,
   type Layout,
   type Provider,
   type Template,
 } from "./model.ts";
+import { defaultDeployment, type Delivery } from "./model/providers.ts";
 import { deviceDefaultLayout, isSupersededDeviceDefault } from "./device-card-defaults.ts";
 import type { LayoutMode } from "./device-layouts.ts";
 export type Account = {
@@ -38,6 +38,7 @@ export type Metric = {
   status?: string;
 };
 export type Draft = {
+  delivery?: Delivery;
   layout: Layout;
   cardLayouts?: Partial<Record<LayoutMode, Layout>>;
   script: string;
@@ -51,7 +52,7 @@ export type Draft = {
   updated?: string;
   queriedAt?: number;
   lastRealQueriedAt?: number;
-  source?: "desktop_live" | "replay" | "device";
+  source?: "desktop_live" | "replay" | "device" | "desktop_snapshot";
   queryState?: "idle" | "loading" | "success" | "error";
   error?: string;
   autoLayout?: boolean;
@@ -61,7 +62,7 @@ export type Draft = {
 };
 export function querySuccessDraft(draft: Draft, detail: { metrics?: Metric[]; data?: any; queriedAt?: number; source?: Draft['source'] }): Draft {
   const previous = latestRealQuotaTime(draft);
-  const current = detail.source === 'desktop_live' || detail.source === 'device' ? quotaTimeMillis(detail.queriedAt) : undefined;
+  const current = detail.source === 'desktop_live' || detail.source === 'device' || detail.source === 'desktop_snapshot' ? quotaTimeMillis(detail.queriedAt) : undefined;
   // The values, source and timestamp form one sample. Never advance them independently.
   if (detail.source === "replay" || (previous !== undefined && (current === undefined || current < previous))) {
     return draft;
@@ -78,14 +79,21 @@ function quotaTimeMillis(value: number | undefined): number | undefined {
 export function latestRealQuotaTime(draft: Draft | undefined): number | undefined {
   if (!draft) return undefined;
   const saved = typeof draft.lastRealQueriedAt === 'number' && Number.isFinite(draft.lastRealQueriedAt) && draft.lastRealQueriedAt > 0 ? draft.lastRealQueriedAt : undefined;
-  const current = draft.source === 'desktop_live' || draft.source === 'device' ? quotaTimeMillis(draft.queriedAt) : undefined;
+  const current = draft.source === 'desktop_live' || draft.source === 'device' || draft.source === 'desktop_snapshot' ? quotaTimeMillis(draft.queriedAt) : undefined;
   return saved === undefined ? current : current === undefined ? saved : Math.max(saved, current);
 }
 const shippedScriptHashes: Partial<Record<Provider, string[]>> = {
-  codebuddy: ["3e24fcde98c98f8dc0a02952075712a098376550cf7c51616f23773751dc7c06"],
-  "codebuddy-cn": ["3e24fcde98c98f8dc0a02952075712a098376550cf7c51616f23773751dc7c06"],
-  workbuddy: ["3e24fcde98c98f8dc0a02952075712a098376550cf7c51616f23773751dc7c06"],
-  zcode: ["a68fdf58b32a34fd469d0b247993c8b0b9b961b9741c9090eb64362d1eb61f12"],
+  codebuddy: ["86d7bbca9dc677279a139c16cd69d2adfaa7ed362f8052818c49d5f2253ef200", "3e24fcde98c98f8dc0a02952075712a098376550cf7c51616f23773751dc7c06"],
+  "codebuddy-cn": ["86d7bbca9dc677279a139c16cd69d2adfaa7ed362f8052818c49d5f2253ef200", "3e24fcde98c98f8dc0a02952075712a098376550cf7c51616f23773751dc7c06"],
+  workbuddy: ["86d7bbca9dc677279a139c16cd69d2adfaa7ed362f8052818c49d5f2253ef200", "3e24fcde98c98f8dc0a02952075712a098376550cf7c51616f23773751dc7c06"],
+  kiro: ["51eb05207028de4b2378ac711d9c2334d002c2834478cac112d198d4a01e0b76"],
+  copilot: ["9ded7b45d493b77e0981805aefa5e6151b789a2f96c4e4c02306bb02035c834c"],
+  grok: ["76a8fc9ff5b30cfa4300ce8b94edd4d11783bcb0cd0e558a410320167788c21b"],
+  "trae": ["9e85e4c19c7d8a64010c19ebc896e86fdd6f9a3342291d2155d5585c226f51c7"],
+  "trae-cn": ["9e85e4c19c7d8a64010c19ebc896e86fdd6f9a3342291d2155d5585c226f51c7"],
+  "trae-solo": ["9e85e4c19c7d8a64010c19ebc896e86fdd6f9a3342291d2155d5585c226f51c7"],
+  "trae-solo-cn": ["9e85e4c19c7d8a64010c19ebc896e86fdd6f9a3342291d2155d5585c226f51c7"],
+  zcode: ["46406c16c2008b5b41d090efd48a5bcfc4e4e2c57c887530a6263ddb4fd35e33", "a68fdf58b32a34fd469d0b247993c8b0b9b961b9741c9090eb64362d1eb61f12"],
   deepseek: [
     "a13b5ed99333ad68354d45a4640ea4459024ec1c0df7d5592251c6526b600727",
     "e1ac81d60e2e3e1e3aa9d9065b342f253b89ff5d60d6e76fb65435bc758bf04e",
@@ -143,7 +151,7 @@ export const newAccount = (provider: Provider): Account => ({
   account_name: "",
   remark: "",
   enabled: true,
-  deploy_enabled: supportsDevice(provider),
+  deploy_enabled: defaultDeployment(provider),
 });
 export function loadLocal<T>(key: string, fallback: T): T {
   try {
@@ -176,6 +184,7 @@ export function accountDraft(
       autoLayout: true,
     },
   );
+  if (typeof draft.script !== "string") draft.script = script;
   if (!draft.cardLayouts) {
     draft.cardLayouts = {};
     draft.layout = deviceDefaultLayout(account.provider, false);

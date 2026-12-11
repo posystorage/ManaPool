@@ -20,7 +20,7 @@ export type Overview = {
   details: OverviewMetric[];
   resetCredits?: { count: number; text: string; expiresAt?: string; expiresIn?: string };
   state: 'empty' | 'loading' | 'ready' | 'retained' | 'error' | 'unverified'; verified: boolean;
-  status?: string; error?: string; source?: string; updated?: string; templateName?: string; templateDirty?: boolean;
+  status?: string; note?: string; error?: string; source?: string; updated?: string; templateName?: string; templateDirty?: boolean;
 };
 
 export function brandName(provider = ''): string {
@@ -122,6 +122,7 @@ export function metricLabel(provider: string, m: MetricSummary): string {
   if (m.tag === 'reset_credits.available_count') return '重置卡';
   if (m.tag === 'reset_credits.next_expires_at') return '最近到期';
   const balance = /^balance\.([^.]+)\.(total_balance|granted_balance|topped_up_balance|limit|used|quota_remaining)$/.exec(m.tag);
+  if (provider === 'deepseek' && balance?.[2] === 'total_balance') return '总可用余额';
   if (provider === 'kimi-api' && balance && m.label?.trim()) return m.label.trim();
   if (balance) return ({ total_balance: '可用余额', granted_balance: '赠送余额', topped_up_balance: '充值余额', limit: '总额度', used: '已用金额', quota_remaining: '密钥剩余额度' } as Record<string,string>)[balance[2]];
   const period = periodLabel(m);
@@ -196,13 +197,17 @@ export function buildOverview(input: OverviewInput): Overview {
   }
   const primary = selected[0] ? present(account.provider, selected[0], now, balance) : undefined;
   const hasData = !!primary || !!resetCredits;
-  const failed = context?.queryState === 'error' || !!context?.error || !!context?.status && !['ok', 'success', 'ready', 'metrics_truncated'].includes(context.status.toLowerCase());
+  // The original organization script used the reporting period as its success status.
+  const organizationUsage = account.provider === 'openai-usage' && metrics.some(m => m.tag.startsWith('cost.') || m.tag.startsWith('completions.'));
+  const status = organizationUsage && context?.status === 'UTC 本月，含今日未完成数据' ? 'ok' : context?.status;
+  const note = organizationUsage ? '按 UTC 统计本月费用和用量，今日数据尚未结算。' : undefined;
+  const failed = context?.queryState === 'error' || !!context?.error || !!status && !['ok', 'success', 'ready', 'metrics_truncated'].includes(status.toLowerCase());
   const verified = context?.queryState === 'success' && ['desktop_live', 'device'].includes(context.source ?? '') && !context.templateDirty && !failed;
   const state: Overview['state'] = context?.queryState === 'loading' ? 'loading' : failed ? hasData ? 'retained' : 'error' : !hasData ? 'empty' : verified ? 'ready' : 'unverified';
   const updated = formatLocalDate(context?.queriedAt ?? context?.updated) ?? context?.updated;
   return { brand: brandName(account.provider), plan: planTag(account.provider, context?.subscription?.plan), primary,
     auxiliary: (account.provider === 'antigravity' ? selected.slice(1) : selected.slice(1, resetCredits ? 3 : 4)).map(m => present(account.provider, m, now, balance)),
     details: metrics.map(m => present(account.provider, m, now, balance)), resetCredits,
-    state, verified, status: context?.status, error: context?.error, source: context?.source, updated,
+    state, verified, status, note, error: context?.error, source: context?.source, updated,
     templateName: input.templateName ?? context?.templateName, templateDirty: context?.templateDirty };
 }

@@ -2,8 +2,8 @@ import { isWideLayout, type Layout } from "../card-layout.ts";
 import { antigravityCardVariant, antigravityStackCard } from "./antigravity-layouts.ts";
 import { balanceLayout, multiWindowLayout, windowsLayout } from "./compact-layouts.ts";
 import { balanceMetrics, mainMetrics, windowName, type MetricSummary } from "./metrics.ts";
-import { hasSubscriptionWindows, isBalanceProvider, providers, supportsDevice, type Provider } from "./providers.ts";
-import { codexQuotaCard, largeNarrow, largeWide, openaiBalanceTemplate, recommendedCard } from "./recommended-cards.ts";
+import { hasSubscriptionWindows, isBalanceProvider, providers, extendedProvider, type Provider } from "./providers.ts";
+import { codexQuotaCard, largeNarrow, largeWide, recommendedCard } from "./recommended-cards.ts";
 
 export type Template = {
   id: string;
@@ -14,7 +14,6 @@ export type Template = {
 
 const sampleMetrics: Partial<Record<Provider, MetricSummary[]>> = {
   "openai-usage": [
-    { tag: "balance.available", label: "API 余额", value: 80, unit: "USD" },
     { tag: "cost.USD", label: "本月费用 USD", value: 12.5, unit: "USD" },
     { tag: "completions.input", label: "Completions 输入", value: 120000, unit: "tokens" },
     { tag: "completions.output", label: "Completions 输出", value: 24000, unit: "tokens" },
@@ -142,14 +141,11 @@ export const builtins: Template[] = providers.flatMap((provider) => [
     layout: largeNarrow(
       isBalanceProvider(provider)
         ? balanceLayout(sampleMetrics[provider]!, false, true)
-        : provider === "openai-usage" || !supportsDevice(provider) || hasSubscriptionWindows(provider) ? multiWindowLayout(provider, sampleMetrics[provider]!, false, true)
+        : provider === "openai-usage" || extendedProvider(provider) || hasSubscriptionWindows(provider) ? multiWindowLayout(provider, sampleMetrics[provider]!, false, true)
         : windowsLayout(provider, sampleMetrics[provider]!, false, true),
     ),
   },
-  ...(provider === "openai-usage" ? [
-    { id: "builtin-openai-usage-balance", name: "OpenAI · 仅余额", provider, layout: openaiBalanceTemplate(false) },
-    { id: "builtin-openai-usage-balance-usage", name: "OpenAI · 余额与用量（Completions）", provider, layout: openaiBalanceTemplate(true) },
-  ] : provider === "codex"
+  ...(provider === "codex"
     ? [
         {
           id: "builtin-codex-columns",
@@ -203,7 +199,7 @@ export function materializeTemplate(
   const detail = builtin.id.endsWith("-detail");
   if (wide) return largeWide(source, metrics, builtin.id.endsWith("-wide-column"));
   if (builtin.id === `builtin-${source}-narrow`) return recommendedCard(source, metrics);
-  if (source === "openai-usage" || !supportsDevice(source) || hasSubscriptionWindows(source)) return largeNarrow(multiWindowLayout(source, mainMetrics(metrics, source), false, detail));
+  if (source === "openai-usage" || extendedProvider(source) || hasSubscriptionWindows(source)) return largeNarrow(multiWindowLayout(source, mainMetrics(metrics, source), false, detail));
   return largeNarrow(isBalanceProvider(source) || balanceMetrics(metrics)
     ? balanceLayout(metrics, false, detail)
     : windowsLayout(source, metrics, false, detail));

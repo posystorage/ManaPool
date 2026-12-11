@@ -1,12 +1,33 @@
 import type { Account } from "./accounts";
-import { providers, type Provider } from "./model";
-import { brandName } from "./overview";
+import { isWideLayout, materializeTemplate, providers, type Layout, type MetricSummary, type Provider } from "./model";
+import { brandName, periodSeconds } from "./overview";
 import { textElement } from "./dom";
+import { aliases } from "../../shared/render/device-card-defaults.json" with { type: "json" };
 
-export type TemplateInfo = { id: string; name: string; width: number; height: number; provider: Provider };
+export type TemplateInfo = { id: string; name: string; width: number; height: number; provider: Provider; layout: Layout };
+
+type Alias = { preferred: string[]; period?: number; prefix?: string; suffix?: string };
+
+function bindsMetric(info: TemplateInfo, metrics: MetricSummary[]) {
+  const layout = materializeTemplate(info, metrics, info.provider);
+  return layout.widgets.some(widget => {
+    const tag = widget.metric_tag;
+    if (!tag || !widget.binding || widget.visible === false) return false;
+    if (widget.visible_when_positive && !metrics.some(m => m.tag === widget.visible_when_positive && Number(m.value) > 0)) return false;
+    const alias: Alias | undefined = Object.hasOwn(aliases, tag) ? aliases[tag as keyof typeof aliases] : undefined;
+    return metrics.some(metric => {
+      if (metric.value == null || metric.status === "unavailable" || metric.status === "error") return false;
+      if (tag === metric.tag) return true;
+      if (!alias || (alias.period && periodSeconds(metric) !== alias.period)) return false;
+      return alias.preferred.includes(metric.tag) || (!!alias.prefix && metric.tag.startsWith(alias.prefix) && metric.tag.endsWith(alias.suffix ?? ""));
+    });
+  });
+}
 
 export function mountTemplateLibrary(root: HTMLElement, h: {
   accounts: () => Account[];
+  current: () => Account;
+  metrics: () => MetricSummary[];
   templates: () => TemplateInfo[];
   applyTemplate: (id: string, account: string, force: boolean) => void;
   templatePreview?: (id: string, canvas: HTMLCanvasElement) => Promise<void>;
@@ -15,7 +36,16 @@ export function mountTemplateLibrary(root: HTMLElement, h: {
 }) {
   const el = (selector: string) => root.querySelector<HTMLElement>(selector)!;
   let templateSignature = "";
-  let templateProvider: Provider | "" = "";
+  let templateProvider: Provider | "" | "current" = "current";
+  const search = root.querySelector<HTMLInputElement>("#template-search")!;
+  const direction = root.querySelector<HTMLSelectElement>("#template-direction")!;
+  const bindable = root.querySelector<HTMLInputElement>("#template-bindable")!;
+  search.oninput = () => {
+    if (search.value.trim()) { templateProvider = ""; bindable.checked = false; }
+    updateTemplates();
+  };
+  direction.onchange = updateTemplates;
+  bindable.onchange = () => { if (bindable.checked) templateProvider = "current"; updateTemplates(); };
   let templateObserver: IntersectionObserver | undefined;
   function chooseTemplateAccount(info: TemplateInfo) {
     const chooser = document.createElement("dialog");
@@ -35,7 +65,7 @@ export function mountTemplateLibrary(root: HTMLElement, h: {
     result.hidden = true;
     const apply = document.createElement("button");
     apply.className = "primary";
-    let selected = matching[0];
+    let selected = matching.find(a => a.id === h.current().id) ?? matching[0];
     const updateChoice = () => {
       const force = !!selected && selected.provider !== info.provider;
       warning.hidden = !force;
@@ -80,7 +110,13 @@ export function mountTemplateLibrary(root: HTMLElement, h: {
   function updateTemplates() {
     if (!h.visible()) return;
     const library = h.templates();
-    const signature = JSON.stringify([templateProvider, library]);
+    const current = h.accounts().find(a => a.id === h.current().id);
+    const metrics = current ? h.metrics() : [];
+    const query = search.value.trim().toLocaleLowerCase();
+    if (!current && templateProvider === "current") templateProvider = "";
+    bindable.disabled = !metrics.length;
+    if (bindable.disabled) bindable.checked = false;
+    const signature = JSON.stringify([templateProvider, query, direction.value, bindable.checked, current?.id, metrics, library]);
     if (signature === templateSignature) return;
     templateSignature = signature;
     const filters = el("#template-providers"), listing = el("#studio-templates");
@@ -103,23 +139,36 @@ export function mountTemplateLibrary(root: HTMLElement, h: {
         renderPreview(entry.target as HTMLElement);
       }
     }, { rootMargin: "160px" });
-    for (const p of ["", ...providers] as const) {
+    for (const p of ["current", "", ...providers] as const) {
+      if (p === "current" && !current) continue;
       const button = document.createElement("button");
-      button.textContent = p ? brandName(p) : "全部";
+      button.textContent = p === "current" ? "适用当前账号" : p ? brandName(p) : "全部";
       button.setAttribute("aria-pressed", String(templateProvider === p));
       button.dataset.templateProvider = p;
       button.onclick = () => {
         templateProvider = p;
+        if (p !== "current") bindable.checked = false;
+        search.value = "";
         updateTemplates();
         filters.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
       };
       filters.append(button);
     }
-    for (const info of library.filter((t) => !templateProvider || t.provider === templateProvider)) {
+    const provider = templateProvider === "current" ? current?.provider : templateProvider;
+    const matching = library.filter(t => (!provider || t.provider === provider)
+      && (!query || [t.name, t.provider, brandName(t.provider)].join(" ").toLocaleLowerCase().includes(query))
+      && (!direction.value || isWideLayout(t.layout) === (direction.value === "stack"))
+      && (!bindable.checked || bindsMetric(t, metrics)));
+    const context = templateProvider === "current" && current ? `${brandName(current.provider)} · ${current.remark || current.account_name} · ` : "";
+    el("#template-result").textContent = `${context}${matching.length} 个模板${!matching.length ? "，请更改筛选条件" : ""}${current && !metrics.length ? " · 查询额度后可按指标筛选" : ""}`;
+    for (const info of matching) {
       const card = document.createElement("article");
       card.className = "template-card";
       card.dataset.template = info.id;
-      card.append(textElement("h2", info.name), textElement("small", `${info.width > info.height ? "上下布局" : "左右布局"} · ${info.width} × ${info.height}`));
+      card.append(textElement("h2", info.name), textElement("small", `${isWideLayout(info.layout) ? "上下布局" : "左右布局"} · ${info.width} × ${info.height} · 示例数据`));
+      if (info.provider === "openai-usage" && info.layout.widgets.some(w => w.metric_tag === "balance.available")) {
+        card.append(textElement("p", "组织查询不提供账户余额，该字段将显示未获取。建议改用本月费用与用量模板。"));
+      }
       const frame = document.createElement("div");
       frame.className = "template-preview";
       frame.dataset.template = info.id;

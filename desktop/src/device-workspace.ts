@@ -37,46 +37,53 @@ export function renderDeviceWorkspace() {
             </div>
           </div>
           <div id="device-connection-summary" class="studio-field"></div>
-          <div class="toolbar device-account-refresh">
-            <label>设备查询目标<select id="device-query-account" aria-describedby="device-refresh-target" disabled><option value="">请先连接设备</option></select></label>
-            <button id="refresh" aria-describedby="device-refresh-target" disabled>在设备上查询此账号额度</button>
-            <small id="device-refresh-target">未选择账号</small>
-            <button type="button" id="device-query-retry" hidden>重新读取设备账号</button>
-            <button type="button" id="device-query-sync" hidden>前往配置同步</button>
-          </div>
-          <p id="device-query-status" class="device-arrangement-note" role="status" aria-live="polite"></p>
         </section>
         <div data-wifi-mount></div>
       </div>
       <div class="device-workspace-panel" data-device-panel="home" hidden>
-        <section class="studio-box">
-          <h2>主页卡片安排</h2>
-          <div class="studio-home">
-            <label>左侧卡片<select id="home-left"></select></label>
-            <label>右侧卡片<select id="home-right"></select></label>
-          </div>
-          <h3>账号显示顺序</h3>
-          <div id="device-account-order"></div>
-          <p class="device-arrangement-note">此处的更改会保存在上位机。点击「下发」后，主页位置和账号顺序才会在设备上生效。</p>
-        </section>
-        <section class="studio-box">
-          <h2>配置同步</h2>
-          <div class="toolbar">
-            <button type="button" data-sync="push" class="primary" aria-describedby="device-sync-target" disabled>下发</button>
-            <button type="button" data-sync="pull" aria-describedby="device-sync-target" disabled>读取</button>
-          </div>
-          <details id="device-sync-checks">
-            <summary>同步预检</summary>
+        <section class="studio-box device-sync-section">
+          <h2>设备账号与同步</h2>
+          <div class="toolbar device-sync-actions">
             <p id="device-sync-target" class="device-arrangement-note">请先连接目标设备。</p>
+            <button type="button" data-sync-connect>去连接设备</button>
+            <button type="button" data-sync="push" class="primary" aria-describedby="device-sync-target" disabled>下发已选账号</button>
+            <button type="button" data-sync="pull" aria-describedby="device-sync-target" disabled>从设备读取</button>
+          </div>
+          <details id="device-sync-checks" open>
+            <summary>同步预检</summary>
             <div id="device-sync-preview">
               <section data-preview="push"><h3>下发预检</h3><p role="status"></p><details hidden><summary>查看逐项范围</summary><ul></ul></details></section>
               <section data-preview="pull"><h3>读取预检</h3><p role="status"></p><details hidden><summary>查看逐项范围</summary><ul></ul></details></section>
             </div>
             <button type="button" data-sync-preview-retry>重新检查</button>
-            <button type="button" data-sync-connect>去连接设备</button>
             <button id="show-sync-history" hidden>查看同步详情</button>
           </details>
           <div id="device-sync-result" aria-live="polite"></div>
+        </section>
+        <section class="studio-box">
+          <h2>设备账号查询</h2>
+          <div class="toolbar device-account-refresh">
+            <label>设备查询目标<select id="device-query-account" aria-describedby="device-refresh-target" disabled><option value="">请先连接设备</option></select></label>
+            <button id="refresh" aria-describedby="device-refresh-target" disabled>在设备上查询此账号额度</button>
+            <small id="device-refresh-target">未选择账号</small>
+            <button type="button" id="device-query-retry" hidden>重新读取设备账号</button>
+            <button type="button" id="device-query-sync" hidden>查看下发范围</button>
+          </div>
+          <p id="device-query-status" class="device-arrangement-note" role="status" aria-live="polite"></p>
+        </section>
+        <section class="studio-box">
+          <div class="studio-between">
+            <h2>主页布局</h2>
+            <button id="apply-home" aria-describedby="home-help" type="button" disabled>应用主页安排</button>
+          </div>
+          <p id="home-help" class="device-arrangement-note">仅更新设备上已有账号的位置与顺序，不下发账号、凭据或脚本。</p>
+          <div class="studio-home">
+            <label><span id="home-left-label">第 1 个位置</span><select id="home-left"></select></label>
+            <label><span id="home-right-label">第 2 个位置</span><select id="home-right"></select></label>
+          </div>
+          <h3>账号显示顺序</h3>
+          <div id="device-account-order"></div>
+          <p class="device-arrangement-note">更改自动保存在本机。点击「应用主页安排」后在设备上生效。</p>
         </section>
       </div>
       <div class="device-workspace-panel" data-device-panel="maintenance" hidden>

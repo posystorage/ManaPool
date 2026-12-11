@@ -1,14 +1,12 @@
 import type { Account } from './accounts.ts';
 import type { CredentialStatus } from './credential-ownership.ts';
 import { loginKind } from './platforms.ts';
-import { supportsDevice } from './model/providers.ts';
+import { accessOnlyProvider } from './model/providers.ts';
 
 export function credentialLabel(account: Account, status?: CredentialStatus): string | undefined {
   if (status?.state === 'missing') return '未配置认证';
   if (status?.state === 'unavailable') return '认证状态不可读';
-  // Desktop-only providers do not participate in device credential handoff.
-  // Credential fields alone cannot establish their provider-specific renewal capability.
-  if (!supportsDevice(account.provider)) return undefined;
+  if (accessOnlyProvider(account.provider)) return "令牌失效后重新授权";
   if (loginKind(account.provider) === 'key') return 'API Key 无需续期';
   if (!status) return '续期状态读取中';
   switch (status.owner) {

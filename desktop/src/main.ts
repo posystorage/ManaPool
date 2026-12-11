@@ -1,3 +1,5 @@
+import { canRenew, defaultDeployment, deliveryFor } from "./model/providers";
+import { effectiveAccount, exclusionKey } from "./delivery";
 import { snapshotForDevice, draftFromDevice } from "./account-workspace";
 import "./style.css";
 import { mountFirmwareUpdate, firmwareUpdateActive } from "./firmware-update";
@@ -54,8 +56,8 @@ import { brandName } from "./overview";
 import { inspectCredentials, safeAuthError } from "./auth";
 import { scripts, defaultHosts } from "./provider-runtime";
 import { antigravityHosts, queryError } from "./provider-config";
-import { loginKind } from './platforms';
-import { resolveAccountService } from './account-service';
+import { loginKind, credentialHosts } from './platforms';
+import { resolveAccountService, servicePolicy } from './account-service';
 import { profileFieldEqual, type ProfileEdit } from './account-profile';
 import {
   CredentialBackupPoll, canReclaim, confirmDeviceRemoval, confirmLocalRemoval, reclaimUnavailableReason,
@@ -87,7 +89,7 @@ let quotaContext: {
   status?: string;
   updated?: string;
   queriedAt?: number;
-  source?: "desktop_live" | "replay" | "device";
+  source?: "desktop_live" | "replay" | "device" | "desktop_snapshot";
   queryState?: "idle" | "loading" | "success" | "error";
   error?: string;
 } = {};
@@ -114,7 +116,7 @@ const credentialBackups = new CredentialBackupPoll({
     ? { path, deviceId: connectedDeviceId, generation: deviceConnection.generation }
     : null,
   paused: () => !libraryReady || busy || firmwareUpdateActive() || !!document.querySelector("dialog[open]"),
-  accounts: () => accounts.filter(a => supportsDevice(a.provider) && loginKind(a.provider) === "oauth").map(a => a.id),
+  accounts: () => accounts.filter(a => supportsDevice(a.provider) && canRenew(a.provider)).map(a => a.id),
   status: refreshAuth,
   sync: async (id, target) => {
     await invoke("credential_sync_backup", { account: id, path: target });
@@ -374,7 +376,12 @@ function pathChangedAccount(mode = cardEditor.mode) {
   renderProfileFields();
   const keyProvider = loginKind(provider()) === "key";
   $("#api-key-auth").hidden = !keyProvider;
-  $("#api-key-auth label").firstChild!.textContent = `${brandName(provider())} API Key`;
+  const policy = servicePolicy(provider());
+  $("#api-key-label").textContent = `${brandName(provider())} API Key`;
+  $("#api-base-url-field").hidden = !["optional", "required"].includes(policy.kind);
+  $("#api-base-url-label").textContent = policy.kind === "required" ? "HTTPS 服务地址（必填）" : "HTTPS 服务地址（可选）";
+  $("#api-region-field").hidden = policy.kind !== "official-choice";
+  $("#api-service-help").textContent = policy.description;
   $("#oauth-auth").hidden = keyProvider;
   $<HTMLInputElement>("#api-base-url").value =
     draft.baseUrl ||
@@ -383,6 +390,9 @@ function pathChangedAccount(mode = cardEditor.mode) {
       : draft.hosts?.split(",").length === 1
         ? "https://" + draft.hosts
         : "");
+  if (policy.kind === "official-choice") {
+    $<HTMLSelectElement>("#api-region").value = draft.baseUrl || ($<HTMLInputElement>("#api-base-url").value === "https://api.z.ai" ? "https://api.z.ai" : policy.defaultUrl!);
+  }
   updateDeviceRefreshButton();
   $<HTMLInputElement>("#api-key").value = "";
   $<HTMLTextAreaElement>("#credentials").value = "";
@@ -418,21 +428,30 @@ async function saveAccount(a: Account) {
   if (!accounts.some((x) => x.id === saved.id)) accounts.push(saved);
   persistAccounts();
 }
+function forDevice(a: Account) {
+  return effectiveAccount({...a, deploy_enabled:a.deploy_enabled ?? defaultDeployment(a.provider)}, connectedDeviceId);
+}
+function autoShareSnapshot(metadata: Account) {
+  if (!path || !connectedDeviceId || deliveryFor(metadata.provider, drafts[metadata.id]?.delivery) !== 'snapshot') return;
+  void syncOperations.refreshSnapshot(snapshotForDevice(forDevice(metadata), drafts));
+}
 async function syncAccount(target = currentAccount()) {
+  if (!forDevice(target).deploy_enabled) throw Error('请先勾选此账号，允许下发到这台设备');
+  if (deliveryFor(target.provider, drafts[target.id]?.delivery) === 'snapshot') throw Error('当前仅同步快照，请使用账号下发入口');
   if (!supportsDevice(target.provider)) throw Error('仅桌面，本轮未适配设备');
-  const destination = path;
-  if (!destination) throw Error("请先连接设备");
-  const hello = target.hide_name_on_device ? await request(destination, { op: "hello" }) : undefined;
+  const destination = path, deviceId = connectedDeviceId;
+  if (!destination || !deviceId) throw Error("请先连接设备");
+  const hello = target.hide_name_on_device ? await request(destination, { op: "hello" }, deviceId) : undefined;
   const value = deviceAccountValue(target, hello?.capabilities?.account_display_privacy === true);
-  const result = await request(destination, { op: "account.list" });
+  const result = await request(destination, { op: "account.list" }, deviceId);
   const old = result.accounts.find((a: any) => a.id === target.id);
-  if (path !== destination) throw Error("目标连接已改变，未执行");
+  if (path !== destination || deviceId !== connectedDeviceId) throw Error("目标连接已改变，未执行");
   const saved = await request(destination, {
     op: "account.put",
     id: target.id,
     revision: old?.revision ?? 0,
     value,
-  });
+  }, deviceId);
   return saved.revision as number;
 }
 $("#save-account").onclick = () =>
@@ -499,7 +518,7 @@ $("#remove-device-account").onclick = () =>
     }
     if (!Number.isSafeInteger(deviceAccount.revision) || deviceAccount.revision < 1)
       throw Error("无法确认设备账号修订，请重新连接");
-    const oauth = loginKind(target.provider) === "oauth";
+    const oauth = canRenew(target.provider);
     const [status, remote] = await Promise.all([
       refreshAuth(target.id),
       oauth ? request(connection.path, { op: "record.get", id: target.id, kind: "credentials" }).catch(() => undefined) : undefined,
@@ -524,35 +543,59 @@ $("#remove-device-account").onclick = () =>
     } finally {
       await refreshAuth(target.id);
     }
+    localStorage.setItem(exclusionKey(connection.deviceId, target.id), "1");
+    emitAppEvent("aqm-library");
+    emitAppEvent("aqm-config");
     emitAppEvent("aqm-device-accounts", {
       ids: list.accounts.filter((remote: Account) => remote.id !== target.id).map((remote: Account) => remote.id),
     });
     message(decision.reclaim ? "已取回续期凭据并移除设备账号，桌面负责续期" : "账号已从设备移除，本地卡片保留");
   });
+async function verifyAndReplace(target: Account, credentials: Record<string, unknown>, fromJson: boolean) {
+  if (!desktop || !target.id) throw Error("请先在桌面应用选择账号");
+  const policy = servicePolicy(target.provider);
+  const override = fromJson && typeof credentials.base_url === "string" && credentials.base_url.trim() ? "" :
+    policy.kind === "official-choice" ? $<HTMLSelectElement>("#api-region").value :
+    policy.kind === "managed" ? "" : $<HTMLInputElement>("#api-base-url").value;
+  const service = resolveAccountService(target.provider, override, credentials);
+  const hosts = credentialHosts(target.provider, service.credentials, service.hosts ?? defaultHosts(target.provider));
+  const previous = drafts[target.id]?.baseUrl;
+  if (service.baseUrl && previous && new URL(service.baseUrl).origin !== new URL(previous).origin &&
+      !window.confirm(`即将用本次提供的密钥验证 ${new URL(service.baseUrl).origin}。该地址与原服务不同，确认更换？`)) return false;
+  const query = {script: scripts[target.provider], credentials: {}, hosts, now: null, replay: null};
+  message("正在验证新认证，验证成功后才替换当前凭据…");
+  let result;
+  try {
+    result = await exclusiveQuery(() => invoke<any>("credential_import", {
+      account: target.id, credentials: service.credentials, query,
+    }));
+  } catch (error) {
+    if (String(error).includes("IMPORT_QUERY_FAILED")) throw Error("新认证未通过额度查询，原凭据和服务配置已保留");
+    throw Error(safeAuthError(error));
+  }
+  if (!result?.report?.ok || !result.report.data) throw Error("未收到新认证验证结果，请重新核对");
+  const draft = drafts[target.id];
+  if (!draft || !accounts.some(a => a.id === target.id)) return false;
+  drafts[target.id] = { ...draft, baseUrl: service.baseUrl, hosts: hosts.join(",") };
+  saveAccountDrafts(drafts);
+  if (account === target.id) {
+    workbench.setHostsInput(hosts.join(","));
+    if (policy.kind === "official-choice") $<HTMLSelectElement>("#api-region").value = service.baseUrl;
+    else $<HTMLInputElement>("#api-base-url").value = service.baseUrl;
+  }
+  publishQueryMetrics(target.id, result.report, "desktop_live", Math.floor(Date.now() / 1000));
+  emitAppEvent("aqm-auth-changed", { account: target.id });
+  emitAppEvent("aqm-config");
+  message("验证通过，已更新凭据和服务配置");
+  return true;
+}
 $("#import-api-key").onclick = () =>
   work(async () => {
     const input = $<HTMLInputElement>("#api-key");
-    if (!account) throw Error("请先选择账号");
-    if (!input.value.trim()) throw Error("请输入 API key");
-    const service = resolveAccountService(currentAccount().provider, $<HTMLInputElement>("#api-base-url").value, { api_key: input.value.trim() });
-    const baseUrl = service.baseUrl;
-    const hosts = service.hosts ?? defaultHosts(currentAccount().provider);
-    if (!desktop) throw Error("认证需要桌面应用的系统凭据库");
-    await invoke("credential_import", {
-      account,
-      credentials: service.credentials,
-    });
-    input.value = "";
-    void refreshAuth();
-    drafts[account] = {
-      ...drafts[account],
-      baseUrl,
-      hosts: hosts.join(','),
-    };
-    saveAccountDrafts(drafts);
-    message("API key 已保存，请验证当前账号");
-    workbench.setHostsInput(hosts.join(','));
-    emitAppEvent("aqm-config");
+    const target = currentAccount(), original = input.value;
+    if (!original.trim()) throw Error("请输入 API Key");
+    if (await verifyAndReplace(target, {api_key: original.trim()}, false) && account === target.id && input.value === original)
+      input.value = "";
   });
 let authValidationTimer: ReturnType<typeof setTimeout>;
 function inspectAuthInput() {
@@ -582,15 +625,8 @@ $("#import-auth-json").onclick = () => {
   void work(async () => {
     $<HTMLButtonElement>("#import-auth-json").disabled = true;
     try {
-      if (!desktop) throw Error("DESKTOP_REQUIRED");
-      await invoke("credential_import", {
-        account: target.id,
-        credentials: inspected.credentials,
-      });
-      const status = await invoke<any>("credential_status", {
-        account: target.id,
-      });
-      if (account !== target.id) return;
+      if (!await verifyAndReplace(target, inspected.credentials!, true) || account !== target.id) return;
+      const status = await refreshAuth(target.id);
       if (input.value === original) input.value = "";
       $("#auth-json-status").textContent =
         "已导入当前账号的系统凭据库 · " +
@@ -602,7 +638,7 @@ $("#import-auth-json").onclick = () => {
       void refreshAuth(target.id);
     } catch (error) {
       if (account === target.id) {
-        $("#auth-json-status").textContent = safeAuthError(error);
+        $("#auth-json-status").textContent = error instanceof Error ? error.message : safeAuthError(error);
         $("#auth-json-status").classList.add("error");
       }
     } finally {
@@ -629,6 +665,7 @@ document.addEventListener("aqm-metrics", event => {
   }
   drafts[id] = next;
   saveAccountDrafts(drafts);
+  if (next.source === 'desktop_live') autoShareSnapshot(metadata);
   if (event.detail.account !== account) return;
   metrics = event.detail.metrics ?? [];
   quotaContext = {
@@ -814,7 +851,7 @@ let deviceRefreshSequence = 0;
 let deviceQuerySelection = "";
 let deviceQueryGeneration = 0;
 let deviceQueryRead = 0;
-let deviceQueryRecords: { id: string; account_name?: string; remark?: string; provider?: string }[] | undefined;
+let deviceQueryRecords: { snapshot_only?: boolean; enabled?: boolean; id: string; account_name?: string; remark?: string; provider?: string }[] | undefined;
 let deviceQueryReadError = "";
 
 function resetDeviceQueryTargets() {
@@ -836,7 +873,11 @@ async function loadDeviceQueryTargets() {
     const result = await request(target, { op: "account.list" }, connectedDeviceId);
     if (path !== target || deviceConnection.generation !== generation || read !== deviceQueryRead || firmwareUpdateActive()) return;
     if (!Array.isArray(result?.accounts) || result.accounts.some((item: any) => !item || typeof item.id !== "string" || !item.id)) throw Error("ACCOUNT_LIST_SCHEMA");
+    const first = !deviceQueryRecords;
     deviceQueryRecords = result.accounts;
+    if (first) for (const a of accounts) {
+      if (deviceQueryRecords?.some(r => r.id === a.id && r.snapshot_only && r.provider === a.provider)) autoShareSnapshot(a);
+    }
     deviceQueryReadError = "";
     if (!deviceQuerySelection) deviceQuerySelection = deviceQueryRecords?.[0]?.id ?? "";
     updateDeviceRefreshButton();
@@ -861,7 +902,7 @@ function updateDeviceRefreshButton() {
   if (!path || !deviceQueryRecords) select.add(new Option(!path ? "请先连接设备" : deviceQueryReadError ? "读取设备账号失败" : "正在读取设备账号…", ""));
   else {
     if (!records.length && !localOnly.length) select.add(new Option("没有可查询的账号", ""));
-    for (const item of records) select.add(new Option(`${name(item)} · 设备已有`, item.id));
+    for (const item of records) select.add(new Option(`${name(item)} · ${item.snapshot_only ? '电脑快照' : '设备已有'}`, item.id));
     for (const item of localOnly) select.add(new Option(`${name(item)} · 尚未下发`, item.id));
   }
   if (!deviceQuerySelection && deviceQueryRecords) deviceQuerySelection = records[0]?.id ?? localOnly[0]?.id ?? "";
@@ -873,16 +914,25 @@ function updateDeviceRefreshButton() {
   select.value = deviceQuerySelection;
   const onDevice = remoteIds.has(deviceQuerySelection);
   const ota = firmwareUpdateActive();
+  const chosen = records.find(item => item.id === deviceQuerySelection);
+  const overview = records.find(item => item.id === account && (!item.provider || item.provider === provider()));
+  const overviewButton = $<HTMLButtonElement>("#overview-device-refresh");
+  overviewButton.disabled = !path || !queryRuntime || !overview || !!overview.snapshot_only || ota;
+  $("#overview-device-target").textContent = ota ? "固件升级期间暂停查询" : !path ? "连接设备后可在设备查询" :
+    !deviceQueryRecords ? deviceQueryReadError || "正在读取设备账号…" : !overview ? "此账号尚未下发到当前设备" :
+    overview.snapshot_only ? "设备仅显示电脑快照，请在电脑查询" : !queryRuntime ? "请升级设备固件" : "查询设备 " + connectedDeviceId;
+  if (deviceQuerySelection !== account || !overview) $("#overview-device-status").textContent = "";
   select.disabled = !path || !deviceQueryRecords || ota;
-  $<HTMLButtonElement>("#refresh").disabled = !path || !queryRuntime || !onDevice || ota;
+  $<HTMLButtonElement>("#refresh").disabled = !path || !queryRuntime || !onDevice || !!chosen?.snapshot_only || ota;
   $("#device-refresh-target").textContent = ota ? "固件升级期间无法查询" : !path ? "请先连接设备" : !deviceQueryRecords
     ? deviceQueryReadError || "正在读取设备账号…"
-    : !deviceQuerySelection ? "设备和桌面均无可查询账号" : !onDevice ? "此账号尚未下发到当前设备，请先同步配置" : !queryRuntime ? "此固件不支持设备查询" : "查询目标为所选设备账号";
+    : !deviceQuerySelection ? "设备和桌面均无可查询账号" : !onDevice ? "此账号尚未下发到当前设备，请先同步配置" : !queryRuntime ? "此固件不支持设备查询" : chosen?.snapshot_only ? "设备仅显示电脑快照，请在电脑查询" : "查询目标为所选设备账号";
   $("#device-query-sync").hidden = !path || !deviceQueryRecords || !deviceQuerySelection || onDevice || ota;
   $("#device-query-retry").hidden = !path || !deviceQueryReadError || ota;
 }
 function clearDeviceQueryStatus() {
   $("#device-query-status").textContent = "";
+  $("#overview-device-status").textContent = "";
   $("#device-query-status").classList.remove("error");
 }
 function showDeviceQueryStatus(text: string, error = false) {
@@ -891,6 +941,10 @@ function showDeviceQueryStatus(text: string, error = false) {
   const status = $("#device-query-status");
   status.textContent = `${connectedDeviceId} · ${label}：${text}`;
   status.classList.toggle("error", error);
+  if (account === deviceQuerySelection) {
+    $("#overview-device-status").textContent = text;
+    $("#overview-device-status").classList.toggle("error", error);
+  }
   message(text, error);
 }
 $<HTMLSelectElement>("#device-query-account").onchange = event => {
@@ -900,7 +954,20 @@ $<HTMLSelectElement>("#device-query-account").onchange = event => {
   updateDeviceRefreshButton();
 };
 $("#device-query-retry").onclick = () => { void loadDeviceQueryTargets(); };
-$("#device-query-sync").onclick = () => emitAppEvent("aqm-navigate", { page: "devices", tab: "home" });
+$("#device-query-sync").onclick = () => {
+  emitAppEvent("aqm-navigate", { page:"devices", tab:"home" });
+  const push = $('[data-sync="push"]');
+  push.scrollIntoView({block:"center"});
+  push.focus();
+};
+$("#overview-device-refresh").onclick = () => {
+  if (!account || !deviceQueryRecords?.some(r => r.id === account && (!r.provider || r.provider === provider()) && !r.snapshot_only)) return;
+  deviceQuerySelection = account;
+  ++deviceQueryGeneration;
+  clearDeviceQueryStatus();
+  updateDeviceRefreshButton();
+  $("#refresh").click();
+};
 document.addEventListener("aqm-library", updateDeviceRefreshButton);
 document.addEventListener("aqm-device-accounts", () => { if (path && !firmwareUpdateActive()) void loadDeviceQueryTargets(); });
 window.addEventListener("aqm-ota-active", () => {
@@ -1164,10 +1231,12 @@ const workbench = mountWorkbench(root, {
     account,
     provider: provider(),
     metadata: currentAccount(),
+    deviceId: connectedDeviceId,
     layout: cardEditor.layout,
     script: $<HTMLTextAreaElement>("#script").value,
     path,
   }),
+  replaceAuth: verifyAndReplace,
   queryOptions: id => drafts[id],
   saveQueryOptions: (id, options) => {
     if (!drafts[id]) return;
@@ -1211,8 +1280,21 @@ const shell = mountDesktopShell(root, {
   }) : undefined,
   workbench,
   ready: () => libraryReady,
-  accounts: () => accounts,
-  current: currentAccount,
+  accounts: () => accounts.map(forDevice),
+  current: () => forDevice(currentAccount()),
+  pushAccount: id => work(() => syncOperations.pushAccount(id)),
+  saveDelivery: (id, delivery) => work(async () => {
+    const target = accounts.find(a => a.id === id);
+    if (!target) throw Error('账号已变化，请重新选择');
+    persistDraft();
+    const updated = {...accountDraft(drafts, target, scripts[target.provider]), delivery:deliveryFor(target.provider, delivery)};
+    saveAccountDrafts({...drafts, [id]:updated});
+    drafts[id] = updated;
+    emitAppEvent("aqm-library");
+    emitAppEvent("aqm-config");
+    updateDeviceRefreshButton();
+    message("已保存下发方式，确认下发后在设备生效");
+  }),
   metrics: () => metrics,
   context: () => ({ ...displayContext(), templateName: drafts[account]?.autoLayout ? "推荐布局" : "自定义布局" }),
   auth: () => authStates.get(account),
@@ -1236,7 +1318,7 @@ const shell = mountDesktopShell(root, {
   }),
   templates: () => [...builtins, ...templates].flatMap((template) => template.provider ? [{
     id: template.id, name: templateTitle(template), provider: template.provider,
-    width: template.layout.width, height: template.layout.height,
+    width: template.layout.width, height: template.layout.height, layout: template.layout,
   }] : []),
   applyTemplate,
   templatePreview: desktop ? async (id, canvas) => {
@@ -1261,7 +1343,9 @@ const shell = mountDesktopShell(root, {
   saveDeploymentPreference: (id, enabled) => work(async () => {
     const saved = accounts.find(a => a.id === id);
     if (!saved || !supportsDevice(saved.provider)) return;
+    const device = connectedDeviceId;
     await saveAccount({ ...saved, deploy_enabled: enabled });
+    if (enabled && device) localStorage.removeItem(exclusionKey(device, id));
     emitAppEvent("aqm-library");
     emitAppEvent("aqm-config");
     message("下发偏好已保存");
@@ -1304,7 +1388,7 @@ const autoRefresh = new RefreshScheduler(id => busy ? Promise.resolve(false) : q
 document.addEventListener("aqm-metrics", e => autoRefresh.defer(e.detail.account));
 let autoRefreshAllowed = false;
 mountSettingsPage({
-  accounts: () => accounts, current: () => account,
+  accounts: () => accounts.map(forDevice), current: () => account,
   select: selectAccount,
   settings: () => desktopRefresh, draft: id => drafts[id],
   proxy: {
@@ -1326,6 +1410,7 @@ if (desktop) setInterval(() => {
   void autoRefresh.tick(navigator.onLine);
 }, 1000);
 
+$("#apply-home").onclick = () => work(() => syncOperations.applyHome());
 const syncOperations = mountSync({
   target: () => ({ id: connectedDeviceId, generation: deviceConnection.generation }),
   profileDraft: id => profileEdits.get(id),
@@ -1333,7 +1418,7 @@ const syncOperations = mountSync({
   path: () => path,
   snapshots: () => {
     persistDraft();
-    return accounts.map(metadata => snapshotForDevice(metadata, drafts));
+    return accounts.map(metadata => snapshotForDevice(forDevice(metadata), drafts, authStates.get(metadata.id)?.device_hosts));
   },
   merge: async (snapshot: AccountSnapshot, replaceProfileDraft) => {
     const existing = accounts.find(

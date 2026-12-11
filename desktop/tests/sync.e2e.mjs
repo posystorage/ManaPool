@@ -92,7 +92,7 @@ try {
           if (command === 'credential_status') {
             if (mode === 'pull-auth-busy') throw 'AUTH_BUSY';
             if (mode === 'pull-missing') return { state: 'missing' };
-            return { owner: 'desktop' };
+            return { owner: 'desktop', approval_version: 'c'.repeat(64) };
           }
           if (command === 'credential_pull_access') {
             credentialRequests.push(values);
@@ -191,7 +191,7 @@ try {
   const keyUpdate = await scenario('static-key-change');
   assert.deepEqual(keyUpdate.reports.map(report => report.items[0].status), ['success', 'same']);
   assert.equal(keyUpdate.credentialRequests.length, 2);
-  assert.ok(keyUpdate.credentialRequests.every(request => Object.keys(request).sort().join(',') === 'account,deviceId,path'));
+  assert.ok(keyUpdate.credentialRequests.every(request => Object.keys(request).sort().join(',') === 'accessOnly,account,approvalVersion,deviceId,path' && request.approvalVersion === 'c'.repeat(64) && !request.accessOnly));
   assert.ok(keyUpdate.operations.every(request => ['hello', 'account.list', 'record.get', 'cards.get'].includes(request.op)));
   assert.deepEqual(keyUpdate.current.fixture_board.accounts, keyUpdate.legacy.fixture_board.accounts);
   console.log('PASS static API key update is synchronized independently of runtime and card changes');
@@ -228,8 +228,9 @@ try {
   assert.match(authBusy.authTasks[0].message, /暂时无法核验桌面凭据归属/);
   const missing = await scenario('pull-missing');
   assert.equal(missing.reports[0].items[0].status, 'failed');
-  assert.deepEqual(missing.credentialRequests, [{ account: 'acc_fixture', path: 'fixture-hid', deviceId: 'fixture_board' }]);
-  console.log('PASS device sync pulls access only when credential status confirms missing or device ownership');
+  assert.deepEqual(missing.credentialRequests, []);
+  assert.match(missing.reports[0].items[0].authentication, /补充密钥/);
+  console.log('PASS reading a key account does not ask the device for an access token');
 
   const interrupted = await scenario('interrupted-retry');
   assert.deepEqual(interrupted.reports.map(report => report.items[0].status), ['failed', 'success']);

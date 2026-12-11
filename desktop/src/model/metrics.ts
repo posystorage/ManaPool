@@ -1,4 +1,4 @@
-import { hasSubscriptionWindows, isBalanceProvider, supportsDevice, type Provider } from "./providers.ts";
+import { hasSubscriptionWindows, isBalanceProvider, extendedProvider, type Provider } from "./providers.ts";
 
 export type MetricSummary = {
   tag: string;
@@ -111,7 +111,7 @@ export function mainMetrics<T extends MetricSummary>(
     });
   if (hasSubscriptionWindows(provider))
     return available.filter(percentage).sort((a, b) => (a.period_seconds ?? Infinity) - (b.period_seconds ?? Infinity) || a.tag.localeCompare(b.tag));
-  if (!supportsDevice(provider)) return available.filter(m => m.unit !== "timestamp").slice(0, 4);
+  if (extendedProvider(provider)) return available.filter(m => m.unit !== "timestamp").slice(0, 4);
   const knownBuckets = antigravityQuotas(available, familyOrder);
   const argon = available.find(isAntigravityArgonQuota);
   const explicitBuckets = available.filter(m => percentage(m) && m.tag.startsWith("quota.") && !!windowName(m) && /^(3p|claude|gemini)[-:]/i.test(m.pool ?? ""));

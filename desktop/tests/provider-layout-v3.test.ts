@@ -49,7 +49,7 @@ test("each provider has independent bounded v3 templates, including an explicit 
   assert.equal(new Set(builtins.map((t) => t.id)).size, builtins.length);
   for (const provider of providers) {
     const templates = builtins.filter((t) => t.provider === provider);
-    const expected = provider === "codex" || provider === "openai-usage" ? 6 : provider === "antigravity" ? 5 : 4;
+    const expected = provider === "codex" ? 6 : provider === "antigravity" ? 5 : 4;
     assert.equal(templates.length, expected);
     assert.equal(
       new Set(templates.map((t) => JSON.stringify(t.layout))).size,

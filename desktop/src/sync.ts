@@ -1,3 +1,5 @@
+import { checkDelivery } from './delivery.ts';
+import { canRenew, extendedProvider } from './model/providers.ts';
 import { invoke } from '@tauri-apps/api/core';
 import { request } from './transport.ts';
 import { validateLayout, providers, supportsDevice, isLargeLayout } from './model.ts';
@@ -28,6 +30,9 @@ type Hooks = {
 function syncError(error: unknown) {
   const text = error instanceof Error ? error.message : String(error);
   return text
+    .replace('AUTH_CREDENTIALS_CHANGED', '确认后凭据已改变，请重新预检')
+    .replace('SNAPSHOT_STALE', '设备额度时间更新或同一时间的数值冲突，请在电脑重新查询')
+    .replace('SNAPSHOT_INCOMPLETE', '额度不完整，已保留设备原有结果')
     .replace('OTA_BUSY', '设备正在升级，完成后可重新检查')
     .replace('RECORD_CORRUPT', '设备记录损坏或不完整。请先恢复相关记录，再重新同步。')
     .replace('DEVICE_ID_MISMATCH', '目标设备已改变；已停止，重新连接并核对设备后可重试')
@@ -49,7 +54,7 @@ function remoteSnapshot(metadata: any, record: any, card: CardRecord): RemoteSna
   const cards = card.value ?? resolveDraftLayouts(metadata.provider, {});
   const layout = cards.side;
   validateLayout(layout);
-  return { metadata: accountValue({ ...metadata, deploy_enabled: true }), bundle: { runtime_abi: bundle.runtime_abi, script: bundle.script, layout, hosts: bundle.hosts, interval_seconds: bundle.interval_seconds }, accountRevision: metadata.revision, bundleRevision: record.revision,
+  return { metadata: accountValue({ ...metadata, deploy_enabled: true }), bundle: { ...(bundle.snapshot_only === true ? {snapshot_only:true} : {}), runtime_abi: bundle.runtime_abi, script: bundle.script, layout, hosts: bundle.hosts, interval_seconds: bundle.interval_seconds }, accountRevision: metadata.revision, bundleRevision: record.revision,
     cards, cardsRevision: card.revision };
 }
 function stamp(remote: RemoteSnapshot): SyncStamp { return { signature: snapshotSignature(remote), accountRevision: remote.accountRevision, bundleRevision: remote.bundleRevision }; }
@@ -57,6 +62,18 @@ function requireFeatures(hello: any, snapshot: AccountSnapshot) {
   if (!supportsDevice(snapshot.metadata.provider)) throw Error('仅桌面，本轮未适配设备');
   const cap = hello.capabilities ?? {};
   if (!cap.account_registry || !cap.query_runtime || !cap.card_layout_v3) throw Error('设备不支持账号配置与共享渲染，请先升级固件');
+  if (extendedProvider(snapshot.metadata.provider) && !cap.extended_providers) throw Error('设备尚未支持扩展平台，请先升级固件');
+  const {bundle, sample} = snapshot;
+  const bytes = (value: unknown) => new TextEncoder().encode(typeof value === 'string' ? value : JSON.stringify(value)).length;
+  if (bundle.snapshot_only) {
+    if (!cap.quota_snapshots) throw Error('请先升级至支持额度快照的固件');
+    if (!sample) throw Error('请先在电脑成功查询额度，再下发快照');
+  }
+  if (!bundle.script.trim() || bytes(bundle.script) > 8192) throw Error('查询脚本为空或超过设备 8 KiB 限制');
+  if (!Number.isInteger(bundle.interval_seconds) || bundle.interval_seconds < 60 || bundle.interval_seconds > 86400) throw Error('刷新间隔须为 60 至 86400 秒的整数');
+  if (!bundle.hosts.length || bundle.hosts.length > 8 || bundle.hosts.some(host => !/^(?=.{1,253}$)(?:[a-z0-9-]+\.)+[a-z0-9-]+$/.test(host))) throw Error('请检查查询域名，设备支持 1 至 8 个不含端口的主机名');
+  const limit = hello.max_message ?? 32000;
+  if ([snapshot.cards, runtimeValue(bundle), sample].some(v => v && bytes(v) + 256 > limit)) throw Error('单账号配置或快照超过设备消息容量');
   if (!snapshot.cards) throw Error('此账号缺少两套卡片布局，请重新保存卡片布局');
   validateDeviceLayouts(snapshot.cards);
   if (isLargeLayout(snapshot.bundle.layout) && !cap.large_card_layout) throw Error('设备不支持加大卡片尺寸，请先升级固件');
@@ -72,7 +89,7 @@ export function mountSync(h: Hooks) {
   let previewGeneration = 0;
   let previewPage: "accounts" | "devices" | undefined;
   let otaActive = false;
-  async function execute(direction: 'push' | 'pull', options: { accountId?: string; accountsOnly?: boolean; previewGeneration?: number } = {}) {
+  async function execute(direction: 'push' | 'pull', options: { accountId?: string; accountsOnly?: boolean; displayOnly?: boolean; previewGeneration?: number } = {}) {
     const { accountId, previewGeneration: generation } = options;
     const preview = generation !== undefined;
     const includeDisplay = !accountId && !options.accountsOnly;
@@ -95,6 +112,7 @@ export function mountSync(h: Hooks) {
       };
       if (currentPath() !== path) throw Error('DEVICE_ID_MISMATCH');
       const local = structuredClone(h.snapshots()).map(s => ({...s, metadata:{...s.metadata, deploy_enabled:supportsDevice(s.metadata.provider) && s.metadata.deploy_enabled !== false}}));
+      const originalLocal = structuredClone(local);
       const initialDrafts = new Map(local.map(s => [s.metadata.id, structuredClone(h.profileDraft?.(s.metadata.id))]));
       const initialDisplay = includeDisplay && h.display ? canonical(normalizeDisplay(h.display())) : undefined;
       const hello = await request(path, { op: 'hello' });
@@ -112,12 +130,12 @@ export function mountSync(h: Hooks) {
       if (!Array.isArray(list.accounts)) throw Error('ACCOUNT_LIST_SCHEMA');
       const remote = new Map<string, any>(list.accounts.map((a: any) => [a.id, a]));
       if (!preview) emitAppEvent('aqm-device-accounts', { ids: [...remote.keys()] });
-      const toPush = accountId ? local.filter(a => a.metadata.id === accountId) : local;
+      const toPush = options.displayOnly ? [] : accountId ? local.filter(a => a.metadata.id === accountId) : local;
       if (accountId && !toPush.length) throw Error('账号已变化，请重新选择');
       if (direction === 'push' && requiredCapacity(toPush, [...remote.keys()]) > hello.max_accounts) throw Error(`目标设备最多支持${hello.max_accounts}个账号，包含现有副本后超出容量；尚未下发`);
       const targets = direction === 'push' ? toPush.map(a => a.metadata.id) : [...remote.keys()];
       // The same account records inspected here are used by the execution below.
-      const plan = new Map<string, { decision?: ReturnType<typeof syncDecision>; bundle?: DeviceRecord<unknown>; card?: CardRecord; error?: unknown }>();
+      const plan = new Map<string, { decision?: ReturnType<typeof syncDecision>; bundle?: DeviceRecord<unknown>; card?: CardRecord; approval?: string; error?: unknown }>();
       const descriptions: string[] = [];
       for (const id of targets) {
         const l = local.find(s => s.metadata.id === id), meta = remote.get(id);
@@ -132,9 +150,23 @@ export function mountSync(h: Hooks) {
           const bundle = meta ? await device.read({ op: 'record.get', id, kind: 'bundle' }) : { revision: 0, value: null };
           const card = meta ? cardRecord(await device.read({ op: 'cards.get', id })) : { revision: 0, value: null };
           const r = meta ? remoteSnapshot(meta, bundle, card) : undefined;
+          let approval: string | undefined, renew: boolean | undefined;
+          if (direction === 'push' && l) {
+            if (meta && meta.provider !== l.metadata.provider) throw Error('设备同名记录属于不同平台，请先核对账号');
+            const mode = l.delivery ?? 'direct';
+            const auth = mode === 'snapshot' ? {} : credentialStatus(await invoke('credential_status', {account:id}));
+            const remoteAuth = meta ? await device.read({op:'record.get', id, kind:'credentials'}) : undefined;
+            if (auth.device_hosts?.length && extendedProvider(l.metadata.provider)) l.bundle.hosts = auth.device_hosts;
+            requireFeatures(hello, l);
+            checkDelivery(auth, mode, deviceId, remoteAuth);
+            approval = auth.approval_version;
+            renew = auth.has_refresh_token || auth.owner === 'device' || auth.owner === 'transfer_pending';
+            if (mode === 'direct' && renew && (!hello.capabilities.credential_backup || !hello.capabilities.credential_reclaim))
+              throw Error('设备不支持续期备份与取回，请先升级固件');
+          }
           const decision = syncDecision(direction, l, r, saved.accounts[id]);
-          plan.set(id, { bundle, card, decision });
-          descriptions.push(describeSyncAccount(name, l?.metadata.provider ?? meta.provider, direction, decision, Object.keys(initialDrafts.get(id) ?? {})));
+          plan.set(id, { bundle, card, decision, approval });
+          descriptions.push(describeSyncAccount(name, l?.metadata.provider ?? meta.provider, direction, decision, Object.keys(initialDrafts.get(id) ?? {}), l?.delivery, renew));
         } catch (error) {
           if (transportFailed(error)) throw error;
           plan.set(id, { error });
@@ -167,16 +199,16 @@ export function mountSync(h: Hooks) {
         await device.verifyIdentity();
         if (h.path() !== path || generation !== previewGeneration || !previewPage || otaActive) return;
         previews[direction] = { signature: planSignature };
-        emitAppEvent('aqm-sync-preview', { direction, summary, details: descriptions, ready: true });
+        emitAppEvent('aqm-sync-preview', { direction, summary, details: descriptions, ready: selected > 0 || !!plannedDisplay && failedPrechecks === 0 });
         return;
       }
-      if ((accountId || previews[direction]?.signature !== planSignature) && !window.confirm(`${direction === 'push' ? '下发' : '读取'}前检查${includeDisplay ? '（预检内容已变化）' : ''}\n\n${fullSummary}\n\n继续执行？`)) {
+      if ((direction === 'push' || accountId || previews[direction]?.signature !== planSignature) && !window.confirm(`${direction === 'push' ? '下发' : '读取'}前检查${options.displayOnly ? '（仅主页安排，不写入账号与凭据）' : ''}\n\n${fullSummary}\n\n继续执行？`)) {
         cancelledBeforeWrite = true;
         h.message('已取消，本次未写入任何配置');
         return;
       }
       await device.verifyIdentity();
-      if (canonical(structuredClone(h.snapshots()).map(s => ({...s, metadata:{...s.metadata, deploy_enabled:supportsDevice(s.metadata.provider) && s.metadata.deploy_enabled !== false}}))) !== canonical(local)) throw Error('预检后桌面配置发生变化，尚未执行；请重新预检');
+      if (canonical(structuredClone(h.snapshots()).map(s => ({...s, metadata:{...s.metadata, deploy_enabled:supportsDevice(s.metadata.provider) && s.metadata.deploy_enabled !== false}}))) !== canonical(originalLocal)) throw Error('预检后桌面配置发生变化，尚未执行；请重新预检');
       const currentList = await device.read({ op: 'account.list' });
       if (canonical(currentList.accounts) !== canonical(list.accounts)) throw Error('预检后设备账号发生变化，尚未执行；请重新预检');
       if (targets.some(id => canonical(h.profileDraft?.(id)) !== canonical(initialDrafts.get(id)))) throw Error('预检后账号资料草稿发生变化，尚未执行；请重新预检');
@@ -267,12 +299,14 @@ export function mountSync(h: Hooks) {
           } else if (l) {
             requireFeatures(hello, l);
             if (!meta) refreshAccounts = true;
-            await push(l, meta, r, oldBundle, candidate, card, device, hello, saved, pendingPushes, persist, progress, item);
+            if (!l.bundle.snapshot_only && planned.approval !== credentialStatus(await invoke('credential_status', {account:id})).approval_version)
+              throw Error('AUTH_CREDENTIALS_CHANGED');
+            await push(l, meta, r, oldBundle, candidate, card, device, hello, saved, pendingPushes, persist, progress, item, planned.approval);
           }
         } catch (error) {
           item.status = 'failed';
           item.code = syncCode(error);
-          item.detail = `${syncError(error)}；此前步骤可能已生效，重新连接同一设备后可重试，重试会核对设备版本` ;
+          item.detail = plan.get(id)?.error ? `预检未通过，未写入此账号。${syncError(error)}` : `${syncError(error)}；此前步骤可能已生效，重新连接同一设备后可重试，重试会核对设备版本` ;
           if (transportFailed(error)) stopped = '设备通信中断，未执行；重新连接同一设备后可重试';
         }
       }
@@ -310,7 +344,7 @@ export function mountSync(h: Hooks) {
         if (currentPath() !== path) throw Error('DEVICE_ID_MISMATCH');
         // Recheck edits made while device reads or conflict dialogs were open.
         if (canonical(h.profileDraft?.(r.metadata.id)) !== canonical(initialDrafts.get(r.metadata.id))) throw Error('同步期间账号资料草稿发生变化，已保留；请重新预检');
-        const before = local.find(s => s.metadata.id === r.metadata.id);
+        const before = originalLocal.find(s => s.metadata.id === r.metadata.id);
         const current = h.snapshots().find(s => s.metadata.id === r.metadata.id);
         if ((before && !current) || (!before && current) || (before && current && (current.metadata.deploy_enabled === false || snapshotSignature(before) !== snapshotSignature(current)))) throw Error('读取期间本地编辑再次变化，已保留；请重试');
         if (update) {
@@ -319,10 +353,19 @@ export function mountSync(h: Hooks) {
           await h.merge({ metadata: { ...metadata, hide_name_on_device, deploy_enabled: before?.metadata.deploy_enabled ?? true }, bundle: r.bundle, cards: r.cards }, replaceProfileDraft);
         }
         item.configuration = update ? '已读取' : '一致';
-        saved.accounts[r.metadata.id] = stamp(r); persist();
+        const prior = saved.accounts[r.metadata.id];
+        const baseline = stamp(r);
+        if (r.bundle.snapshot_only && prior?.snapshot && prior.signature === baseline.signature &&
+            prior.accountRevision === baseline.accountRevision && prior.bundleRevision === baseline.bundleRevision) baseline.snapshot = true;
+        saved.accounts[r.metadata.id] = baseline;
+        persist();
         const auth = await invoke('credential_status', { account: r.metadata.id }).then(credentialStatus)
           .catch(() => credentialStatus(null));
-        if (h.path() === path && (auth.owner === 'device' || auth.state === 'missing')) {
+        if (r.bundle.snapshot_only) {
+          item.authentication = '快照不包含凭据';
+        } else if (auth.state === 'missing' && (!canRenew(r.metadata.provider) || extendedProvider(r.metadata.provider))) {
+          item.authentication = '仅读取配置，电脑独立查询需补充密钥或完整授权资料';
+        } else if (h.path() === path && (auth.owner === 'device' || auth.state === 'missing')) {
           await device.verifyIdentity();
           item.authentication = '已读取设备访问凭据';
           await invoke('credential_pull_access', { account: r.metadata.id, path, deviceId }).catch(() => {
@@ -340,7 +383,12 @@ export function mountSync(h: Hooks) {
         const result = await device.read({ op: 'query.result', id: r.metadata.id }).catch(() => null);
         const previousTime = h.quotaTime?.(r.metadata.id);
         const reportedTime = typeof result?.queried_at === 'number' && Number.isFinite(result.queried_at) && result.queried_at > 0 ? (result.queried_at < 1e12 ? result.queried_at * 1000 : result.queried_at) : undefined;
-        if (result?.ok && previousTime && (!reportedTime || reportedTime < previousTime)) { item.quota = `设备额度较旧或缺少时间，保留桌面结果（${new Date(previousTime).toLocaleString()}）`; }
+        if (result?.ok && (r.bundle.snapshot_only || result.source === 'desktop_snapshot')) {
+          if (!previousTime && reportedTime && result.source === 'desktop_snapshot' && result.data?.metrics?.length) {
+            publishQueryMetrics(r.metadata.id, result, 'desktop_snapshot');
+            item.quota = '已读取历史快照，设备未独立查询';
+          } else item.quota = '设备显示电脑快照，已保留电脑原有查询结果';
+        } else if (result?.ok && previousTime && (!reportedTime || reportedTime < previousTime)) { item.quota = `设备额度较旧或缺少时间，保留桌面结果（${new Date(previousTime).toLocaleString()}）`; }
         else if (result?.ok) { item.quota = '已读取设备结果'; publishQueryMetrics(r.metadata.id, result, 'device'); }
         else {
           complete = false;
@@ -373,7 +421,7 @@ export function mountSync(h: Hooks) {
   async function push(snapshot: AccountSnapshot, previous: any, remote: RemoteSnapshot | undefined,
                       oldBundle: DeviceRecord<unknown>, prefetchedCandidate: DeviceRecord<unknown> | undefined,
                       card: CardRecord, device: SyncDevice, hello: any, saved: DeviceBaseline,
-                      pendingPushes: Record<string, PendingPush>, persist: () => void, progress: SyncProgress, item: SyncReportItem) {
+                      pendingPushes: Record<string, PendingPush>, persist: () => void, progress: SyncProgress, item: SyncReportItem, approvalVersion?: string) {
     const { cards, bundle } = snapshot;
     const id = snapshot.metadata.id;
     if (!cards) throw Error('此账号缺少两套卡片布局，请重新保存卡片布局');
@@ -417,8 +465,11 @@ export function mountSync(h: Hooks) {
     progress('同步认证');
     await device.verifyIdentity();
     let auth: { revision?: number; owner?: string; changed?: boolean };
-    try {
-      auth = await invoke('credential_transfer', { account: id, path: device.path, deviceId: hello.device_id });
+    if (bundle.snapshot_only) {
+      auth = {revision:0, changed:false};
+      item.authentication = '仅显示快照，无凭据';
+    } else try {
+      auth = await invoke('credential_transfer', { account: id, path: device.path, deviceId: hello.device_id, accessOnly: snapshot.delivery === 'access', approvalVersion });
       item.owner = auth.owner;
       item.authentication = auth.owner === 'device' ? '已同步，由设备续期' : '已同步';
     } catch (error) {
@@ -430,7 +481,7 @@ export function mountSync(h: Hooks) {
     } finally {
       emitAppEvent('aqm-auth-changed', { account: id });
     }
-    if (typeof auth.revision !== 'number' || !Number.isSafeInteger(auth.revision) || auth.revision < 1)
+    if (typeof auth.revision !== 'number' || !Number.isSafeInteger(auth.revision) || auth.revision < (bundle.snapshot_only ? 0 : 1))
       throw Error('设备认证版本无法确认，未启用配置');
 
     let bundleRevision = oldBundle.revision;
@@ -453,12 +504,22 @@ export function mountSync(h: Hooks) {
     progress('保存两套卡片布局');
     const cardsRevision = await device.cards(id, card, cards, progress);
     item.configuration = [item.configuration, '两套布局已确认'].filter(Boolean).join('，');
-    saved.accounts[id] = { signature: snapshotSignature(snapshot), accountRevision, bundleRevision };
+    if (bundle.snapshot_only && snapshot.sample) {
+      progress('写入额度快照');
+      await device.putSnapshot(id, accountRevision, bundleRevision, snapshot.sample, progress);
+      item.quota = '已写入桌面额度快照，设备不联网查询';
+    }
+    saved.accounts[id] = { signature: snapshotSignature(snapshot), accountRevision, bundleRevision, snapshot:bundle.snapshot_only };
     persist();
 
     const changed = metadataChanged || runtimeChanged || auth.changed || cardsRevision !== card.revision;
     item.configuration ||= changed ? '已同步' : '一致';
-    item.quota = snapshot.metadata.enabled ? '由设备按配置查询' : '此账号已停用，设备暂停查询';
+    item.quota ||= snapshot.metadata.enabled ? '由设备按配置查询' : '此账号已停用，设备暂停查询';
+    if (bundle.snapshot_only) {
+      item.status = 'success';
+      item.detail = '快照和卡片已同步，未下发凭据';
+      return;
+    }
     item.status = changed ? 'success' : 'same';
     item.detail = runtimeChanged ? '配置已启用，两套卡片已生效' :
       changed ? '账号配置、认证和两套卡片已同步' : '账号配置、认证和两套卡片一致';
@@ -522,5 +583,21 @@ export function mountSync(h: Hooks) {
   });
   for (const direction of ['push', 'pull'] as const) document.addEventListener(`aqm-${direction}-all`, () => void h.work(() => execute(direction)));
   document.addEventListener('aqm-push-accounts', () => void h.work(() => execute('push', { accountsOnly: true })));
-  return { pushAll: () => execute('push'), pullAll: () => execute('pull'), pushAccount: (id: string) => execute('push', { accountId: id }) };
+  async function refreshSnapshot(local: AccountSnapshot) {
+    const target = h.target?.(), path = h.path(), id = local.metadata.id;
+    if (!target?.id || !path || running || otaActive || !local.bundle.snapshot_only || !local.sample ||
+        !local.metadata.enabled || local.metadata.deploy_enabled === false) return;
+    const stamp = openSyncStorage(target.id).saved.accounts[id];
+    if (!stamp?.snapshot || stamp.signature !== snapshotSignature(local)) return;
+    const current = () => !running && !otaActive && h.target?.().generation === target.generation &&
+      h.target?.().id === target.id && h.path() === path ? path : '';
+    const device = new SyncDevice(path, current, 32000, target.id);
+    try {
+      await device.verifyIdentity();
+      await device.putSnapshot(id, stamp.accountRevision, stamp.bundleRevision, local.sample, () => {});
+    } catch (error) {
+      if (current()) emitAppEvent('aqm-task', {account:id, level:'info', message:'额度快照未更新，请重新同步。' + syncError(error)});
+    }
+  }
+  return { refreshSnapshot, applyHome: () => execute('push', { displayOnly:true }), pushAll: () => execute('push'), pullAll: () => execute('pull'), pushAccount: (id: string) => execute('push', { accountId: id }) };
 }

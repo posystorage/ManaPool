@@ -1,3 +1,4 @@
+import { extendedProvider } from "./model/providers";
 import { invoke } from "@tauri-apps/api/core";
 import { exclusiveQuery } from "./refresh";
 import { desktop, discoverLanDevices, request, transientDeviceReadError, type LanCandidate } from "./transport";
@@ -10,7 +11,7 @@ import { platformHosts, loginKind, authHint } from "./platforms";
 import { queryDataSignature, verifiedCandidateLayout, type Account, type Draft } from "./accounts";
 import { credentialStatus } from "./credential-ownership";
 import { scripts, defaultHosts } from "./provider-runtime";
-import { safeAuthError } from "./auth";
+import { inspectCredentials } from "./auth";
 import { deviceCardIdentity } from "./account-privacy";
 type State = {
   account: string;
@@ -19,9 +20,11 @@ type State = {
   layout: Layout;
   script: string;
   path: string;
+  deviceId: string;
 };
 type Hooks = {
   state: () => State;
+  replaceAuth: (account: Account, credentials: Record<string, unknown>, fromJson: boolean) => Promise<boolean>;
   queryOptions: (id: string) => Pick<Draft, "hosts" | "interval"> | undefined;
   saveQueryOptions: (id: string, options: Pick<Draft, "hosts" | "interval">) => void;
   oauth: Record<"panel" | "status" | "login" | "finish" | "cancel" | "restart", HTMLElement>;
@@ -250,18 +253,13 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
     const input = root.querySelector<HTMLTextAreaElement>("#credentials")!;
     if (!input.value.trim())
       throw Error("请先在认证资料 JSON 中输入独立会话或 API key");
-    if (!await confirmReauthorization()) return;
-    try {
-      await invoke("credential_import", {
-        account: h.state().account,
-        credentials: JSON.parse(input.value),
-      });
-    } catch (error) {
-      throw Error(safeAuthError(error));
-    }
-    input.value = "";
-    h.message("已保存到系统凭据库，输入已清空");
-    emitAppEvent("aqm-auth-changed");
+    const s = h.state();
+    const original = input.value;
+    const inspection = inspectCredentials(original, s.provider);
+    if (!inspection.ok || !inspection.credentials) throw Error(inspection.message);
+    if (!await confirmReauthorization() || h.state().account !== s.account) return;
+    const saved = await h.replaceAuth(s.metadata, inspection.credentials, true);
+    if (saved && s.account === h.state().account && input.value === original) input.value = "";
   }
   action("import-auth", importAuth);
   async function run(replay: boolean) {
@@ -408,7 +406,7 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
     const dedicated = loginKind(s.provider) === 'provider';
     const profile = dedicated ? null : JSON.parse(input("profile"));
     if (!dedicated && profile.provider !== s.provider) throw Error("OAuth 平台必须与当前账号一致");
-    const r = await invoke<any>(dedicated ? 'provider_login_start' : "oauth_start", dedicated ? {account:s.account} : { account:s.account, profile }).catch(error => {
+    const r = await invoke<any>(dedicated ? 'provider_login_start' : "oauth_start", dedicated ? {utcOffsetMinutes:-new Date().getTimezoneOffset(), account:s.account} : { account:s.account, profile }).catch(error => {
       if (String(error).includes('OAUTH_CLIENT_UNCONFIGURED'))
         throw Error('此平台的 OAuth 客户端尚未配置。请配置客户端后重新启动 ManaPool，或导入已有的认证资料。');
       if (String(error).includes('BROWSER_OPEN')) throw Error('无法打开浏览器，本次授权已停止；请重新尝试授权');
@@ -458,18 +456,14 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
     const s = h.state();
     if (!s.path) throw Error("请先连接设备");
     if (!supportsDevice(s.provider)) throw Error("此账号仅支持桌面");
-    await h.syncAccount(s.metadata);
-    try {
-      await invoke("credential_transfer", { account: s.account, path: s.path });
-    } finally {
-      emitAppEvent("aqm-auth-changed", { account: s.account });
-    }
-    h.message("认证已同步。API key 可继续用于桌面查询。若设备持有 OAuth 续期凭据，桌面会同步历史备份，仍由设备负责续期。");
+    await h.pushAccount(s.account);
   });
   async function requireQueryFeatures(s = h.state()) {
     if (!supportsDevice(s.provider)) throw Error('此账号仅支持桌面');
     if (!s.path) throw Error("请先连接设备");
-    const hello = await request(s.path, { op: "hello" });
+    const hello = await request(s.path, { op: "hello" }, s.deviceId);
+    if (!s.deviceId || hello.device_id !== s.deviceId || h.state().deviceId !== s.deviceId || h.state().path !== s.path) throw Error("设备连接已变化，请重新核对");
+    if (extendedProvider(s.provider) && !hello.capabilities?.extended_providers) throw Error("请先升级至支持扩展平台的固件");
     if (hello.protocol !== 3) throw Error("请使用配套的 0.14 固件");
     if (s.provider === "openai-usage" && !hello.capabilities?.openai_org_usage) throw Error("请先升级至支持 OpenAI 组织查询的固件");
   }
@@ -489,19 +483,30 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
   action("stage", async () => {
     const s = h.state();
     await requireQueryFeatures(s);
+    const candidate = bundle();
+    if (extendedProvider(s.provider)) {
+      const auth = credentialStatus(await invoke("credential_status", {account:s.account}));
+      if (!auth.device_hosts?.length) throw Error("请先补全平台授权与路由信息");
+      candidate.hosts = auth.device_hosts;
+      candidate.script = scripts[s.provider];
+    }
+    if (!candidate.script.trim() || new TextEncoder().encode(candidate.script).length > 8192 ||
+        !candidate.hosts.length || candidate.hosts.length > 8 || candidate.hosts.some(host => !/^(?=.{1,253}$)(?:[a-z0-9-]+\.)+[a-z0-9-]+$/.test(host)))
+      throw Error("请检查脚本大小和允许访问的域名");
+    if (h.state().account !== s.account || h.state().deviceId !== s.deviceId || h.state().path !== s.path) throw Error("设备或账号已变化，请重试");
     const accountRevision = await h.syncAccount(s.metadata);
     const old = await request(s.path, {
         op: "record.get",
         id: s.account,
         kind: "candidate",
-      });
+      }, s.deviceId);
     const r = await request(s.path, {
       op: "record.put",
       id: s.account,
       kind: "candidate",
       revision: old.revision,
-      value: bundle(),
-    });
+      value: candidate,
+    }, s.deviceId);
     lastCandidate = {
       id: s.account,
       revision: r.revision,

@@ -1,5 +1,6 @@
 import type { Account } from "./accounts";
 import { supportsDevice } from "./model";
+import { defaultDeployment } from "./model/providers";
 import { brandName } from "./overview";
 import { emitAppEvent } from "./app-events";
 
@@ -27,7 +28,7 @@ export function mountHomeArrangement(root: HTMLElement, h: {
       const selected = select.value;
       if (selected && selected === home[side === "left" ? "right" : "left"]) {
         select.value = home[side];
-        h.message("主页左右卡请选择不同账号", true);
+        h.message("主页两个位置请选择不同账号", true);
         return;
       }
       home[side] = selected;
@@ -43,7 +44,7 @@ export function mountHomeArrangement(root: HTMLElement, h: {
     ];
     const deployed = order
       .map((id) => all.find((a) => a.id === id)!)
-      .filter((a) => supportsDevice(a.provider) && a.deploy_enabled !== false);
+      .filter((a) => supportsDevice(a.provider) && (a.deploy_enabled ?? defaultDeployment(a.provider)));
     const deviceAccounts = deployed.map((a) => {
       const provider = brandName(a.provider);
       return {
@@ -62,7 +63,7 @@ export function mountHomeArrangement(root: HTMLElement, h: {
       if (!deviceAccounts.length) {
         const notice = document.createElement("p");
         notice.className = "device-arrangement-note";
-        notice.textContent = "在账号管理中选择要下发的账号后，即可安排显示顺序。";
+        notice.textContent = "当前没有可安排的账号。请在账号管理中确认是否纳入本设备同步。";
         orderList.append(notice);
       }
       deviceAccounts.forEach((a, index) => {
@@ -127,7 +128,7 @@ export function mountHomeArrangement(root: HTMLElement, h: {
     update,
     display: () => {
       const deployed = new Map(h.accounts()
-        .filter(account => supportsDevice(account.provider) && account.deploy_enabled !== false)
+        .filter(account => supportsDevice(account.provider) && (account.deploy_enabled ?? defaultDeployment(account.provider)))
         .map(account => [account.id, account]));
       const slot = (id: string) => {
         const account = deployed.get(id);

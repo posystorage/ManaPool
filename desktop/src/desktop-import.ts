@@ -2,7 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { desktop } from "./transport";
 import { newAccount, type Account, type Draft } from "./accounts";
 import { inspectCredentials } from "./auth";
-import { supportsDevice, recommendedCard } from "./model";
+import { defaultDeployment } from "./model/providers";
+import { recommendedCard } from "./model";
 import { scripts, defaultHosts } from "./provider-runtime";
 import { loginKind, credentialHosts } from "./platforms";
 import { resolveAccountService } from "./account-service";
@@ -23,7 +24,7 @@ export function desktopImportActions(h: {
         ...(draft.account ?? newAccount(draft.provider)),
         account_name: draft.name || draft.account?.account_name || "",
         remark: draft.remark,
-        deploy_enabled: supportsDevice(draft.provider),
+        deploy_enabled: defaultDeployment(draft.provider),
       };
       if (metadata.account_name.trim() && h.accounts().some(a => a.id !== metadata.id && a.provider === metadata.provider && a.account_name === metadata.account_name.trim()))
         throw Error('已有同平台同名账号，请修改名称后再验证；不会覆盖现有账号');
@@ -84,7 +85,7 @@ export function desktopImportActions(h: {
       if (!desktop) throw Error("浏览器授权需要桌面应用");
       if (loginKind(draft.provider) === 'provider') {
         draft.account ??= newAccount(draft.provider);
-        const result = await invoke<any>('provider_login_start', {account:draft.account.id,draft:draft.account});
+        const result = await invoke<any>('provider_login_start', {utcOffsetMinutes:-new Date().getTimezoneOffset(),account:draft.account.id,draft:draft.account});
         providerLoginSessions.add(result.session);
         h.message('请在授权页面完成登录' + (result.user_code ? '，设备码：' + result.user_code : ''));
         return { session: result.session, mode: 'device', loginUrl: result.verification_uri_complete || result.verification_uri, userCode: result.user_code };

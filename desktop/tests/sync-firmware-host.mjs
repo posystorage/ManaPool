@@ -49,6 +49,11 @@ export async function exerciseFirmwareSync(browser, origin) {
           hosts: ['example.invalid'], interval_seconds: 300 },
       });
       const expected = Array.from({length: 32}, (_, i) => make(i));
+      const snapshot = expected[31];
+      snapshot.delivery = 'snapshot';
+      snapshot.bundle.snapshot_only = true;
+      snapshot.bundle.hosts = ['snapshot.invalid'];
+      snapshot.sample = {queried_at:1800000000, data:{metrics:[{tag:'balance.CNY.total_balance', value:15, unit:'CNY'}]}};
       let local = structuredClone(expected);
       const reports = [];
       document.addEventListener('aqm-sync-report', e => reports.push(e.detail));
@@ -56,6 +61,7 @@ export async function exerciseFirmwareSync(browser, origin) {
         if (cmd === 'device_request') return window.hostRequest(args.request);
         if (cmd === 'credential_status') return { owner: 'desktop', state: 'ready' };
         if (cmd === 'credential_transfer') {
+          if (args.account === snapshot.metadata.id) throw Error('unexpected snapshot credential transfer');
           const reply = await window.hostRequest({ op:'credential.copy_static', id: args.account,
             device_id: args.deviceId, revision: 0, transfer_id: 'test-' + args.account,
             value: { api_key: 'SYNTHETIC' } });
@@ -64,13 +70,20 @@ export async function exerciseFirmwareSync(browser, origin) {
         }
         throw Error('Unexpected test IPC ' + cmd);
       } };
-      const sync = mountSync({ path: () => 'fixture', snapshots: () => local,
+      const deviceId = (await window.hostRequest({op:'hello'})).result.device_id;
+      const sync = mountSync({ path: () => 'fixture', target:() => ({id:deviceId,generation:1}), snapshots: () => local,
         merge: async s => { local.push(s); }, work: f => f(), message: () => {},
         resolveConflict: async () => 'device' });
       await sync.pushAll();
       const pushed = reports.at(-1).items;
       const failures = pushed.filter(i => i.status !== 'success');
       if (failures.length) throw Error(JSON.stringify(failures[0]));
+      const snapshotRead = async () => (await window.hostRequest({op:'query.result',id:snapshot.metadata.id,device_id:deviceId})).result;
+      const initial = await snapshotRead();
+      if (initial?.source !== 'desktop_snapshot' || initial.queried_at !== 1800000000) throw Error('snapshot not stored');
+      local[31].sample.queried_at++;
+      await sync.refreshSnapshot(local[31]);
+      if ((await snapshotRead()).queried_at !== 1800000001) throw Error('snapshot auto update failed');
       local.push(make(32));
       let overflow = '';
       try { await sync.pushAll(); } catch (error) { overflow = String(error); }

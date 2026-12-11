@@ -7,10 +7,11 @@ const directions = ['push', 'pull'] as const;
 const statuses = ['success', 'same', 'failed', 'conflict', 'skipped'] as const;
 const owners = ['desktop', 'device', 'transfer_pending', 'reclaim_pending', 'device_removed'] as const;
 const stages = [
-  '核对设备配置', '写入账号资料', '传输候选配置', '同步认证', '离线启用配置',
+  '写入额度快照', '核对设备配置', '写入账号资料', '传输候选配置', '同步认证', '离线启用配置',
   '启用正式配置', '设备端查询验证', '校验设备显示', '读取设备结果', '设备显示安排', '保存两套卡片布局',
 ] as const;
 const errorCodes = [
+  'SNAPSHOT_INCOMPLETE', 'SNAPSHOT_STALE', 'SNAPSHOT_ONLY', 'AUTH_CREDENTIALS_CHANGED', 'AUTH_REFRESH_RATE_LIMITED',
   'ACCOUNT_NOT_FOUND', 'ACCOUNT_LIMIT', 'AUTH_REQUIRED', 'AUTH_REFRESH_DEVICE_REQUIRED',
   'CANDIDATE_NOT_VERIFIED', 'CONFIG_NOT_ACTIVE', 'CREDENTIAL_FROZEN', 'CREDENTIAL_HANDOFF_UNBOUND',
   'DEVICE_REFRESH_TOKEN_PROTECTED', 'DEVICE_ID_MISMATCH', 'DEVICE_TIMEOUT', 'HID_OPEN',

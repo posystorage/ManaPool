@@ -1,18 +1,20 @@
 import './dashboard.css';
 import type { Account, Draft } from './accounts.ts';
-import { antigravityQuotaGroups, buildDashboardCard, type DashboardMetric } from './dashboard-model.ts';
+import { antigravityQuotaGroups, buildDashboardCard, dashboardSummary, type DashboardMetric } from './dashboard-model.ts';
 
 const themes: Record<string, string> = {
   antigravity: 'periwinkle',
   claude: 'apricot',
   deepseek: 'denim',
   'openai-usage': 'sand',
+  codex: 'lilac',
 };
 
 function text(className: string, content: string): HTMLSpanElement {
   const element = document.createElement('span');
   element.className = className;
   element.textContent = content;
+  element.title = content;
   return element;
 }
 
@@ -29,10 +31,12 @@ export function dashboardMetricRow(metric: DashboardMetric, compact = false): HT
     text('dashboard-metric-value quota-value', metric.text),
   );
   row.append(heading);
-  if (metric.identity) row.append(text('dashboard-metric-identity', metric.identity));
+  if (metric.identity && !compact) row.append(text('dashboard-metric-identity', metric.identity));
+  if (compact) heading.firstElementChild!.setAttribute('title', [metric.label, metric.identity].filter(Boolean).join(' · '));
   if (metric.percent !== undefined) {
     const track = document.createElement('span');
     track.className = 'dashboard-meter';
+    if (metric.percent <= 10) track.classList.add('low');
     track.setAttribute('role', 'progressbar');
     track.setAttribute('aria-label', `${metric.label}剩余`);
     track.setAttribute('aria-valuemin', '0');
@@ -86,7 +90,8 @@ export function renderDashboard(
     const model = buildDashboardCard(account, drafts[account.id]);
     const card = document.createElement('button');
     card.type = 'button';
-    card.className = `dashboard-card ${themes[account.provider] ?? 'lilac'}`;
+    card.className = `dashboard-card ${themes[account.provider] ?? 'neutral'}`;
+    card.dataset.provider = account.provider;
     card.dataset.accountId = account.id;
     card.addEventListener('click', () => callbacks.openAccount(account.id));
     const face = document.createElement('span');
@@ -97,13 +102,27 @@ export function renderDashboard(
     title.append(text('dashboard-provider', [model.brand, model.plan].filter(Boolean).join(' · ')));
     title.append(text('dashboard-account-name', account.remark || account.account_name || '未命名账号'));
     if (account.remark && account.account_name) title.append(text('dashboard-account-detail', account.account_name));
-    identity.append(title, text('dashboard-arrow', '↗'));
+    const { visible, columns, hidden } = dashboardSummary(model);
+    const link = hidden > 0 ? text('dashboard-more', `还有 ${hidden} 项 ↗`) : text('dashboard-arrow', '↗');
+    link.title = '查看完整额度明细';
+    identity.append(title, link);
     face.append(identity);
-    if (model.metrics.length) {
+    if (visible.length) {
       const metrics = document.createElement('span');
       metrics.className = 'dashboard-metrics';
-      if (account.provider === 'antigravity') antigravityCardMetrics(metrics, model.metrics);
-      else for (const metric of model.metrics) metrics.append(dashboardMetricRow(metric));
+      if (account.provider === 'antigravity' && visible.some(m => m.quotaGroup)) antigravityCardMetrics(metrics, visible);
+      else {
+        if (columns) metrics.classList.add('dashboard-columns');
+        for (const [index, metric] of visible.entries()) {
+          const row = dashboardMetricRow(metric, true);
+          const peer = index % 2 === 0 ? index + 1 : index - 1;
+          if (columns && (metric.percent === undefined || visible[peer]?.percent === undefined)) {
+            row.classList.add('dashboard-full-row');
+          }
+          if (account.provider === 'deepseek' && metric.tag.endsWith('.total_balance')) row.classList.add('dashboard-total');
+          metrics.append(row);
+        }
+      }
       face.append(metrics);
     } else {
       const draft = drafts[account.id];
@@ -115,6 +134,7 @@ export function renderDashboard(
     const footer = document.createElement('span');
     footer.className = 'dashboard-card-footer';
     footer.append(text('dashboard-updated', model.updated));
+    if (model.note) footer.append(text('dashboard-note', model.note));
     const draft = drafts[account.id];
     const summaryIsAvailable = account.provider === 'antigravity' && draft?.status === 'METRICS_TRUNCATED' &&
       draft.queryState !== 'error' && draft.queryState !== 'loading' && !draft.error &&

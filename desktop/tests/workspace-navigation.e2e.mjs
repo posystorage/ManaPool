@@ -38,7 +38,7 @@ async function launch(accounts, devices) {
       firmware: "fixture",
       max_accounts: 16,
       capabilities: { records: true, desktop_session: true, dual_card_layout: true,
-        account_registry: true, card_layout_v3: true, deferred_bundle_activation: true,
+        account_registry: true, query_runtime: true, json_select: true, large_card_layout:true, card_layout_v3: true, deferred_bundle_activation: true,
         account_display_privacy: true, display_settings: true },
     };
     window.navigationFixture = { calls: [] };
@@ -56,7 +56,7 @@ async function launch(accounts, devices) {
         if (["templates_migrate_v3", "oauth_profiles", "credential_import_pending", "rom_boot_devices"].includes(command)) return [];
         if (command === "credential_status") return args.account === "acc_navigation_oauth"
           ? { owner: "device", device_refresh_bound: true, device_id: hello.device_id }
-          : { state: "missing" };
+          : { owner: "desktop", has_api_key:true, approval_version:"a".repeat(64) };
         if (command === "devices") return devices ? [{ path: "fixture-usb", serial: "AQM-123456789ABC", name: "模拟设备" }] : [];
         if (command === "lan_discover") return devices ? [{ device_id: "AQM-223456789ABC", host: "192.0.2.10" }] : [];
         if (command === "render_card") {
@@ -157,6 +157,15 @@ try {
   await page.locator('[data-page="accounts"]').click();
   await page.waitForFunction(() => !document.querySelector("#push-accounts").disabled);
   const callIndex = await page.evaluate(() => window.navigationFixture.calls.length);
+  page.once("dialog", async prompt => {
+    assert.match(prompt.message(), /AQM-123456789ABC/);
+    assert.match(prompt.message(), /复制查询密钥/);
+    await prompt.dismiss();
+  });
+  await page.locator("#push-accounts").click();
+  await page.waitForFunction(() => document.querySelector("#message").textContent.includes("已取消"));
+  assert(!await page.evaluate(start => window.navigationFixture.calls.slice(start).some(c => c.op === 'account.put' || c.command === 'credential_transfer'), callIndex));
+  page.once("dialog", prompt => prompt.accept());
   await page.locator("#push-accounts").click();
   await page.waitForFunction(() => document.querySelector("#message").textContent.includes("下发完成"));
   await expectRoute("accounts");
@@ -223,11 +232,9 @@ try {
   await page.locator('[data-device-tab="home"]').click();
   await waitForPlan("AQM-123456789ABC");
   const checks = page.locator("#device-sync-checks");
-  assert.equal(await checks.getAttribute("open"), null);
-  assert(await preview.isHidden());
-  const syncBox = checks.locator("..");
-  assert.deepEqual(await syncBox.getByRole("button").allTextContents(), ["下发", "读取"]);
-  await checks.locator(":scope > summary").click();
+  assert.notEqual(await checks.getAttribute("open"), null);
+  assert.match(await syncPush.textContent(), /下发已选的 1 个账号/);
+  assert.equal(await page.locator('[data-sync="pull"]').textContent(), "从设备读取");
   assert(await preview.isVisible());
   assert(await checks.getByRole("button", { name: "重新检查" }).isVisible());
   await checks.locator(":scope > summary").click();
@@ -289,7 +296,7 @@ try {
   await checkWidth("empty device connection");
   await page.locator('[data-device-tab="home"]').click();
   assert(await page.locator('[data-sync="push"]').isDisabled());
-  await page.locator("#device-sync-checks > summary").click();
+  assert(await page.locator("#device-sync-preview").isHidden());
   await page.locator('[data-sync-connect]').click();
   await expectRoute("devices", "connection");
   await page.locator('[data-page="settings"]').click();

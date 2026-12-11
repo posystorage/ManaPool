@@ -37,7 +37,13 @@
   font-size: 12px;
 }
 
+.device-sync-actions { flex-wrap: wrap; }
+.device-sync-actions #device-sync-target { margin: 0 auto 0 0; color: var(--ink); font-size: 14px; overflow-wrap: anywhere; }
+.device-account-refresh { flex-wrap: wrap; }
+.device-account-refresh label { min-width: 0; max-width: 100%; }
+.device-account-refresh select { max-width: min(100%, 26rem); }
 #device-sync-checks { margin-top: 14px; }
+#device-sync-checks:has(#device-sync-preview[hidden]):has(#show-sync-history[hidden]) { display: none; }
 
 #device-sync-preview, #device-sync-result {
   min-width: 0;

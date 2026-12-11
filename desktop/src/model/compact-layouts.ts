@@ -5,7 +5,7 @@ import {
   antigravityFamilies, antigravityQuotas, balanceMetrics, isAntigravityArgonQuota, mainMetrics,
   ordered, preferredMetric, shortLabel, usable, windowName, type AntigravityFamily, type MetricSummary,
 } from "./metrics.ts";
-import { hasSubscriptionWindows, isBalanceProvider, supportsDevice, type Provider } from "./providers.ts";
+import { hasSubscriptionWindows, isBalanceProvider, extendedProvider, type Provider } from "./providers.ts";
 
 export function windowsLayout(
   provider: Provider,
@@ -472,7 +472,7 @@ export function recommendedLayout(
   metrics: MetricSummary[],
   wide = false,
 ): Layout {
-  if (provider === "openai-usage" || !supportsDevice(provider) || hasSubscriptionWindows(provider)) return multiWindowLayout(provider, mainMetrics(metrics, provider), wide);
+  if (provider === "openai-usage" || extendedProvider(provider) || hasSubscriptionWindows(provider)) return multiWindowLayout(provider, mainMetrics(metrics, provider), wide);
   return isBalanceProvider(provider) || balanceMetrics(metrics)
     ? balanceLayout(metrics, wide, false)
     : windowsLayout(provider, metrics, wide, false);

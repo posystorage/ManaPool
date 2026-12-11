@@ -59,8 +59,13 @@ try {
   await page.locator('[data-page="accounts"]').click();
   await page.locator('[data-account="acc_a"]').click();
   await page.locator('[data-account-tab="settings"]').click();
-  await page.getByRole('button',{name:'管理此账号刷新',exact:true}).click();
-  assert.equal(await page.locator('[data-page-view="settings"]').isVisible(),true);
+  const local = page.locator('#profile-desktop-refresh');
+  assert(await local.locator('#account-refresh-mode').isVisible());
+  assert.equal(await local.locator('#account-refresh-seconds').inputValue(), '60');
+  await local.locator('#account-refresh-seconds').fill('90');
+  await local.locator('#account-refresh-save').click();
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('aqm.desktop-refresh')).accounts.acc_a.seconds),90);
+  assert.equal(await page.locator('[data-page-view="settings"]').isVisible(),false);
   await page.locator('[data-page="accounts"]').click();
   await page.locator('#add-account').click(); await page.locator('#wizard-next').click();
   await page.getByRole('tab',{name:'导入认证资料',exact:true}).click();

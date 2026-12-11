@@ -25,19 +25,12 @@ test('OpenAI organization usage is a device-capable admin-key service', () => {
   }
 });
 
-test('both OpenAI balance templates are selectable and preserve their bindings', () => {
-  for (const [id, usage] of [['builtin-openai-usage-balance', false], ['builtin-openai-usage-balance-usage', true]] as const) {
-    const template = builtins.find(item => item.id === id);
-    assert.ok(template);
-    assert.match(template.name, usage ? /余额与用量/ : /仅余额/);
-    assert.equal(template.provider, 'openai-usage');
-    const layout = materializeTemplate(template, [{tag:'completions.input',value:0}], 'openai-usage');
-    validateLayout(layout);
-    const pair = resolveDraftLayouts('openai-usage', {});
-    pair.side = layout;
-    validateDeviceLayouts(pair);
-    assert.ok(layout.widgets.some(w => w.metric_tag === 'balance.available'));
-    assert.equal(layout.widgets.some(w => w.metric_tag === 'completions.input'), usage);
-    assert.ok(templateSample(template).some(m => m.tag === 'balance.available' && m.value === 80));
+test('organization templates only offer metrics available from the current query', () => {
+  const templates = builtins.filter(t => t.provider === 'openai-usage');
+  assert.ok(templates.length >= 2);
+  for (const template of templates) {
+    validateLayout(template.layout);
+    assert.ok(!template.layout.widgets.some(w => w.metric_tag === 'balance.available'));
+    assert.ok(!templateSample(template).some(m => m.tag === 'balance.available'));
   }
 });

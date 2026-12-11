@@ -120,6 +120,9 @@ try {
   assert.deepEqual((await calls('credential_delete_device')).map(item => item.args.reclaim), [true, false]);
   assert.equal(await page.evaluate(() => window.fixture.remote), false);
   assert.equal(await page.evaluate(() => window.fixture.local), true);
+  assert.equal(await page.locator('#account-deploy-enabled').isChecked(), false);
+  assert.equal(await page.evaluate(() => localStorage.getItem('aqm.excluded.v1:fixture-board:acc_oauth')), '1');
+  assert.equal(await page.evaluate(() => localStorage.getItem('aqm.excluded.v1:other-board:acc_oauth')), null);
   assert.match(await page.locator('#settings-auth-summary').textContent(), /设备续期凭据已移除.*2 份/);
   assert.equal((await calls('device_request')).some(item => item.args.request.op === 'account.delete'), false);
 

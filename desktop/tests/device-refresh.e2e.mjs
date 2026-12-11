@@ -32,7 +32,7 @@ try {
       if (command === "credential_status") return { owner: "desktop", has_credentials: false };
       if (command === "run_query") {
         if (args.account !== account.id) throw Error("Incorrect desktop query account");
-        return { ok: true, data: { metrics: [{ tag: "balance.available", label: "余额", value: 73, unit: "CNY" }] } };
+        return { ok: true, queried_at: 1800000020, data: { metrics: [{ tag: "balance.available", label: "余额", value: 73, unit: "CNY" }] } };
       }
       if (command === "render_card") {
         const { width, height } = args.layout;
@@ -94,6 +94,8 @@ try {
   await page.locator('[data-page="devices"]').click();
   await page.locator('[data-device-tab="connection"]').click();
   await page.locator("#device-connection-summary").getByText("HID 已连接 · AQM-123456789ABC", { exact: true }).waitFor();
+  const openDeviceTab = tab => page.locator(`[data-device-tab="${tab}"]`).click();
+  await openDeviceTab('home');
   const refresh = page.getByRole("button", { name: "在设备上查询此账号额度" });
   const message = page.locator("#message");
   const waitForMessage = text => page.waitForFunction(expected =>
@@ -102,6 +104,7 @@ try {
   await page.locator('#device-query-retry').waitFor({ state: 'visible' });
   assert.match(await page.locator('#device-refresh-target').textContent(), /无法读取设备账号/);
   await page.locator('#device-query-retry').click();
+  await openDeviceTab('home');
   await page.waitForFunction(() => document.querySelector('#device-query-account')?.value === 'acc_refresh_fixture');
   assert(await page.locator('#device-query-retry').isHidden());
   assert.match(await page.locator('#device-query-account option').nth(0).textContent(), /设备已有/);
@@ -111,11 +114,11 @@ try {
   assert(await page.locator('#device-query-sync').isVisible());
   await page.locator('#device-query-sync').click();
   assert(await page.locator('[data-device-panel="home"]').isVisible());
-  await page.locator('[data-device-tab="connection"]').click();
   await page.locator('#device-query-account').selectOption('acc_refresh_fixture');
   await page.locator('[data-page="accounts"]').click();
   await page.locator('#accounts [data-account="acc_refresh_other"]').click();
   await page.locator('[data-page="devices"]').click();
+  await openDeviceTab('home');
   assert.equal(await page.locator('#device-query-account').inputValue(), 'acc_refresh_fixture');
   await refresh.click();
   await waitForMessage("设备查询等待 Wi-Fi 连接");
@@ -149,12 +152,13 @@ try {
   await page.waitForTimeout(1200);
   assert.equal(await page.evaluate(() => window.refreshFixture.updates.length), 1);
   await page.locator('[data-page="devices"]').click();
-  await page.locator('[data-device-tab="connection"]').click();
+  await openDeviceTab('home');
 
   await page.evaluate(() => { window.refreshFixture.finishRead = undefined; });
   await setState('hold');
   await refresh.click();
   await page.waitForFunction(() => typeof window.refreshFixture.finishRead === 'function');
+  await openDeviceTab('connection');
   await page.locator('#devices').selectOption('fixture-usb-b');
   await page.locator('#connect').click();
   await page.locator('#device-connection-summary').getByText('HID 已连接 · AQM-123456789ABD', { exact: true }).waitFor();
@@ -165,18 +169,21 @@ try {
   await page.locator('#devices').selectOption('fixture-usb');
   await page.locator('#connect').click();
   await page.locator('#device-connection-summary').getByText('HID 已连接 · AQM-123456789ABC', { exact: true }).waitFor();
+  await openDeviceTab('home');
   await page.waitForFunction(() => document.querySelector('#device-query-account')?.value === 'acc_refresh_fixture');
 
   await page.evaluate(() => { window.refreshFixture.finishRead = undefined; });
   await setState('hold');
   await refresh.click();
   await page.waitForFunction(() => typeof window.refreshFixture.finishRead === 'function');
+  await openDeviceTab('connection');
   await page.locator('#connect').click();
   await page.evaluate(() => window.refreshFixture.finishRead());
   await page.waitForTimeout(200);
   assert.equal(await page.evaluate(() => window.refreshFixture.updates.length), 1);
-  assert(await refresh.isDisabled());
+  assert(await page.locator('#refresh').isDisabled());
   await page.locator('#connect').click();
+  await openDeviceTab('home');
   await page.waitForFunction(() => document.querySelector('#device-query-account')?.value === 'acc_refresh_fixture');
 
   await setState("timed-out");
@@ -228,9 +235,16 @@ try {
   await page.locator('[data-account-tab="design"]').click();
   await setState('complete');
   await page.locator('#editor-read-device-quota').click();
-  await page.waitForFunction(() => window.refreshFixture.updates.length === 3);
+  await page.waitForFunction(() => document.querySelector('#v-source').textContent.includes('设备结果回读'));
   const sources = await page.evaluate(() => window.refreshFixture.updates.slice(1).map(update => [update.source, update.metrics[0].value]));
-  assert.deepEqual(sources, [['desktop_live', 73], ['device', 42]]);
+  assert.deepEqual(sources, [['desktop_live', 73]]);
+  const kept = await page.evaluate(() => JSON.parse(localStorage.getItem('aqm.account-drafts')).acc_refresh_fixture);
+  assert.equal(kept.metrics[0].value, 73);
+  assert.equal(kept.queriedAt, 1800000020);
+  await page.locator('[data-account-tab="overview"]').click();
+  await page.locator('#overview-device-refresh').click();
+  await page.waitForFunction(() => window.refreshFixture.updates.length === 3);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('aqm.account-drafts')).acc_refresh_fixture.metrics[0].value), 73);
   console.log('PASS account overview refresh and editor device-result actions use the current account');
 } finally {
   await browser.close();

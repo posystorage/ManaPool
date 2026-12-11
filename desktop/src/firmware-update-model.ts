@@ -59,7 +59,7 @@ export function recoveryResult(hello: OtaHello, deviceId: string, oldBoot: strin
   }
   if(!['idle','aborted','failed'].includes(o.state??''))return;
   if(o.boot_state==='rolled_back') return `新固件未通过启动自检，设备已回滚；配置操作已恢复${bootChecks(hello)}`;
-  if(o.boot_state==='failed') return `新固件启动自检失败，请通过 USB BOOT 恢复${bootChecks(hello)}`;
+  if(o.boot_state==='failed') return `新固件启动自检失败，请重新连接并检查设备维护说明${bootChecks(hello)}`;
   if(o.boot_state!=='confirmed') return;
   if(!expectedHash) return '设备已重新启动并通过自检，升级在请求激活前中断。请重新选择升级包。';
   return o.running_sha256===expectedHash ? `升级成功 · ${o.running_version??''}` : '设备已重启并完成自检，仍运行其他镜像；未判定升级成功，配置操作已恢复';
@@ -77,23 +77,24 @@ function bootChecks(hello: OtaHello) {
 }
 export function firmwareDeviceState(hello: OtaHello): { label: string; blocker?: string; retry?: boolean } {
   const o = hello?.ota;
+  const initialize = 'USB BOOT 初始化将整片擦除设备。请先备份配置并取回续期凭据，再核对同版本初始化说明。';
   if (!o || o.ota_protocol !== 2)
-    return { label: '已连接 · 旧固件', blocker: '请先备份设备配置，再按 ManaPool 首次初始化说明通过 USB BOOT 整片擦除并安装支持签名升级的固件。' };
+    return { label: '已连接 · 旧固件', blocker: '当前固件不支持本版在线升级。' + initialize };
   if (o.baseline_id !== 'aqm-s3-flex-v2' || o.layout_id !== 'aqm-app4x2-res7-cfgflex-v2')
-    return { label: '已连接 · 分区布局不匹配', blocker: '请先备份设备配置，再按 ManaPool 首次初始化说明通过 USB BOOT 整片擦除并写入对应布局。' };
+    return { label: '已连接 · 分区布局不匹配', blocker: '请核对设备型号和发布包的分区布局。' + initialize };
   if (o.desktop_confirmation !== true)
-    return { label: '已连接 · 旧版 OTA', blocker: '此固件仍需设备屏幕确认。可使用与当前固件配套的旧版上位机升级，或通过 USB BOOT 恢复。' };
+    return { label: '已连接 · 旧版 OTA', blocker: '此固件仍需设备屏幕确认。请使用与当前固件配套的旧版上位机升级。' };
   if (!hello.device_id || typeof o.boot_id !== 'string' || !o.boot_id)
     return { label: '已连接 · 身份不完整', blocker: '设备或启动身份缺失，请重新连接后检查。', retry: true };
   if (o.boot_state === 'failed')
-    return { label: `已连接 · 启动自检失败${bootChecks(hello)}`, blocker: '设备启动自检失败，请通过 USB BOOT 恢复。' };
+    return { label: `已连接 · 启动自检失败${bootChecks(hello)}`, blocker: '设备启动自检失败，请重新连接并检查设备维护说明。' };
   if (o.boot_state !== 'confirmed' && o.boot_state !== 'rolled_back')
     return { label: '已连接 · 正在启动自检', blocker: '请等待设备完成启动自检。', retry: true };
   if (o.busy !== false || o.pending !== false)
     return { label: '已连接 · 升级服务忙碌', blocker: '请等待设备完成当前升级或清理。', retry: true };
   if (o.ota_signed_release !== true || o.signature_algorithm !== OTA_SIGNATURE_ALGORITHM ||
       typeof o.signing_key_sha256 !== 'string' || !sha256Pattern.test(o.signing_key_sha256))
-    return { label: '已连接 · 无可用签名公钥', blocker: '设备没有可用的 ManaPool 签名公钥，请按首次初始化说明更新固件。' };
+    return { label: '已连接 · 无可用签名公钥', blocker: '设备没有可用的 ManaPool 签名公钥。' + initialize };
   if (o.boot_state === 'rolled_back')
     return { label: `已连接 · 已回滚，可升级${bootChecks(hello)}` };
   return { label: '已连接 · 可升级' };

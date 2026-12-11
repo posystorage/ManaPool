@@ -89,6 +89,7 @@ try {
   );
   await page.locator('[data-page="accounts"]').click();
   await page.locator('[data-account="acc_studio_0"]').click();
+  await page.locator("#account-deploy-enabled").check();
   await page.locator('[data-account-tab="settings"]').click();
   const profile = page.getByRole("region", { name: "账号资料" });
   const save = profile.getByRole("button", { name: "保存账号资料" });
@@ -129,7 +130,15 @@ try {
     fullPage: true,
   });
   await page.locator('[data-page="templates"]').click();
+  assert.equal(await page.locator('[data-template-provider="current"]').getAttribute("aria-pressed"), "true");
+  assert.equal(await page.locator("#studio-templates article").count(), 4);
+  await page.locator('[data-template-provider=""]').click();
   assert((await page.locator("#studio-templates article").count()) >= 20 * 4);
+  await page.locator('#template-search').fill('Antigravity');
+  assert.equal(await page.locator("#studio-templates article").count(), 5);
+  await page.locator('#template-direction').selectOption("stack");
+  assert.equal(await page.locator("#studio-templates article").count(), 2);
+  await page.locator('#template-direction').selectOption("");
   await page.locator('[data-template-provider="antigravity"]').click();
   assert.equal(await page.locator("#studio-templates article").count(), 5);
   const before = await page.evaluate(() => JSON.parse(localStorage.getItem("aqm.account-drafts")));

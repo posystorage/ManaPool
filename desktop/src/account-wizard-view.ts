@@ -1,5 +1,6 @@
 import type { Account } from "./accounts";
 import { providers, supportsDevice, type Provider } from "./model";
+import { accessOnlyProvider, defaultDeployment } from "./model/providers";
 import { platformNames, loginKind, authHint } from "./platforms";
 import { createWizardDraft, canAdvanceWizard, wizardInputError, switchWizardMethod, type WizardDraft } from "./wizard";
 import { authOwnershipError, inspectCredentials } from "./auth";
@@ -32,6 +33,7 @@ export function mountAccountWizard(
   el("#add-account").onclick = () => openWizard();
   const dialog = document.createElement("dialog");
   dialog.className = "account-wizard";
+  dialog.setAttribute('aria-label', '添加账号');
   document.body.append(dialog);
   let draft = createWizardDraft("deepseek"),
     pending = false, cancellableStart = false;
@@ -210,6 +212,11 @@ export function mountAccountWizard(
   }
   function renderWizard(clearStatus = true) {
     if (draft.step === 3) draft.step = 2;
+    const focused = document.activeElement;
+    const restore = focused instanceof HTMLElement && dialog.contains(focused) && focused.id ? focused.id : dialog.dataset.focus;
+    if (pending && restore) dialog.dataset.focus = restore;
+    const stepChanged = dialog.dataset.step !== String(draft.step);
+    dialog.dataset.step = String(draft.step);
     const expandedFallback = dialog.querySelector<HTMLDetailsElement>('#wizard-callback-fallback')?.open ?? false;
     const previousError = !clearStatus && dialog.querySelector('#wizard-status')?.classList.contains('error');
     const previousStatus = !clearStatus
@@ -243,7 +250,7 @@ export function mountAccountWizard(
         try {
           const credentials = draft.method === 'paste' ? inspectCredentials(draft.input, draft.provider, draft.bareKind).credentials ?? {} : {};
           const service = resolveAccountService(draft.provider, draft.baseUrl, credentials);
-          summary.textContent = service.baseUrl ? `实际服务地址：${service.baseUrl}${draft.baseUrl.trim() ? '（手动指定）' : typeof credentials.base_url === 'string' && credentials.base_url ? '（来自导入资料）' : '（官方默认）'}` : servicePolicy(draft.provider).description;
+          if (service.baseUrl) summary.textContent = `实际服务地址：${service.baseUrl}${draft.baseUrl.trim() ? '（手动指定）' : typeof credentials.base_url === 'string' && credentials.base_url ? '（来自导入资料）' : '（官方默认）'}`;
         } catch { summary.textContent = '请提供有效服务地址；尚未发送请求'; }
       }
     };
@@ -280,8 +287,11 @@ export function mountAccountWizard(
         });
       };
       const explanation = document.createElement("p");
-      explanation.textContent =
-        authHint(draft.provider) + (!supportsDevice(draft.provider) ? ' 仅桌面，本轮未适配设备。' : '');
+      const methods = { key: '填写 API Key 或导入认证资料', import: '导入已有认证资料', oauth: '浏览器授权或导入认证资料', provider: '平台登录或导入认证资料' };
+      explanation.className = 'wizard-hint';
+      const capability = accessOnlyProvider(draft.provider) ? '可在访问令牌有效期内由设备查询，或只同步额度快照。'
+        : '保存后可在账号详情选择设备独立查询或仅同步额度快照。';
+      explanation.textContent = `${methods[loginKind(draft.provider)]}。${supportsDevice(draft.provider) ? capability : '此平台仅支持桌面查询。'}`;
       body.append(explanation);
     } else if (draft.step === 2) {
       const methods =
@@ -303,6 +313,8 @@ export function mountAccountWizard(
           } as Record<string, string>
         )[method];
         button.setAttribute('role', 'tab');
+        button.id = 'wizard-method-' + method;
+        button.tabIndex = draft.method === method ? 0 : -1;
         button.setAttribute('aria-selected', String(draft.method === method));
         button.disabled = pending;
         button.onkeydown = event => {
@@ -325,13 +337,19 @@ export function mountAccountWizard(
       }
       const methodHint = document.createElement('p');
       methodHint.className = 'wizard-hint';
-      methodHint.textContent = draft.method === 'oauth' ? '已选择浏览器授权；点击下方“开始授权并打开浏览器”发起登录。' : draft.method === 'key' ? '直接填写一个 API key；完整导出文件请使用“导入认证资料”。' : authHint(draft.provider);
+      methodHint.textContent = draft.method === 'oauth' ? '点击“开始授权并打开浏览器”发起登录。' : authHint(draft.provider);
       body.append(methodHint);
       input('账号名称（可选，自定义）', 'wizard-name', draft.name);
       const policy = servicePolicy(draft.provider);
       const service = document.createElement('section'); service.className = 'wizard-service';
-      const serviceTitle = document.createElement('strong'); serviceTitle.textContent = '服务配置'; service.append(serviceTitle);
-      const effective = document.createElement('p'); effective.id = 'wizard-service-effective'; effective.textContent = policy.description; service.append(effective); body.append(service);
+      const managed = policy.kind === 'managed';
+      service.classList.toggle('managed', managed);
+      if (!managed) {
+        const serviceTitle = document.createElement('strong'); serviceTitle.textContent = '服务配置'; service.append(serviceTitle);
+      }
+      const effective = document.createElement('p'); effective.id = 'wizard-service-effective';
+      effective.textContent = managed ? `服务地址由 ${platformNames[draft.provider]} 管理，无需填写。` : policy.description;
+      service.append(effective); body.append(service);
       if (policy.kind === 'optional') {
         const label = document.createElement('label'); label.textContent = '服务来源';
         const choice = document.createElement('select'); choice.id = 'wizard-service-mode'; choice.disabled = pending;
@@ -359,6 +377,10 @@ export function mountAccountWizard(
       if (policy.kind === 'required' || (policy.kind === 'optional' && draft.customService)) {
         const base = input(policy.kind === 'required' ? '服务地址（必填，可从导入资料读取）' : '自定义服务地址', 'wizard-base', draft.baseUrl);
         base.placeholder = policy.defaultUrl ?? 'https://你的服务站点';
+        base.type = 'url';
+        const hint = document.createElement('small');
+        hint.textContent = '仅支持默认 HTTPS 端口 443，请勿在地址中填写密钥。';
+        base.parentElement!.append(hint);
         service.append(base.parentElement!);
       }
       if (draft.method === "oauth") {
@@ -442,6 +464,7 @@ export function mountAccountWizard(
           if (loginKind(draft.provider) !== "key") body.append(kind);
           const file = document.createElement("input");
           file.type = "file";
+          file.setAttribute('aria-label', '从文件导入认证资料');
           file.accept = ".json,.jsonl,.txt";
           file.disabled = pending;
           let fileGeneration = 0;
@@ -526,8 +549,9 @@ export function mountAccountWizard(
       body.append(summary);
       input("备注（可选）", "wizard-remark", draft.remark);
       const note = document.createElement("p");
-      note.textContent =
-        "保存到桌面并使用推荐卡片模板，随后可继续修改静态文字和设备分配。";
+      const selected = draft.account?.deploy_enabled ?? defaultDeployment(draft.provider);
+      note.textContent = selected ? "本次只保存到桌面。此账号已纳入设备同步，后续批量下发前可在账号详情取消。"
+        : "本次只保存到桌面，默认不下发。需要时可在账号详情选择同步方式并纳入设备同步。";
       body.append(note);
     }
     const next = dialog.querySelector<HTMLButtonElement>("#wizard-next")!;
@@ -576,6 +600,11 @@ export function mountAccountWizard(
     };
     dialog.querySelector<HTMLButtonElement>('#wizard-close')!.disabled = pending && !cancellableStart;
     if (draft.step === 2 && (!previousStatus || (draft.method === 'oauth' && !previousError))) refreshInputState();
+    if (!pending && dialog.open) {
+      const prior = restore && !stepChanged ? dialog.querySelector<HTMLElement>('#' + CSS.escape(restore) + ':enabled') : null;
+      delete dialog.dataset.focus;
+      (prior ?? body.querySelector<HTMLElement>('input:enabled, select:enabled, [aria-selected="true"]'))?.focus();
+    }
     scheduleAuthorizationPoll();
   }
   dialog.addEventListener('close', () => clearTimeout(authorizationTimer));

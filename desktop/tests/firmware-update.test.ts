@@ -307,7 +307,7 @@ test('compatibility requires matching resources and a signed release trusted by 
   assert.throws(()=>checkCompatibility({...manifest, signature:''}, hello), /签名信息/);
   assert.throws(()=>checkCompatibility(manifest,{...hello,ota:{...hello.ota,boot_id:undefined}}),/启动身份/);
   assert.throws(()=>checkCompatibility(manifest,{...hello,ota:{...hello.ota,desktop_confirmation:undefined}}),/旧版上位机/);
-  assert.match(firmwareDeviceState({device_id:'old'}).blocker!,/USB BOOT/);
+  assert.match(firmwareDeviceState({device_id:'old'}).blocker!,/USB BOOT.*整片擦除.*备份配置.*取回续期凭据/);
   assert.match(firmwareDeviceState({...hello,ota:{...hello.ota,busy:true}}).label,/忙碌/);
   assert.match(firmwareDeviceState({...hello,ota:{...hello.ota,boot_state:'pending_verify'}}).label,/启动自检/);
   assert.match(firmwareDeviceState({...hello,ota:{...hello.ota,boot_state:'local_check'}}).blocker!,/等待/);

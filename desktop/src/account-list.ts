@@ -1,6 +1,7 @@
 import type { Account, Draft } from "./accounts";
 import type { CredentialStatus } from "./credential-ownership";
 import { supportsDevice } from "./model";
+import { defaultDeployment, deliveryFor } from "./model/providers";
 import { brandName, planTag } from "./overview";
 import { credentialLabel } from "./credential-label";
 import "./account-list.css";
@@ -40,8 +41,16 @@ export function renderAccountList(root: HTMLElement, accounts: Account[], option
     badges.className = "account-list-badges";
     const canDeploy = supportsDevice(account.provider);
     const deployment = document.createElement("span");
-    deployment.textContent = !canDeploy ? "仅桌面" : account.deploy_enabled !== false ? "已选下发" : "未选下发";
+    const selected = canDeploy && (account.deploy_enabled ?? defaultDeployment(account.provider));
+    deployment.textContent = !canDeploy ? "仅桌面" : selected ? "已选下发" : "未选下发";
     badges.append(deployment);
+    if (selected) {
+      const mode = document.createElement("span");
+      mode.textContent = { snapshot: "额度快照", access: "访问令牌查询", direct: "独立查询" }[
+        deliveryFor(account.provider, options.drafts[account.id]?.delivery)
+      ];
+      badges.append(mode);
+    }
     const label = credentialLabel(account, options.auth?.(account.id));
     if (label) {
       const renewal = document.createElement("span");

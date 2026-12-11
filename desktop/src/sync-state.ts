@@ -1,13 +1,15 @@
+import type { Delivery } from './model/providers.ts';
+import type { QuotaSnapshot } from './delivery.ts';
 import type { Account } from './accounts.ts';
 import type { Layout } from './model.ts';
 import type { DeviceLayouts } from './device-layouts.ts';
 import { maskDeviceAccountName } from './account-privacy.ts';
 
-export type QueryBundle = { runtime_abi: number; script: string; layout: Layout; hosts: string[]; interval_seconds: number };
-export type AccountSnapshot = { metadata: Account; bundle: QueryBundle; cards?: DeviceLayouts };
+export type QueryBundle = { snapshot_only?: boolean; runtime_abi: number; script: string; layout: Layout; hosts: string[]; interval_seconds: number };
+export type AccountSnapshot = { delivery?: Delivery; sample?: QuotaSnapshot; metadata: Account; bundle: QueryBundle; cards?: DeviceLayouts };
 export type DeviceAccount = Omit<Account, 'hide_name_on_device'> & { device_display_name?: string };
 export type DisplaySettings = { order: string[]; home_left: string | null; home_right: string | null };
-export type SyncStamp = { signature: string; accountRevision: number; bundleRevision: number };
+export type SyncStamp = { snapshot?: boolean; signature: string; accountRevision: number; bundleRevision: number };
 export type RemoteSnapshot = Omit<AccountSnapshot, 'metadata'> & { metadata: DeviceAccount; accountRevision: number; bundleRevision: number; cardsRevision?: number };
 export type Conflict = { direction: 'push' | 'pull'; id: string; name: string; reason: string };
 export type ConflictChoice = 'local' | 'device' | 'skip' | 'cancel';
@@ -33,7 +35,7 @@ export function runtimeValue(bundle: QueryBundle): Omit<QueryBundle, 'layout'> {
   return runtime;
 }
 function normalizedRuntime(bundle: Omit<QueryBundle, 'layout'>) {
-  return { runtime_abi: bundle.runtime_abi, script: bundle.script.replaceAll('\r\n', '\n'), hosts: [...bundle.hosts].sort(), interval_seconds: bundle.interval_seconds };
+  return { ...(bundle.snapshot_only ? {snapshot_only:true} : {}), runtime_abi: bundle.runtime_abi, script: bundle.script.replaceAll('\r\n', '\n'), hosts: [...bundle.hosts].sort(), interval_seconds: bundle.interval_seconds };
 }
 export function runtimeSignature(bundle: Omit<QueryBundle, 'layout'>): string {
   return canonical(normalizedRuntime(bundle));

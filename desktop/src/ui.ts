@@ -8,6 +8,7 @@ import { antigravityQuotaGroups, buildDashboardCard, type DashboardMetric } from
 import type { Account, Draft, Metric } from "./accounts";
 import { emitAppEvent } from "./app-events";
 import { supportsDevice } from "./model";
+import { accessOnlyProvider, canRenew, defaultDeployment, deliveryFor, type Delivery } from "./model/providers";
 import { platformNames, loginKind } from "./platforms";
 import { mountAccountWizard, type AccountWizardHooks } from "./account-wizard-view";
 import { brandName, formatLocalDate } from "./overview";
@@ -17,7 +18,7 @@ import type { mountWorkbench } from "./workbench";
 import "./workspace-navigation.css";
 export type OverviewContext = {
   subscription?: { plan?: string }; now?: number; status?: string; updated?: string;
-  queriedAt?: number; source?: "desktop_live" | "replay" | "device";
+  queriedAt?: number; source?: "desktop_live" | "replay" | "device" | "desktop_snapshot";
   queryState?: "idle" | "loading" | "success" | "error"; error?: string;
   templateName?: string; templateDirty?: boolean;
 };
@@ -42,6 +43,8 @@ type ShellHooks = {
   templates: () => TemplateInfo[];
   applyTemplate: (id: string, accountId: string, force: boolean) => void;
   saveDeploymentPreference: (id: string, enabled: boolean) => Promise<void>;
+  saveDelivery: (id: string, delivery: Delivery) => void | Promise<void>;
+  pushAccount: (id: string) => void | Promise<void>;
 } & AccountWizardHooks;
 export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
   const el = <T extends HTMLElement = HTMLElement>(selector: string) =>
@@ -125,22 +128,38 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
   pushAccounts.onclick = () => emitAppEvent("aqm-push-accounts");
   const deploymentNote = el("#deployment-note");
   const deployment = el<HTMLInputElement>("#account-deploy-enabled");
+  const deliveryMode = el<HTMLSelectElement>("#deployment-mode");
+  const pushCurrent = el<HTMLButtonElement>("#push-current-account");
   let savingDeployment = false;
-  deployment.onchange = async () => {
+  async function saveDeployment(changeMode: boolean) {
     const id = h.current().id;
     if (!id || savingDeployment) return;
     savingDeployment = true;
     deployment.disabled = true;
+    deliveryMode.disabled = true;
+    pushCurrent.disabled = true;
     try {
-      await h.saveDeploymentPreference(id, deployment.checked);
+      if (changeMode) await h.saveDelivery(id, deliveryMode.value as Delivery);
+      else await h.saveDeploymentPreference(id, deployment.checked);
     } catch {
       h.message("下发偏好保存失败，请重试", true);
     } finally {
       savingDeployment = false;
       update();
     }
+  }
+  deployment.onchange = () => saveDeployment(false);
+  deliveryMode.onchange = () => saveDeployment(true);
+  pushCurrent.onclick = () => {
+    if (!pushCurrent.disabled) void h.pushAccount(h.current().id);
   };
   el("#overview-refresh").onclick = h.workbench.refreshQuota;
+  el("#overview-auth").onclick = () => {
+    openAccount(h.current().id, "settings");
+    const kind = loginKind(h.current().provider);
+    if (kind === "import") el<HTMLDetailsElement>("#authentication details").open = true;
+    el(kind === "import" ? "#credentials" : kind === "key" ? "#api-key" : "#oauth-login").focus();
+  };
   const readDeviceQuota = el<HTMLButtonElement>("#editor-read-device-quota");
   readDeviceQuota.onclick = h.workbench.readDeviceResult;
   const updateEditorActions = () => {
@@ -182,7 +201,7 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     const items = report.items.map((item, index) => ({
       name: item.provider ? platformNames[item.provider] : item.stage === "设备显示安排" ? "设备显示安排" : `第 ${index + 1} 项`,
       status: item.status as string,
-      detail: [item.stage, item.owner && item.provider && loginKind(item.provider) === "oauth" ? syncOwners[item.owner] : undefined, item.code].filter(Boolean).join(" · "),
+      detail: [item.stage, item.owner && item.provider && canRenew(item.provider) ? syncOwners[item.owner] : undefined, item.code].filter(Boolean).join(" · "),
     }));
     if (report.status || report.stage || report.code) {
       items.unshift({ name: "整次同步", status: report.status ?? "", detail: [report.stage, report.code].filter(Boolean).join(" · ") });
@@ -369,14 +388,21 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     const result = el("#device-sync-result");
     if (result.dataset.device && result.dataset.device !== id) result.replaceChildren();
     el("#device-sync-preview").hidden = !path || otaActive;
-    const canPushAccounts = h.accounts().some(a => supportsDevice(a.provider) && a.deploy_enabled !== false);
+    const count = h.accounts().filter(a => supportsDevice(a.provider) && (a.deploy_enabled ?? defaultDeployment(a.provider))).length;
+    const canPushAccounts = count > 0;
+    pushAccounts.textContent = `下发已选的 ${count} 个账号`;
+    const applyHome = el<HTMLButtonElement>("#apply-home");
+    applyHome.disabled = !path || !id || otaActive;
+    applyHome.title = applyHome.disabled ? otaActive ? "固件升级完成后可应用" : "请先连接目标设备" : `仅更新 ${id} 的主页安排`;
     pushAccounts.disabled = !path || otaActive || !canPushAccounts || !syncPreviews.push?.ready;
     pushAccounts.title = otaActive ? "固件升级完成后可下发" : !path ? "请先连接设备" :
       !canPushAccounts ? "没有纳入设备同步的账号" : !syncPreviews.push?.ready ? syncPreviews.push?.summary || "正在检查同步范围…" :
       `将纳入设备同步的账号下发至 ${id}`;
     for (const button of syncActions) {
       const preview = syncPreviews[button.dataset.sync as "push" | "pull"];
-      button.disabled = !path || otaActive || !preview?.ready;
+      const pushing = button.dataset.sync === "push";
+      if (pushing) button.textContent = `下发已选的 ${count} 个账号`;
+      button.disabled = !path || otaActive || !preview?.ready || (pushing && !canPushAccounts);
       button.title = !path ? "请先连接目标设备" : otaActive ? "固件升级完成后可同步" :
         button.disabled ? preview?.summary || "正在检查同步范围…" : `目标设备 · ${id}`;
     }
@@ -389,6 +415,7 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
   window.addEventListener("aqm-ota-active", event => {
     otaActive = typeof event.detail === "boolean" ? event.detail : event.detail.active;
     updateSyncActions();
+    updateDeployment();
   });
   const homeArrangement = mountHomeArrangement(root, h);
   const updateTemplates = mountTemplateLibrary(root, { ...h,
@@ -439,7 +466,7 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     const expiry = formatLocalDate(auth.expires_at);
     const expired = typeof auth.expires_at === "number" && auth.expires_at <= Date.now() / 1000;
     const access = auth.has_access_token === true ? expired ? "AT 已过期" : expiry ? `AT 有效至 ${expiry}` : "AT 已保存 · 有效期未知" : "未配置 AT";
-    if (!supportsDevice(h.current().provider)) return { summary: access, access, refresh: "认证由桌面管理" };
+    if (!canRenew(h.current().provider)) return { summary: access, access, refresh: "授权失效后需在桌面重新导入" };
     const refresh = auth.owner ? ({
       device: auth.device_refresh_bound ? "设备负责续期" : "已回读设备访问凭据，移交归属未知",
       transfer_pending: "移交设备待确认",
@@ -456,7 +483,7 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     const owner = h.auth?.()?.owner;
     const reason = h.reclaimUnavailableReason?.();
     const provider = h.current().provider;
-    reclaim.hidden = !h.reclaim || !supportsDevice(provider) || loginKind(provider) !== "oauth";
+    reclaim.hidden = !h.reclaim || !supportsDevice(provider) || !canRenew(provider);
     reclaim.disabled = !!reason;
     reclaim.textContent = owner === "reclaim_pending" ? "继续取回续期凭据" : "取回续期凭据";
     reclaimHelp.hidden = reclaim.hidden || (!reason && owner !== "transfer_pending");
@@ -470,12 +497,12 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     el("#account-identity").textContent = [account.remark ? account.account_name : "", dashboard.brand].filter(Boolean).join(" · ");
     const verified = dashboard.verified;
     const failed = context.queryState === "error" || !!context.error;
-    const retained = failed && dashboard.metrics.length > 0;
-    const status = context.queryState === "loading" ? "查询中" : retained ? "保留上次结果" : failed ? "查询失败" : context.source === "replay" ? "离线回放" : verified ? "已验证" : context.queryState === "success" ? "查询完成" : dashboard.metrics.length ? "缓存数据" : "待查询";
+    const retained = failed && dashboard.details.length > 0;
+    const status = context.queryState === "loading" ? "查询中" : retained ? "保留上次结果" : failed ? "查询失败" : context.source === "replay" ? "离线回放" : verified ? "已验证" : context.queryState === "success" ? "查询完成" : dashboard.details.length ? "缓存数据" : "待查询";
     const container = el("#overview-metrics");
     container.replaceChildren();
-    const grouped = account.provider === "antigravity" && antigravityOverview(container, dashboard.metrics, status, retained);
-    const remaining = grouped ? dashboard.metrics.filter(metric => !metric.quotaGroup) : dashboard.metrics;
+    const grouped = account.provider === "antigravity" && antigravityOverview(container, dashboard.details, status, retained);
+    const remaining = grouped ? dashboard.details.filter(metric => !metric.quotaGroup) : dashboard.details;
     if (!grouped) {
       const line = document.createElement("div"); line.className = "studio-between";
       line.append(textElement("span", "已获取指标"), textElement("span", status, "studio-pill" + (retained ? " warning" : "")));
@@ -488,32 +515,61 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
         rows.append(row);
       }
       container.append(rows);
-    } else if (!dashboard.metrics.length) {
+    } else if (!dashboard.details.length) {
       container.append(textElement("p", "尚无可显示指标"));
     }
     const fields = document.createElement("div"); fields.className = "studio-fields overview-fields";
     fields.append(field("查询记录", dashboard.updated), field("认证状态", auth.summary), field("卡片配置", context.templateName || "当前布局", context.templateDirty ? "未保存修改" : "保存在桌面"));
     container.append(fields);
+    el("#overview-note").textContent = dashboard.note ?? "";
     const retainedText = context.queriedAt && context.source !== "replay" ? "刷新失败，显示上次成功结果。" : "刷新失败，保留已有结果。";
     el("#overview-status").textContent = retained ? `${retainedText}${dashboard.status ?? ""}` :
-      dashboard.status ?? (!verified && dashboard.metrics.length ? "当前显示上次保存的数据；刷新后可确认实际额度。" : "");
+      dashboard.status ?? (!verified && dashboard.details.length ? "当前显示上次保存的数据；刷新后可确认实际额度。" : "");
     el("#overview-status").classList.toggle("warning", failed || !!dashboard.status);
     const summary = el("#settings-auth-summary");
     summary.replaceChildren(field("访问凭据", auth.access), field("自动续期", auth.refresh));
-    if (loginKind(account.provider) === "oauth" && auth.backup) {
+    if (canRenew(account.provider) && auth.backup) {
       summary.append(field("历史续期备份", auth.backup, "历史备份用于恢复核对，桌面不会用它自动续期。"));
     }
     updateReclaimButton();
-    const refresh = el<HTMLButtonElement>("#overview-refresh"); refresh.disabled = context.queryState === "loading"; refresh.textContent = context.queryState === "loading" ? "查询中…" : "刷新额度";
+    const refresh = el<HTMLButtonElement>("#overview-refresh");
+    refresh.disabled = context.queryState === "loading";
+    refresh.textContent = refresh.disabled ? "查询中…" : "在电脑查询";
+    const expires = h.auth?.()?.expires_at;
+    const expired = typeof expires === "number" && expires * (expires > 1e12 ? 1 : 1000) <= Date.now();
+    el("#overview-auth").hidden = !expired && h.auth?.()?.state !== "missing" && !/认证|令牌|授权|登录|AUTH_|HTTP_UNAUTHORIZED/.test(context.error ?? "");
   }
   function updateDeployment() {
     const account = h.current();
     const canDeploy = !!account.id && supportsDevice(account.provider);
-    deployment.checked = canDeploy && account.deploy_enabled !== false;
-    deployment.disabled = !canDeploy || savingDeployment;
-    deploymentNote.hidden = canDeploy && account.deploy_enabled !== false;
+    const provider = account.provider;
+    const draft = h.drafts()[account.id];
+    const mode = deliveryFor(provider, draft?.delivery);
+    const legacyBalance = provider === "openai-usage" && [draft?.layout, draft?.cardLayouts?.side, draft?.cardLayouts?.stack]
+      .some(layout => layout?.widgets.some(widget => widget.metric_tag === "balance.available"));
+    el("#legacy-balance-help").hidden = !legacyBalance;
+    if (deliveryMode.dataset.provider !== provider) {
+      deliveryMode.dataset.provider = provider;
+      const options: HTMLOptionElement[] = [];
+      if (!accessOnlyProvider(provider)) options.push(new Option(canRenew(provider) ? "独立查询与续期" : "独立查询", "direct"));
+      if (canRenew(provider) || accessOnlyProvider(provider)) options.push(new Option("仅凭访问令牌查询", "access"));
+      options.push(new Option("仅同步额度快照", "snapshot"));
+      deliveryMode.replaceChildren(...options);
+    }
+    deliveryMode.value = mode;
+    deployment.checked = canDeploy && (account.deploy_enabled ?? defaultDeployment(provider));
+    deployment.disabled = deliveryMode.disabled = !canDeploy || savingDeployment || otaActive;
+    pushCurrent.disabled = deployment.disabled || !deployment.checked || !h.connection() || !h.connectionDeviceId();
+    el("#device-interval-field").hidden = !deployment.checked || mode === "snapshot";
+    const target = h.connectionDeviceId();
+    const impact = mode === "snapshot" ? "只同步已查询的额度和卡片，设备不会独立查询。"
+      : mode === "access" ? provider === "copilot" ? "复制 GitHub 根访问令牌，失效后需重新导入。" : "复制访问凭据，失效后需从电脑更新。"
+      : canRenew(provider) ? "下发时可能向设备移交续期权，电脑保留只读查询能力。"
+      : provider === "openai-usage" ? "将复制组织 Admin API Key，请核对目标设备。" : "将复制 API Key，设备可独立查询。";
     const currentDevice = remoteDeviceId && remoteDeviceId === h.connectionDeviceId();
-    deploymentNote.textContent = !canDeploy ? "仅桌面" : currentDevice && remoteIds?.has(account.id)
+    deploymentNote.textContent = !canDeploy ? "仅桌面" : deployment.checked
+      ? `${otaActive ? "固件升级中。" : target ? `目标设备 · ${target}。` : "请先连接目标设备。"}${impact}`
+      : currentDevice && remoteIds?.has(account.id)
       ? "上次读取时，当前设备仍有副本。批量同步会跳过此账号，可在资料与认证中从设备移除。"
       : "批量同步会跳过此账号。设备已有副本仍会保留，可在资料与认证中从设备移除。";
   }
@@ -552,6 +608,8 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
       summary.replaceChildren(textElement("small", "连接状态"), textElement("span", detail));
     updateSyncActions();
     updateDeployment();
+    updateLibrary();
+    homeArrangement.update();
     updateReclaimButton();
   };
   document.addEventListener("aqm-config", updateConnection);

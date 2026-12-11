@@ -1,7 +1,7 @@
 import type { Account, Draft } from './accounts.ts';
 import type { Provider } from './model.ts';
 import { antigravityFamilies, bucket, isAntigravityArgonQuota, type AntigravityFamily } from './model/metrics.ts';
-import { buildOverview, formatLocalDate, periodLabel, type OverviewMetric } from './overview.ts';
+import { buildOverview, formatLocalDate, periodLabel, timestampSeconds, type OverviewMetric } from './overview.ts';
 import { queryError } from './provider-config.ts';
 
 export type DashboardMetric = {
@@ -15,6 +15,7 @@ export type DashboardMetric = {
   quotaGroup?: AntigravityFamily | 'argon';
   windowLabel?: string;
   resetIn?: string;
+  resetSeconds?: number;
 };
 
 type DashboardSnapshot = Partial<Pick<Draft, 'metrics' | 'subscription' | 'now' | 'status' |
@@ -25,6 +26,8 @@ export type DashboardCard = {
   brand: string;
   plan: string;
   metrics: DashboardMetric[];
+  details: DashboardMetric[];
+  note?: string;
   updated: string;
   status?: string;
   verified: boolean;
@@ -76,21 +79,42 @@ function statusText(draft?: DashboardSnapshot): string | undefined {
   }
   if (draft?.status === 'partial') return '本次结果部分缺失';
   if (draft?.status && !['ok', 'success', 'ready'].includes(draft.status.toLowerCase())) {
-    return '查询结果包含未识别状态，请查看账号详情。';
+    return '查询状态未知，请在设置与诊断中查看查询日志。';
   }
   if (draft?.source === 'replay') return '离线回放数据，尚未验证真实账号';
   if (draft?.metrics?.length && !draft.source) return '缓存数据，来源未知';
 }
 
+/** Keep the complete result for the account page, including model-level quotas. */
+export function dashboardSummary(card: DashboardCard) {
+  const candidates = card.metrics.length ? card.metrics : card.details;
+  const barsOnly = candidates.every(metric => metric.percent !== undefined);
+  const limit = barsOnly ? 6 : 4;
+  const visible = candidates.slice(0, limit);
+  if (visible.length < candidates.length) {
+    // Keep the first (primary) metric and the earliest reset even when it arrived last.
+    const earliest = candidates.filter(m => m.resetSeconds !== undefined)
+      .sort((a, b) => a.resetSeconds! - b.resetSeconds!)[0];
+    if (earliest && !visible.includes(earliest)) visible[limit - 1] = earliest;
+  }
+  // A pair of leading quotas can share a row above full-width balances or dates.
+  const columns = visible.length > 2 && visible.slice(0, 2).every(metric => metric.percent !== undefined);
+  return { visible, columns, hidden: card.details.length - visible.length };
+}
+
 export function buildDashboardCard(account: Account, draft?: DashboardSnapshot, now = Date.now() / 1000): DashboardCard {
   const overview = buildOverview({ account, metrics: draft?.metrics ?? [], context: { ...draft, now } });
   const antigravity = account.provider === 'antigravity';
-  const shown = antigravity ? (overview.primary ? [overview.primary, ...overview.auxiliary] : []) : overview.details;
+  const selected = [overview.primary, ...overview.auxiliary].filter((m): m is OverviewMetric => !!m);
+  const shown = account.provider === 'deepseek' && selected.length
+    ? [...selected, ...overview.details.filter(m => !selected.some(s => s.tag === m.tag))]
+    : overview.details;
   const labelCounts = new Map<string, number>();
+  const currencies = new Set(shown.filter(m => m.tag.startsWith('balance.')).map(m => m.unit).filter(Boolean));
   for (const metric of shown) {
     labelCounts.set(metric.label, (labelCounts.get(metric.label) ?? 0) + 1);
   }
-  const metrics = shown.map(metric => {
+  const details = shown.map(metric => {
     const reset = [metric.resetIn, metric.resetAt].filter(Boolean).join(' · ') || undefined;
     const identity = (labelCounts.get(metric.label) ?? 0) > 1 ?
       [metric.pool, metric.tag].filter(Boolean).join(' · ') : undefined;
@@ -100,18 +124,22 @@ export function buildDashboardCard(account: Account, draft?: DashboardSnapshot, 
     const quotaGroup = antigravity
       ? (isAntigravityArgonQuota(metric.raw) ? 'argon' as const : bucket(metric.raw)?.family)
       : undefined;
+    const label = account.provider === 'deepseek' && currencies.size > 1 && metric.tag.startsWith('balance.') && metric.unit
+      ? `${metric.label} · ${metric.unit}` : metric.label;
     return {
-      tag: metric.tag, label: metric.label, text, percent, valueIsRemainingPercent, reset, identity, quotaGroup,
+      tag: metric.tag, label, text, percent, valueIsRemainingPercent, reset, identity, quotaGroup,
       windowLabel: quotaGroup && quotaGroup !== 'argon' ? periodLabel(metric.raw) : undefined,
-      resetIn: metric.resetIn,
+      resetIn: metric.resetIn, resetSeconds: timestampSeconds(metric.raw.reset_at),
     };
   });
+  const metrics = antigravity ? selected.flatMap(m => details.find(d => d.tag === m.tag) ?? []) : details;
   const updatedAt = formatLocalDate(draft?.queriedAt);
   const source = draft?.source === 'desktop_live' ? '桌面' : draft?.source === 'device' ? '设备' :
-    draft?.source === 'replay' ? '离线回放' : undefined;
+    draft?.source === 'desktop_snapshot' ? '设备保存的电脑快照' : draft?.source === 'replay' ? '离线回放' : undefined;
   const dataUpdated = formatLocalDate(draft?.updated);
   const updated = updatedAt ? `${draft?.source === 'replay' ? '上次回放' : '上次成功查询'} ${updatedAt}${source ? ` · ${source}` : ''}` :
     draft?.source === 'replay' ? '尚无回放时间 · 离线回放' :
     dataUpdated ? `数据更新时间 ${dataUpdated} · 查询时间未知` : '尚无成功查询记录';
-  return { account, brand: overview.brand, plan: overview.plan, metrics, updated, status: statusText(draft), verified: overview.verified };
+  return { account, brand: overview.brand, plan: overview.plan, metrics, details, updated,
+    status: statusText({ ...draft, status: overview.status }), note: overview.note, verified: overview.verified };
 }

@@ -79,8 +79,16 @@ try {
     const { hide_name_on_device, ...original } = account;
     let metadata = { ...original, revision: 1 }, supported = true;
     const writes = [], unexpected = [], reports = [];
-    window.__TAURI_INTERNALS__ = { invoke: async (command, { request }) => {
-      if (command === 'credential_transfer') return { owner: 'device', revision: 1, changed: false };
+    const version = 'a'.repeat(64);
+    window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
+      const { request } = args;
+      if (command === 'credential_status') return {
+        owner: 'device', device_id: 'privacy-device', device_refresh_bound: true, approval_version: version,
+      };
+      if (command === 'credential_transfer') {
+        if (args.deviceId !== 'privacy-device' || args.approvalVersion !== version) unexpected.push('target or version');
+        return { owner: 'device', revision: 1, changed: false };
+      }
       if (command !== 'device_request') {
         unexpected.push(command);
         throw Error(`Unexpected credential or renderer call ${command}`);
@@ -90,9 +98,12 @@ try {
         case 'hello': result = { protocol: supported ? 3 : 2, device_id: 'privacy-device', max_accounts: 16, capabilities: {
           account_registry: true, query_runtime: true, card_layout_v3: true, dual_card_layout: true, large_card_layout: true,
           card_metric_visibility: true, card_date_time_colon: true, account_display_privacy: supported, deferred_bundle_activation: supported,
+          credential_backup: true, credential_reclaim: true,
         } }; break;
         case 'account.list': result = { accounts: [metadata] }; break;
-        case 'record.get': result = { revision: 1, value: bundle }; break;
+        case 'record.get': result = request.kind === 'credentials'
+          ? { revision: 1, redacted: true, has_refresh_token: true }
+          : { revision: 1, value: bundle }; break;
         case 'cards.get': result = { revision: 1, value: cards }; break;
         case 'account.put':
           if (request.revision !== metadata.revision) throw Error('Expected compare-and-swap metadata revision');

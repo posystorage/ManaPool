@@ -1,4 +1,5 @@
 import { appVersion } from "./app-version";
+import { glmPlanServices } from "./account-service";
 import { renderDeviceWorkspace } from "./device-workspace";
 
 function navigation() {
@@ -17,6 +18,7 @@ function cardDesign() {
     <section data-account-view="design" hidden>
       <div class="toolbar">
         <button type="button" id="editor-read-device-quota">读取设备额度</button>
+        <span id="legacy-balance-help" role="status" hidden>组织查询不提供账户余额。请选择「应用推荐布局」改用本月费用和用量。</span>
         <span class="studio-editor-note">布局编辑自动保存在本机</span>
         <select id="size" aria-label="卡片布局方向"></select>
       </div>
@@ -85,8 +87,9 @@ function accountSettings() {
         </div>
       </section>
       <section id="account-refresh-settings" class="studio-box studio-account-refresh">
-        <h2>查询间隔</h2>
-        <label>设备独立查询间隔（秒，60–86400；设备串行执行）<input id="v-interval" type="number" value="300" min="60" max="86400"></label>
+        <h2>刷新设置</h2>
+        <div id="profile-desktop-refresh"></div>
+        <label id="device-interval-field">设备独立查询间隔（秒，60–86400）<input id="v-interval" type="number" value="300" min="60" max="86400"><small>设备串行查询，下发后生效。</small></label>
       </section>
       <section id="authentication">
         <h2>当前账号认证</h2>
@@ -94,9 +97,12 @@ function accountSettings() {
         <button id="credential-reclaim" aria-describedby="credential-reclaim-help" hidden>取回续期凭据</button>
         <p id="credential-reclaim-help" hidden></p>
         <div id="api-key-auth">
-          <label>API 基础地址<input id="api-base-url" type="url"></label>
-          <label>API key<input id="api-key" type="password" autocomplete="off"></label>
-          <button id="import-api-key">保存 API key</button>
+          <label id="api-base-url-field" for="api-base-url" hidden><span id="api-base-url-label">HTTPS 服务地址</span><input id="api-base-url" type="url" autocomplete="off" aria-describedby="api-service-help"></label>
+          <label id="api-region-field" for="api-region" hidden>服务地区<select id="api-region">${glmPlanServices.map(service => `<option value="${service.url}">${service.name}</option>`).join("")}</select></label>
+          <p id="api-service-help"></p>
+          <label id="api-key-label" for="api-key">API Key</label>
+          <input id="api-key" type="password" autocomplete="off">
+          <button id="import-api-key">验证并保存 API Key</button>
         </div>
         <div id="oauth-auth">
           <div id="oauth-state" role="status">尚未登录</div>
@@ -124,8 +130,8 @@ function accountSettings() {
         </details>
       </section>
       <div class="studio-danger-actions">
-        <button id="delete-account" class="danger">删除本地账号</button>
-        <button id="remove-device-account" class="danger">从设备移除此账号</button>
+        <section><h3>设备副本</h3><p>保留本机账号，移除前请核对目标设备和续期归属。</p><button id="remove-device-account" class="danger">从设备移除此账号</button></section>
+        <section><h3>本机账号</h3><p>删除本机账号前，请单独处理设备副本。</p><button id="delete-account" class="danger">删除本地账号</button></section>
       </div>
     </section>`;
 }
@@ -137,7 +143,7 @@ function accountsPage() {
         <div><h1>账号管理</h1><small id="account-count"></small></div>
         <div class="studio-page-actions">
           <button id="add-account" class="primary">添加账号</button>
-          <button id="push-accounts" type="button" disabled>一键下发账号</button>
+          <button id="push-accounts" type="button" disabled>下发已选账号</button>
           <button id="restore-imports">恢复未保存认证</button>
         </div>
       </div>
@@ -154,16 +160,29 @@ function accountsPage() {
           <div class="studio-identity-title"><h1 id="title">账号</h1><span id="account-plan-badge" class="studio-pill"></span></div>
           <small id="account-identity"></small>
         </div>
-        <button id="overview-refresh">刷新额度</button>
+        <div class="toolbar overview-query-actions">
+          <button id="overview-refresh" class="primary">在电脑查询</button>
+          <button id="overview-device-refresh" aria-describedby="overview-device-target" disabled>在设备查询</button>
+        </div>
       </div>
-      <label class="studio-deploy check-label"><input id="account-deploy-enabled" type="checkbox" checked>纳入设备同步 <small>偏好自动保存。实际变更以设备同步为准。</small></label>
-      <p id="deployment-note" hidden></p>
+      <div class="studio-deploy">
+        <label class="check-label"><input id="account-deploy-enabled" type="checkbox">纳入设备同步</label>
+        <label for="deployment-mode">同步方式</label>
+        <select id="deployment-mode" aria-describedby="deployment-note"></select>
+        <button type="button" id="push-current-account" aria-describedby="deployment-note" disabled>下发此账号</button>
+      </div>
+      <p id="deployment-note" role="status"></p>
       <nav class="studio-tabs">
         <button data-account-tab="overview">额度概览</button>
         <button data-account-tab="settings">资料与认证</button>
         <button data-account-tab="design">卡片布局</button>
       </nav>
-      <section data-account-view="overview"><div id="overview-metrics"></div><p id="overview-status" role="status"></p></section>
+      <section data-account-view="overview">
+        <p id="overview-device-target"></p>
+        <p id="overview-device-status" role="status"></p>
+        <div id="overview-metrics"></div><p id="overview-note"></p><p id="overview-status" role="status"></p>
+        <button id="overview-auth" type="button" hidden>检查或更新认证</button>
+      </section>
       ${cardDesign()}
       ${accountSettings()}
     </section>`;
@@ -270,7 +289,13 @@ export function renderDesktopView(root: HTMLElement) {
         ${renderDeviceWorkspace()}
         <section data-page-view="templates" hidden>
           <div class="studio-pagehead"><h1>卡片模板</h1><small>按供应商浏览 · 使用示例数据预览</small></div>
+          <div class="template-filters">
+            <label>搜索平台或模板<input id="template-search" type="search" placeholder="平台、模板名称" autocomplete="off"></label>
+            <label>布局方向<select id="template-direction"><option value="">全部方向</option><option value="side">左右布局</option><option value="stack">上下布局</option></select></label>
+            <label class="check-label"><input type="checkbox" id="template-bindable">可绑定当前指标</label>
+          </div>
           <div id="template-providers" class="toolbar" aria-label="筛选模板供应商"></div>
+          <p id="template-result" role="status"></p>
           <div id="studio-templates"></div>
         </section>
         ${logsPage()}

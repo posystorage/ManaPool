@@ -196,7 +196,8 @@ try {
   await page.waitForFunction(() => document.querySelector('#v-source').textContent.includes('示例排版'));
   await page.evaluate(r => { window.pendingQuery(r); delete window.pendingQuery; }, result);
   await page.waitForFunction(() => JSON.parse(localStorage.getItem('aqm.account-drafts')).acc_a.queryState === 'success');
-  assert.equal((await saved('acc_a')).metrics[0].value, 4.32);
+  assert.equal((await saved('acc_a')).metrics[0].value, 17.5, 'An untimed result must not replace a later timestamped sample');
+  assert.equal((await saved('acc_a')).queriedAt, 1800000010);
   assert.match(await page.locator('#v-source').textContent(), /示例排版/);
   // Query completes, but native rendering returns only after navigating away and back.
   await page.evaluate(() => {

@@ -120,7 +120,13 @@ try {
   assert.equal(await page.evaluate(() => window.otaMock.calls.filter(call => call[0] === 'rom_boot_devices').length), 0);
   await page.locator('[data-device-tab="maintenance"]').click();
   await page.getByText('检测到 ESP32 USB 下载接口（COM7）', {exact:true}).waitFor({ timeout: 1500 });
-  await page.getByText('Flash-ESP32-recovery.cmd', {exact:true}).waitFor();
+  const help = page.locator('#ota-rom-help');
+  await help.getByText('Flash-ManaPool-initialize.cmd', {exact:true}).waitFor();
+  assert.match(await help.innerText(), /先恢复连接[\s\S]+整片擦除[\s\S]+清除设备账号[\s\S]+备份配置并取回续期凭据/);
+  assert.match(await help.innerText(), /ManaPool-initialization\.hex/);
+  assert.doesNotMatch(await help.innerText(), /Flash-ESP32-recovery/);
+  assert(await help.locator('#ota-project').isVisible());
+  assert.equal(await page.locator('#project-link').getAttribute('href'), 'https://github.com/posystorage/ManaPool');
   assert.equal(await page.locator('#ota-start').isDisabled(),true);
   await page.locator('[data-device-tab="home"]').click();
   await page.evaluate(()=>{ const x=window.otaMock; x.ports=['COM8']; x.holdRom=true; });

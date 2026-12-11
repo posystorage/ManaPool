@@ -1,9 +1,9 @@
 import type { Layout } from "../card-layout.ts";
-import { antigravityArgonLayout, antigravityQuotaLayout } from "./antigravity-layouts.ts";
+import { antigravityQuotaLayout } from "./antigravity-layouts.ts";
 import { shell, widget } from "./layout-widgets.ts";
 import {
-  antigravityFamilies, antigravityQuotas, balanceMetrics, isAntigravityArgonQuota, mainMetrics,
-  ordered, preferredMetric, shortLabel, usable, windowName, type AntigravityFamily, type MetricSummary,
+  antigravityFamilies, antigravityQuotas, balanceMetrics, mainMetrics,
+  preferredMetric, shortLabel, usable, windowName, type AntigravityFamily, type MetricSummary,
 } from "./metrics.ts";
 import { hasSubscriptionWindows, isBalanceProvider, extendedProvider, type Provider } from "./providers.ts";
 
@@ -13,10 +13,6 @@ export function windowsLayout(
   wide: boolean,
   detail: boolean,
 ): Layout {
-  if (provider === "antigravity") {
-    const argon = ordered(metrics).find(isAntigravityArgonQuota);
-    if (argon) return antigravityArgonLayout(metrics, argon, wide);
-  }
   const shown = mainMetrics(metrics, provider);
   if (shown.length > 2 && provider === "codex" || provider === "antigravity" && shown.some(m => windowName(m) && !["5h", "week"].includes(windowName(m)!)))
     return multiWindowLayout(provider, shown, wide);

@@ -470,8 +470,7 @@ dialog button {
 .antigravity-overview { margin-bottom: 20px; }
 .quota-overview-heading { color: var(--muted); font-size: 12px; margin-bottom: 12px; }
 .quota-overview-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }
-.quota-overview-family, .quota-argon { min-width: 0; padding: 14px 16px; border: 1px solid var(--line); border-radius: 8px; }
-.quota-argon { margin-bottom: 16px; background: var(--tint); }
+.quota-overview-family { min-width: 0; padding: 14px 16px; border: 1px solid var(--line); border-radius: 8px; }
 .studio-shell .quota-overview-family h3 { margin: 0 0 10px; color: var(--ink); font-size: 15px; font-weight: 600; }
 .quota-overview-row + .quota-overview-row { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
 .quota-window { font-size: 12px; }
@@ -927,10 +926,6 @@ dialog :focus-visible {
   background: #3a3841;
 }
 
-.studio-shell .quota-argon {
-  background: #302c39;
-}
-
 .studio-shell #overview-status.warning,
 .studio-shell #v-validity {
   color: #e1b48f;
@@ -1092,6 +1087,95 @@ dialog .error { color: var(--error); }
 
 .studio-shell .resize-handle {
   border-color: #a596c4;
+}
+
+.editor-actions, .editor-actions button, .studio-shell .editor-hints {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.editor-actions svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.studio-shell #editor-save-status[data-state="failed"] { color: #ffb4ad; }
+.studio-shell #editor-save-status[data-state="editing"] { color: #ffda9d; }
+.studio-shell .editor-hints { margin: 8px 0 4px; font-size: 11px; cursor: pointer; }
+.studio-shell .editor-hints input { margin: 0; width: auto; }
+.studio-shell #editor-key-help { color: var(--muted); font-size: 11px; }
+.studio-shell #card:focus-visible { outline: 2px solid #a596c4; }
+.studio-shell .hit-overlay[data-hint]::before {
+  content: attr(data-hint);
+  display: block;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+  font-size: calc(10px * var(--editor-zoom, 1));
+  line-height: calc(14px * var(--editor-zoom, 1));
+  color: #777982;
+  background-color: #e5e6eb9e;
+  outline: 1px dashed #a8a9b3;
+  outline-offset: -1px;
+  pointer-events: none;
+}
+.studio-shell .hit-overlay[data-hint=""]::before {
+  background: repeating-linear-gradient(135deg, #c8c9ce 0 2px, #ebecf0 2px 5px);
+}
+.studio-shell .hit-overlay.selected {
+  z-index: 1;
+  outline: 2px solid #9278c0;
+  outline-offset: -1px;
+}
+.studio-shell .hit-overlay.selected::before { outline: none; }
+.studio-shell .hit-overlay .resize-handle {
+  width: 9px;
+  height: 9px;
+  max-height: 100%;
+  min-height: 5px;
+  max-width: 100%;
+  background: #fff;
+  border-color: #7253ac;
+}
+.studio-shell #layers {
+  grid-template-columns: minmax(0, 1fr);
+  max-height: 118px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.studio-shell #layers button { min-width: 0; font-size: 11px; white-space: nowrap; }
+.studio-shell #layers button[data-status]:not([data-status=""])::before {
+  content: attr(data-status);
+  float: right;
+  color: var(--muted);
+  margin-left: 5px;
+  font-weight: 400;
+}
+.studio-shell #properties {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.studio-shell #properties > * { grid-column: 1 / -1; min-width: 0; margin: 0; }
+.studio-shell #properties > label:nth-child(-n+4) { grid-column: auto; }
+.studio-shell #properties input, .studio-shell #properties select { padding: 5px; font-size: 12px; }
+.studio-shell #properties label:has(input[type="checkbox"]) { display: flex; align-items: center; gap: 6px; }
+.studio-shell #properties label input[type="checkbox"] { width: auto; margin: 0; }
+.studio-shell #properties p { font-size: 11px; line-height: 1.65; }
+@media (min-width: 1231px) {
+  .studio-shell [data-account-view="design"][data-tall-zoom="true"] .properties {
+    max-height: 620px;
+  }
+  .studio-shell [data-account-view="design"][data-tall-zoom="true"] #layers {
+    max-height: 174px;
+  }
 }
 
 

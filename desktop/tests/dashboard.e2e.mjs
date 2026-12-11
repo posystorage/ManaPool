@@ -12,7 +12,7 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await page.route(/^https?:\/\/(?!127\.0\.0\.1:)/, route => route.abort());
   await page.addInitScript(() => {
-    const providers = ['deepseek', 'antigravity', 'codex', 'openai-usage', 'claude', 'deepseek', 'codex'];
+    const providers = ['deepseek', 'antigravity', 'codex', 'openai-usage', 'claude', 'deepseek', 'codex', 'antigravity'];
     const accounts = providers.map((provider, i) => ({
       id: 'fixture_' + i, provider, account_name: i === 2 ? 'synthetic'.repeat(16) : '样例账号 ' + (i + 1),
       remark: '', enabled: true, deploy_enabled: true,
@@ -23,7 +23,7 @@ try {
       ['granted_balance', 'topped_up_balance', 'total_balance'].map((key, i) => ({
         tag: 'balance.CNY.' + key, label: key, value: [2, 14, 16][i], unit: 'CNY',
       })),
-      ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'].map(pool => ({
+      ['gemini-argon-wtu-weekly', 'gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'].map(pool => ({
         ...quota('quota.' + pool, pool), pool, window: pool.endsWith('5h') ? '5h' : 'week',
       })),
       Array.from({ length: 7 }, (_, i) => quota('general.' + i, '窗口 ' + (i + 1))),
@@ -38,6 +38,7 @@ try {
         { tag: 'reset_credits.available_count', label: '重置卡', value: 1, unit: '次' },
         { tag: 'reset_credits.next_expires_at', label: '最近到期', value: reset, unit: 'timestamp' },
         { tag: 'extra', label: '其他', value: 10, unit: '次' }],
+      [quota('quota.gemini-argon-wtu-weekly', '旧版额度')],
     ];
     localStorage.setItem('aqm.accounts', JSON.stringify(accounts));
     localStorage.setItem('aqm.account-drafts', JSON.stringify(Object.fromEntries(data.map((metrics, i) => [
@@ -59,6 +60,9 @@ try {
     const sizes = await card(0).locator('.dashboard-metric-value').evaluateAll(nodes => nodes.map(n => parseFloat(getComputedStyle(n).fontSize)));
     assert(sizes[0] > sizes[1] && sizes[1] === sizes[2]);
     assert.equal(await card(1).locator('.dashboard-quota-family').count(), 2);
+    assert.equal(await card(1).getByRole('progressbar').count(), 4);
+    assert.doesNotMatch(await card(1).innerText(), /argon/i);
+    assert.match(await card(1).innerText(), /还有 1 项/);
     assert.equal(await card(2).getByRole('progressbar').count(), 6);
     assert.match(await card(2).innerText(), /还有 1 项/);
     assert.equal(await card(3).locator('.dashboard-status').count(), 0);
@@ -73,6 +77,8 @@ try {
     assert.equal(await card(6).locator('.dashboard-full-row').count(), 2);
     assert(await card(6).locator('.dashboard-metric-value').evaluateAll(values => values.every(el => el.scrollWidth <= el.clientWidth)));
     assert.match(await card(6).innerText(), /最近到期/);
+    assert.match(await card(7).innerText(), /查看 1 项明细/);
+    assert.equal(await card(7).getByRole('progressbar').count(), 0);
     const boxes = await page.locator('.dashboard-card').evaluateAll(cards => cards.map(el => {
       const bounds = el.getBoundingClientRect();
       const last = el.querySelector('.dashboard-metric:last-child')?.getBoundingClientRect();
@@ -88,6 +94,16 @@ try {
     await page.screenshot({ path: `test-results/dashboard-${width}.png` });
     await card(6).scrollIntoViewIfNeeded();
     await page.screenshot({ path: `test-results/dashboard-mixed-${width}.png` });
+    await card(7).click();
+    assert.equal(await page.locator('.antigravity-overview').count(), 0);
+    assert.match(await page.locator('.overview-metric-list').innerText(), /旧版额度/);
+    await page.locator('[data-page="dashboard"]').click();
+    await card(1).click();
+    assert.equal(await page.locator('#overview-metrics .quota-overview-family').count(), 2);
+    assert.equal(await page.locator('.antigravity-overview .overview-detail-row').count(), 4);
+    assert.doesNotMatch(await page.locator('.antigravity-overview').innerText(), /argon/i);
+    assert.match(await page.locator('.overview-metric-list [data-metric-tag="quota.gemini-argon-wtu-weekly"]').innerText(), /62%/);
+    await page.locator('[data-page="dashboard"]').click();
     await card(2).press('Enter');
     assert.equal(await page.locator('#overview-metrics .overview-detail-row').count(), 7);
     await page.locator('[data-page="dashboard"]').click();

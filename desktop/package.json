@@ -7,7 +7,7 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
     "test": "node --experimental-strip-types --test --test-concurrency=2 tests/*.test.ts",
-    "test:ui": "node tests/editor.e2e.mjs && node tests/preview.e2e.mjs",
+    "test:ui": "node tests/editor.e2e.mjs && node tests/editor-operations.e2e.mjs && node tests/preview.e2e.mjs",
     "test:desktop": "node tests/desktop.e2e.mjs",
     "test:studio": "node tests/studio.e2e.mjs",
     "test:redesign": "node tests/redesign-native.e2e.mjs",

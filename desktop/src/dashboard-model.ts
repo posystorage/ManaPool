@@ -1,6 +1,6 @@
 import type { Account, Draft } from './accounts.ts';
 import type { Provider } from './model.ts';
-import { antigravityFamilies, bucket, isAntigravityArgonQuota, type AntigravityFamily } from './model/metrics.ts';
+import { antigravityFamilies, bucket, isLegacyArgonMetric, type AntigravityFamily } from './model/metrics.ts';
 import { buildOverview, formatLocalDate, periodLabel, timestampSeconds, type OverviewMetric } from './overview.ts';
 import { queryError } from './provider-config.ts';
 
@@ -12,7 +12,7 @@ export type DashboardMetric = {
   valueIsRemainingPercent: boolean;
   reset?: string;
   identity?: string;
-  quotaGroup?: AntigravityFamily | 'argon';
+  quotaGroup?: AntigravityFamily;
   windowLabel?: string;
   resetIn?: string;
   resetSeconds?: number;
@@ -34,13 +34,12 @@ export type DashboardCard = {
 };
 
 export function antigravityQuotaGroups(metrics: DashboardMetric[]) {
-  const argon = metrics.find(metric => metric.quotaGroup === 'argon');
   const groups = antigravityFamilies.map(family => ({
     name: family === 'gemini' ? 'Gemini' : 'Claude',
     metrics: metrics.filter(metric => metric.quotaGroup === family),
   })).filter(group => group.metrics.length);
   const other = metrics.filter(metric => !metric.quotaGroup);
-  return { argon, groups, other };
+  return { groups, other };
 }
 
 function failureReason(error: string): string {
@@ -87,7 +86,7 @@ function statusText(draft?: DashboardSnapshot): string | undefined {
 
 /** Keep the complete result for the account page, including model-level quotas. */
 export function dashboardSummary(card: DashboardCard) {
-  const candidates = card.metrics.length ? card.metrics : card.details;
+  const candidates = card.metrics;
   const barsOnly = candidates.every(metric => metric.percent !== undefined);
   const limit = barsOnly ? 6 : 4;
   const visible = candidates.slice(0, limit);
@@ -121,18 +120,18 @@ export function buildDashboardCard(account: Account, draft?: DashboardSnapshot, 
     const text = metric.raw.status === 'expires' ? formatLocalDate(metric.raw.value) ?? metric.text : metric.text;
     const percent = metricPercent(account.provider, metric);
     const valueIsRemainingPercent = percent !== undefined && metric.raw.unit === '%' && Number(metric.raw.value) === percent;
-    const quotaGroup = antigravity
-      ? (isAntigravityArgonQuota(metric.raw) ? 'argon' as const : bucket(metric.raw)?.family)
-      : undefined;
+    const quotaGroup = antigravity ? bucket(metric.raw)?.family : undefined;
     const label = account.provider === 'deepseek' && currencies.size > 1 && metric.tag.startsWith('balance.') && metric.unit
       ? `${metric.label} · ${metric.unit}` : metric.label;
     return {
       tag: metric.tag, label, text, percent, valueIsRemainingPercent, reset, identity, quotaGroup,
-      windowLabel: quotaGroup && quotaGroup !== 'argon' ? periodLabel(metric.raw) : undefined,
+      windowLabel: quotaGroup ? periodLabel(metric.raw) : undefined,
       resetIn: metric.resetIn, resetSeconds: timestampSeconds(metric.raw.reset_at),
     };
   });
-  const metrics = antigravity ? selected.flatMap(m => details.find(d => d.tag === m.tag) ?? []) : details;
+  const metrics = !antigravity ? details : selected.length
+    ? selected.flatMap(m => details.find(d => d.tag === m.tag) ?? [])
+    : details.filter((_, index) => !isLegacyArgonMetric(shown[index].raw));
   const updatedAt = formatLocalDate(draft?.queriedAt);
   const source = draft?.source === 'desktop_live' ? '桌面' : draft?.source === 'device' ? '设备' :
     draft?.source === 'desktop_snapshot' ? '设备保存的电脑快照' : draft?.source === 'replay' ? '离线回放' : undefined;

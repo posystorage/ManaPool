@@ -6,6 +6,7 @@ import {
   materializeTemplate,
   legacyAntigravityTemplateMode,
   isAntigravityArgonQuota,
+  isLegacyArgonMetric,
   preferredMetric,
   recommendedCard,
   recommendedLayout,
@@ -14,12 +15,17 @@ import {
 } from "../src/model.ts";
 import {
   autoDraftLayout,
+  accountDraft,
   migrateAntigravityLayouts,
   newAccount,
   upgradeBuiltinScript,
   type Draft,
   type Metric,
 } from "../src/accounts.ts";
+
+import { deviceDefaultLayout, migrateAntigravityLayout } from "../src/device-card-defaults.ts";
+import { tallCardHeader, widget } from "../src/model/layout-widgets.ts";
+import { resolveDraftLayouts } from "../src/device-layouts.ts";
 
 const four: Metric[] = ["3p-5h", "3p-weekly", "gemini-5h", "gemini-weekly"].map((pool) => ({
   tag: `quota.${pool}`, label: pool, pool,
@@ -44,7 +50,7 @@ function noOverlap(layout: Layout) {
       assert(!(a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height), `${a.id}/${b.id}`);
     }
 }
-function builtin(mode: "narrow" | "wide" | "detail" | "rows", metrics = four): Layout {
+function builtin(mode: "narrow" | "wide" | "detail" | "rows" | "wide-column", metrics = four): Layout {
   return materializeTemplate(builtins.find((template) => template.id === `builtin-antigravity-${mode}`)!, metrics, "antigravity");
 }
 function storage() {
@@ -89,39 +95,40 @@ test("only complete previous Antigravity builtins adopt the enlarged automatic l
     assert.deepEqual(drafts, snapshot);
     assert.deepEqual(autoDraftLayout("antigravity", drafts[account.id], four), drafts[account.id].layout);
     const updated = autoDraftLayout("antigravity", drafts[account.id], five);
-    assert.deepEqual(new Set(values(updated)), new Set(five.map((m) => m.tag)));
+    assert.deepEqual(new Set(values(updated)), new Set(four.map((m) => m.tag)));
     noOverlap(updated);
   }
 });
 
-test("verified Argon pool has its own section beside or above the original families within 24 widgets", () => {
-  assert.equal(preferredMetric(five, "antigravity")?.tag, argon.tag);
-  for (const mode of ["narrow", "wide", "detail", "rows"] as const) {
-    const layout = builtin(mode, five), wide = mode === "wide";
+test("every built-in ignores legacy Argon, keeps four complete windows and separates the header", () => {
+  assert.equal(preferredMetric(five, "antigravity")?.tag, "quota.gemini-5h");
+  for (const mode of ["narrow", "wide", "detail", "rows", "wide-column"] as const) {
+    const layout = builtin(mode, five);
     noOverlap(layout);
-    assert.deepEqual(new Set(values(layout)), new Set(five.map((m) => m.tag)));
+    assert.deepEqual(layout, builtin(mode, four));
+    assert.deepEqual(layout, builtin(mode, [...five].reverse()));
+    assert.deepEqual(new Set(values(layout)), new Set(four.map((m) => m.tag)));
     assert(layout.widgets.length <= 24);
-    assert(layout.widgets.some((w) => w.text === "Argon"));
-    assert.equal(layout.widgets.find((w) => w.id === "pool0")?.text, "Gemini");
-    assert.equal(layout.widgets.find((w) => w.id === "pool1")?.text, "Claude");
-    assert.equal(layout.widgets.filter((w) => w.type === "bar").length, mode === "narrow" || mode === "detail" ? 5 : 4);
-    assert.equal(layout.widgets.filter((w) => w.binding === "reset_in").length, 4);
-    assert(!layout.widgets.some((w) => w.binding === "reset_in" && w.metric_tag === argon.tag));
-    assert(layout.widgets.filter((w) => w.binding === "reset_in").every((w) => w.font === 12));
-    if (!wide) {
-      const argonY = layout.widgets.find((w) => w.id === "argon_label")!.y;
-      assert(layout.widgets.filter((w) => w.binding === "reset_in").every((w) => w.y > argonY));
-      assert(layout.widgets.filter((w) => w.binding === "value_unit" && w.metric_tag !== argon.tag).every((w) => w.width >= 44));
-    }
-    assert.deepEqual(layout.widgets, builtin(mode, [...five].reverse()).widgets);
+    assert(!JSON.stringify(layout).toLowerCase().includes("argon"));
+    for (const name of ["Gemini", "Claude"]) assert(layout.widgets.some(w => w.text.startsWith(name)));
+    assert(layout.widgets.some(w => w.type === "line" && w.height === 1 && w.width >= 165));
+    assert.equal(layout.widgets.filter(w => w.type === "bar").length, 4);
+    assert.equal(layout.widgets.filter(w => w.binding === "reset_in").length, 4);
+    assert(layout.widgets.filter(w => w.binding === "value_unit").every(w => w.width >= 44));
+    assert(layout.widgets.filter(w => w.metric_tag).every(w => w.hide_when_unavailable));
   }
-  const column = builtins.find((t) => t.id === "builtin-antigravity-wide-column")!;
-  const compact = materializeTemplate(column, five, "antigravity");
-  noOverlap(compact);
-  assert.deepEqual(new Set(values(compact)), new Set(five.map((m) => m.tag)));
+  for (const wide of [false, true]) {
+    assert.deepEqual(recommendedCard("antigravity", five, wide), recommendedCard("antigravity", four, wide));
+    assert.deepEqual(recommendedCard("antigravity", [], wide), deviceDefaultLayout("antigravity", wide));
+  }
 });
 
-test("Argon names alone, absent values and different windows do not activate the compact card", () => {
+test("retired tags and pool IDs are filtered even without a verified report; labels stay independent", () => {
+  assert.equal(isAntigravityArgonQuota(argon), true);
+  assert.equal(isLegacyArgonMetric({ tag: argon.tag }), true);
+  assert.equal(isLegacyArgonMetric({ tag: "quota.legacy", pool: argon.pool }), true);
+  assert.equal(isLegacyArgonMetric({ tag: "quota.normal", label: "Argon" }), false);
+  assert.equal(preferredMetric([argon], "antigravity"), undefined);
   for (const unproven of [
     { ...argon, pool: "gemini-argon-unverified", label: "Argon" },
     { ...argon, tag: "model.argon" },
@@ -133,11 +140,119 @@ test("Argon names alone, absent values and different windows do not activate the
     assert.equal(isAntigravityArgonQuota(unproven), false);
     assert.deepEqual(recommendedCard("antigravity", [...four, unproven]), recommendedCard("antigravity", four));
   }
-  for (const metrics of [[argon], [argon, ...four.slice(0, 2)], five.filter((m) => m.window === "week")]) {
+  for (const metrics of [[argon], [argon, ...four.slice(0, 2)], five.filter((m) => m.window === "week"), five]) {
     for (const wide of [false, true]) {
       const layout = recommendedLayout("antigravity", metrics, wide);
       noOverlap(layout);
-      assert.deepEqual(new Set(values(layout)), new Set(metrics.map((m) => m.tag)));
+      assert.deepEqual(new Set(values(layout)), new Set(metrics.filter(m => m !== argon).map(m => m.tag)));
+      if (!wide) assert(layout.widgets.some(w => w.type === "line" && w.height === 1));
+    }
+  }
+});
+
+// Reconstruct the previous shipped presets, including the hidden fifth binding on an empty account.
+function previousDefault(wide: boolean, metrics: Metric[]) {
+  const old = builtin(wide ? "wide" : "narrow", metrics);
+  const conditional = (w: ReturnType<typeof widget>) => ({ ...w, hide_when_unavailable: true });
+  if (wide) {
+    old.widgets.push(
+      conditional(widget("argon_label", "text", 272, 35, 48, 18, 12, "", "Argon", argon.tag)),
+      conditional(widget("argon_value", "value", 323, 35, 49, 18, 12, "value_unit", "", argon.tag)),
+    );
+  } else {
+    old.widgets = old.widgets.filter(w => w.type !== "line");
+    for (const w of old.widgets) {
+      if (w.id.startsWith("pool")) w.y = 80;
+      if (w.id.startsWith("q")) {
+        w.y = (w.id[2] === "0" ? 105 : 153) + (w.type === "bar" ? 19 : w.binding === "reset_in" ? 26 : 0);
+        if (w.type === "bar") w.height = 5;
+      }
+    }
+    old.widgets.splice(3, 0,
+      conditional(widget("argon_label", "text", 10, 53, 62, 18, 12, "", "Argon", argon.tag)),
+      conditional(widget("argon_value", "value", 75, 53, 48, 18, 12, "value_unit", "", argon.tag)),
+      conditional(widget("argon_bar", "bar", 127, 61, 49, 5, 10, "remaining_percent", "", argon.tag)),
+    );
+  }
+  return old;
+}
+
+test("old device and desktop defaults migrate independently, including drafts marked by the prior release", () => {
+  const account = newAccount("antigravity");
+  for (const metrics of [[], four, five]) {
+    const oldSide = previousDefault(false, metrics), oldStack = previousDefault(true, metrics);
+    const custom = copy(oldStack);
+    custom.widgets[1].x++;
+    assert.deepEqual(migrateAntigravityLayout(oldStack), builtin("wide", metrics));
+    assert.equal(migrateAntigravityLayout(custom), custom);
+    const before: Draft = { layout: oldSide, cardLayouts: { side: oldSide, stack: custom },
+      script: "custom", metrics, autoLayout: false };
+    const drafts = { [account.id]: before }, store = storage();
+    const template = { id: "user", provider: "antigravity" as const, name: "custom", layout: oldSide };
+    store.setItem("aqm.templates", JSON.stringify([template]));
+    store.setItem("aqm.antigravity-argon-layout-migrated.v1", JSON.stringify({ [account.id]: true }));
+    const loaded = accountDraft(drafts, account, "script");
+    assert.deepEqual(resolveDraftLayouts("antigravity", loaded).side, builtin("narrow", metrics));
+    assert.deepEqual(loaded.cardLayouts?.stack, custom);
+    assert.deepEqual(loaded.metrics, metrics);
+    assert.equal(loaded.script, "custom");
+    assert(migrateAntigravityLayouts([account], drafts, store));
+    assert.deepEqual(drafts[account.id], loaded);
+    assert.equal(migrateAntigravityLayouts([account], drafts, store), false);
+    assert.deepEqual(JSON.parse(store.getItem("aqm.templates")!), [template]);
+    assert.deepEqual(materializeTemplate(template, four, "antigravity"), oldSide);
+    assert.deepEqual(accountDraft({ [account.id]: { layout: custom, script: "" } }, account, "").cardLayouts?.stack, custom);
+  }
+});
+
+test("the former automatic card upgrades without touching a hand-removed timer or a user template", () => {
+  const old = tallCardHeader(false);
+  old.widgets.push(
+    widget("argon_label", "text", 10, 62, 63, 18, 12, "", "Argon", argon.tag),
+    widget("argon_value", "value", 78, 62, 44, 18, 12, "value_unit", "", argon.tag),
+    widget("argon_bar", "bar", 126, 69, 48, 5, 10, "remaining_percent", "", argon.tag),
+  );
+  for (const [i, label] of ["Gemini", "3P"].entries()) {
+    const y = 82 + i * 63;
+    old.widgets.push(widget("pool" + i, "text", 10, y, 165, 20, 14, "", label));
+    for (const [index, window] of ["5时", "每周"].entries()) {
+      const tag = four[(1 - i) * 2 + index].tag;
+      const id = `q${i}${index}`, x = index ? 100 : 10;
+      old.widgets.push(
+        widget(id + "label", "text", x, y + 20, 28, 18, 12, "", window, tag),
+        widget(id + "value", "value", x + 30, y + 20, 44, 18, 12, "value_unit", "", tag),
+        widget(id + "bar", "bar", x, y + 39, 74, 4, 10, "remaining_percent", "", tag),
+        widget(id + "reset", "text", x, y + 44, 74, 18, 12, "reset_in", "", tag),
+      );
+    }
+  }
+  const expected = recommendedCard("antigravity", four);
+  assert.deepEqual(migrateAntigravityLayout(old, five), expected);
+  assert.deepEqual(migrateAntigravityLayout(old), expected);
+  const custom = copy(old);
+  custom.widgets.pop();
+  const a = newAccount("antigravity"), b = newAccount("antigravity");
+  const drafts: Record<string, Draft> = {
+    [a.id]: { layout: old, metrics: five, script: "script", autoLayout: true },
+    [b.id]: { layout: custom, metrics: five, script: "script", autoLayout: false },
+  };
+  const original = copy(drafts[b.id]);
+  assert(migrateAntigravityLayouts([a, b], drafts, storage()));
+  assert.deepEqual(drafts[a.id].layout, expected);
+  assert.deepEqual(drafts[a.id].cardLayouts?.side, expected);
+  assert.deepEqual(drafts[b.id], original);
+  assert.deepEqual(materializeTemplate({ id: "manual", name: "custom", layout: old }, four), old);
+});
+
+test("editing one field prevents automatic replacement even if the draft still has its auto flag", () => {
+  const account = newAccount("antigravity");
+  for (const wide of [false, true]) {
+    const key = wide ? "stack" : "side";
+    for (const patch of [{ x: 9 }, { text: "自建" }, { metric_tag: "quota.personal" }, { hide_when_unavailable: false }]) {
+      const layout = previousDefault(wide, four);
+      Object.assign(layout.widgets.find(w => w.id === "argon_label")!, patch);
+      const draft = { layout, cardLayouts: { [key]: layout }, autoLayout: true, script: "custom", metrics: five };
+      assert.deepEqual(accountDraft({ [account.id]: draft }, account, ""), draft);
     }
   }
 });

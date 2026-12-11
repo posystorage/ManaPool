@@ -1,8 +1,9 @@
 import { sizes, type Layout } from "../card-layout.ts";
+import { antigravityCardVariant, antigravityStackCard } from "./antigravity-layouts.ts";
 import { codexLayout, recommendedLayout } from "./compact-layouts.ts";
 import { shell, tallCardHeader, wideHeader, widget } from "./layout-widgets.ts";
 import {
-  antigravityFamilies, antigravityQuotas, bucket, isAntigravityArgonQuota, mainMetrics,
+  bucket, mainMetrics,
   shortLabel, usable, windowName, type MetricSummary,
 } from "./metrics.ts";
 import { deviceCardLayouts } from "../device-card-defaults-data.ts";
@@ -113,38 +114,28 @@ export function largeWide(provider: Provider, metrics: MetricSummary[], column: 
   const shown = mainMetrics(metrics, provider);
   const credits = metrics.find((m) => provider === "codex" && m.tag === "reset_credits.available_count" && usable(m));
   const displayBalance = shown.length === 1 && /^balance\./.test(shown[0].tag);
-  const families = provider === "antigravity" ? antigravityFamilies.flatMap((family) => {
-    const items = shown.filter((m) => bucket(m)?.family === family);
-    return items.length ? [{ label: family === "claude" ? "3P" : "Gemini", items }] : [];
-  }) : [];
-  const argon = shown.find(isAntigravityArgonQuota);
-  if (argon && families.length) families.push({ label: "Argon", items: [argon] });
+  if (provider === "antigravity" && shown.every(m => bucket(m)))
+    return antigravityStackCard(metrics, column);
   if (!shown.length) {
     layout.widgets.push(widget("waiting", "text", left, top + 12, bodyWidth, 18, 12, "", "等待查询"));
     return layout;
   }
-  const dense = families.length > 0 || shown.length > 2;
-  const groups = families.length ? families : dense
-    ? [{ label: "", items: shown.slice(0, 2) }, { label: "", items: shown.slice(2, 4) }]
-    : shown.map((m) => ({ label: "", items: [m] }));
+  const dense = shown.length > 2;
+  const groups = dense ? [shown.slice(0, 2), shown.slice(2, 4)] : shown.map(m => [m]);
   const step = Math.floor((bodyWidth + 12) / groups.length);
   for (const [i, group] of groups.entries()) {
     const x = left + i * step, width = step - 12;
     if (i) layout.widgets.push(widget(`section${i}`, "line", x - 6, top, 1, 50, 10));
-    if (group.label) layout.widgets.push(widget(`pool${i}`, "text", x, top, width, 18, 12, "", group.label));
-    for (const [row, m] of group.items.entries()) {
+    for (const [row, m] of group.entries()) {
       const id = `w${i}_${row}`;
-      const y = top + (group.label ? 18 : 0) + row * 18;
+      const y = top + row * 18;
       const caption = displayBalance ? "可用余额" : shortLabel(provider, m);
       if (dense) {
-        const labelWidth = group.label ? Math.min(30, width - 44) : width - 52;
+        const labelWidth = width - 52;
         const window = bucket(m)?.window;
-        const text = window === "5h" ? "5时" : window === "week" ? (labelWidth < 24 ? "周" : "本周") : group.label === "Argon" ? "" : caption;
-        if (text || !group.label)
-          layout.widgets.push(widget(id + "label", "text", x, y, labelWidth, 18, 12, text ? "" : "metric_label", text ?? "", m.tag));
+        const text = window === "5h" ? "5时" : window === "week" ? "本周" : caption;
+        layout.widgets.push(widget(id + "label", "text", x, y, labelWidth, 18, 12, text ? "" : "metric_label", text ?? "", m.tag));
         layout.widgets.push(widget(id + "value", "value", x + width - 44, y, 44, 18, 12, "value_unit", "", m.tag));
-        if (group.label && Number.isFinite(m.remaining_percent) && width >= 89)
-          layout.widgets.push(widget(id + "bar", "bar", x + labelWidth + 2, y + 6, width - labelWidth - 49, 4, 10, "remaining_percent", "", m.tag));
         continue;
       }
       const valueWidth = displayBalance ? Math.min(136, width - 58) : column ? 52 : 70;
@@ -202,42 +193,8 @@ export function recommendedCard(provider: Provider, metrics: MetricSummary[], wi
     }
   }
   if (provider === "antigravity") {
-    const buckets = antigravityQuotas(metrics);
     const shown = mainMetrics(metrics, provider);
-    const argon = shown.find(isAntigravityArgonQuota);
-    if (buckets.length && shown.every(m => bucket(m) || isAntigravityArgonQuota(m))) {
-      const layout = tallCardHeader(!argon);
-      if (argon) {
-        layout.widgets.push(
-          widget("argon_label", "text", 10, 62, 63, 18, 12, "", "Argon", argon.tag),
-          widget("argon_value", "value", 78, 62, 44, 18, 12, "value_unit", "", argon.tag),
-          widget("argon_bar", "bar", 126, 69, 48, 5, 10, "remaining_percent", "", argon.tag),
-        );
-      }
-      const families = antigravityFamilies.filter(family => buckets.some(m => bucket(m)?.family === family));
-      families.forEach((family, row) => {
-        const y = argon ? 82 + row * 63 : 66 + row * 72;
-        const familyMetrics = buckets.filter(m => bucket(m)?.family === family);
-        const name = family === "gemini" ? "Gemini" : bucket(familyMetrics[0])?.base === "3p" ? "3P" : "Claude";
-        layout.widgets.push(widget(`pool${row}`, "text", 10, y, 165, 20, 14, "", name));
-        familyMetrics.forEach((metric) => {
-          const week = bucket(metric)?.window === "week";
-          const x = week ? 100 : 10;
-          const id = `q${row}${week ? 1 : 0}`;
-          layout.widgets.push(
-            widget(id + "label", "text", x, y + 20, argon ? 28 : 74, 18, 12, "", week ? "每周" : argon ? "5时" : "5 小时", metric.tag),
-            widget(id + "value", "value", x + (argon ? 30 : 25), y + (argon ? 20 : 38),
-              argon ? 44 : 49, argon ? 18 : 24, argon ? 12 : 18, "value_unit", "", metric.tag),
-            widget(id + "bar", "bar", x, y + (argon ? 39 : 62), 74, argon ? 4 : 6, 10, "remaining_percent", "", metric.tag),
-          );
-          if (argon && metric.reset_at)
-            layout.widgets.push(widget(id + "reset", "text", x, y + 44, 74, 18, 12, "reset_in", "", metric.tag));
-        });
-        if (!argon && row === 0 && families.length === 2)
-          layout.widgets.push(widget("pool_divider", "line", 10, y + 70, 165, 1, 10));
-      });
-      return layout;
-    }
+    if (shown.every(m => bucket(m))) return antigravityCardVariant(metrics, "columns");
   }
   return largeNarrow(recommendedLayout(provider, metrics));
 }

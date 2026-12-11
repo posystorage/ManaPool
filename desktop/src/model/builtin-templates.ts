@@ -1,7 +1,7 @@
 import { isWideLayout, type Layout } from "../card-layout.ts";
-import { antigravityCardVariant, antigravityStackCard } from "./antigravity-layouts.ts";
+import { antigravityCardVariant, antigravityDetailCard, antigravityStackCard } from "./antigravity-layouts.ts";
 import { balanceLayout, multiWindowLayout, windowsLayout } from "./compact-layouts.ts";
-import { balanceMetrics, mainMetrics, windowName, type MetricSummary } from "./metrics.ts";
+import { balanceMetrics, bucket, mainMetrics, windowName, type MetricSummary } from "./metrics.ts";
 import { hasSubscriptionWindows, isBalanceProvider, providers, extendedProvider, type Provider } from "./providers.ts";
 import { codexQuotaCard, largeNarrow, largeWide, recommendedCard } from "./recommended-cards.ts";
 
@@ -138,7 +138,7 @@ export const builtins: Template[] = providers.flatMap((provider) => [
           ? "Antigravity · 窗口列表"
           : `${provider} · 额度详情`,
     provider,
-    layout: largeNarrow(
+    layout: provider === "antigravity" ? antigravityDetailCard([]) : largeNarrow(
       isBalanceProvider(provider)
         ? balanceLayout(sampleMetrics[provider]!, false, true)
         : provider === "openai-usage" || extendedProvider(provider) || hasSubscriptionWindows(provider) ? multiWindowLayout(provider, sampleMetrics[provider]!, false, true)
@@ -194,6 +194,9 @@ export function materializeTemplate(
   }
   if (source === "antigravity" && isWideLayout(builtin.layout)) {
     return antigravityStackCard(metrics, builtin.id.endsWith("-wide-column"));
+  }
+  if (source === "antigravity" && mainMetrics(metrics, source).every(m => bucket(m))) {
+    return antigravityDetailCard(metrics);
   }
   const wide = isWideLayout(builtin.layout);
   const detail = builtin.id.endsWith("-detail");

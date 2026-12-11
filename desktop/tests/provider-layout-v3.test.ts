@@ -544,13 +544,12 @@ test("builtin application binds current real data while custom templates preserv
   for (const template of builtins.filter((t) => t.provider === "antigravity")) {
     const layout = materializeTemplate(template, metrics, "antigravity");
     validateLayout(layout);
-    const quotaValues = layout.widgets.filter((w) => w.binding === "value_unit" && w.id !== "argon_value");
+    const quotaValues = layout.widgets.filter((w) => w.binding === "value_unit");
     assert.deepEqual(
       new Set(quotaValues.map((w) => w.metric_tag)),
       new Set(metrics.map((m) => m.tag)),
     );
-    const argon = layout.widgets.find((w) => w.id === "argon_value");
-    if (argon) assert.equal(argon.hide_when_unavailable, true);
+    assert(!layout.widgets.some((w) => w.id.startsWith("argon_")));
     assert(!layout.widgets.some((w) => w.metric_tag?.startsWith("quota.3p-")));
     assert.throws(() => materializeTemplate(template, metrics, "codex"));
     const forced = materializeTemplate(template, metrics, "codex", true);

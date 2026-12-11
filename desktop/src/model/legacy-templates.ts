@@ -21,10 +21,17 @@ export function legacyAntigravityTemplateMode(
 ): "narrow" | "wide" | "detail" | undefined {
   if (layout.schema !== "aqm.card/v3") return;
   const previousFamilyOrder = ["claude", "gemini"] as const;
-  for (const detail of [false, true]) {
-    const previous = legacyWindowsLayout("antigravity", metrics, layout.width === 366, detail, previousFamilyOrder);
-    if (signature(layout) === signature(previous))
-      return layout.width === 366 ? "wide" : detail ? "detail" : "narrow";
+  const value = signature(layout);
+  for (const order of [previousFamilyOrder, ["gemini", "claude"] as const]) {
+    for (const detail of [false, true]) {
+      const previous = legacyWindowsLayout("antigravity", metrics, layout.width === 366, detail, order);
+      if (value === signature(previous)) return layout.width === 366 ? "wide" : detail ? "detail" : "narrow";
+      if (layout.width !== 178 || !previous.widgets.some(w => w.id === "pool0" || w.id === "q0label")) continue;
+      // Before the header divider returned, the compact columns began four pixels higher.
+      previous.widgets = previous.widgets.filter(w => w.id !== "divider");
+      if (!detail) for (const w of previous.widgets) if (/^(pool|q)\d/.test(w.id)) w.y -= 4;
+      if (value === signature(previous)) return detail ? "detail" : "narrow";
+    }
   }
 }
 

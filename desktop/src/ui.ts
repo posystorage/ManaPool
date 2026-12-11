@@ -428,8 +428,8 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     if (note) node.append(textElement("small", note)); return node;
   }
   function antigravityOverview(container: HTMLElement, metrics: DashboardMetric[], status: string, retained: boolean): boolean {
-    const { argon, groups } = antigravityQuotaGroups(metrics);
-    if (!argon && !groups.length) return false;
+    const { groups } = antigravityQuotaGroups(metrics);
+    if (!groups.length) return false;
     const section = document.createElement("section"); section.className = "antigravity-overview";
     const heading = document.createElement("div"); heading.className = "studio-between quota-overview-heading";
     heading.append(textElement("span", "额度剩余"), textElement("span", status, "studio-pill" + (retained ? " warning" : "")));
@@ -439,21 +439,14 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
       node.classList.add("quota-overview-row", "overview-detail-row");
       return node;
     };
-    if (argon) {
-      const node = row(argon);
-      node.classList.add("quota-argon");
-      section.append(node);
+    const columns = document.createElement("div"); columns.className = "quota-overview-columns";
+    for (const group of groups) {
+      const column = document.createElement("section"); column.className = "quota-overview-family"; column.dataset.quotaFamily = group.name;
+      column.append(textElement("h3", group.name));
+      for (const metric of group.metrics) column.append(row(metric));
+      columns.append(column);
     }
-    if (groups.length) {
-      const columns = document.createElement("div"); columns.className = "quota-overview-columns";
-      for (const group of groups) {
-        const column = document.createElement("section"); column.className = "quota-overview-family"; column.dataset.quotaFamily = group.name;
-        column.append(textElement("h3", group.name));
-        for (const metric of group.metrics) column.append(row(metric));
-        columns.append(column);
-      }
-      section.append(columns);
-    }
+    section.append(columns);
     container.append(section);
     return true;
   }

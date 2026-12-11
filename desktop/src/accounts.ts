@@ -2,6 +2,7 @@ import {
   copy,
   recommendedCard,
   sizes,
+  isLargeLayout,
   isWideLayout,
   materializeTemplate,
   legacyCodexTemplateMode,
@@ -14,7 +15,8 @@ import {
   type Template,
 } from "./model.ts";
 import { defaultDeployment, type Delivery } from "./model/providers.ts";
-import { deviceDefaultLayout, isSupersededDeviceDefault } from "./device-card-defaults.ts";
+import { deviceDefaultLayout, isSupersededDeviceDefault, migrateAntigravityLayout } from "./device-card-defaults.ts";
+import { canonical } from "./sync-state.ts";
 import type { LayoutMode } from "./device-layouts.ts";
 export type Account = {
   id: string;
@@ -185,6 +187,7 @@ export function accountDraft(
     },
   );
   if (typeof draft.script !== "string") draft.script = script;
+  if (account.provider === "antigravity" && drafts[account.id]) upgradeAntigravityDraft(draft, true);
   if (!draft.cardLayouts) {
     draft.cardLayouts = {};
     draft.layout = deviceDefaultLayout(account.provider, false);
@@ -214,7 +217,42 @@ export function autoDraftLayout(
   const preset = builtins.find((template) => template.id === id && template.provider === provider);
   return preset ? materializeTemplate(preset, metrics, provider) : recommendedCard(provider, metrics, isWideLayout(draft.layout));
 }
-export const antigravityLayoutMigrationKey = "aqm.antigravity-argon-layout-migrated.v1";
+function upgradeAntigravityDraft(draft: Draft, initializePair = false): boolean {
+  const metrics = draft.metrics ?? [];
+  const original = draft.layout;
+  const mode = original?.width === 178 || original?.width === 366
+    ? legacyAntigravityTemplateMode(original, metrics) : undefined;
+  if (mode) {
+    draft.autoLayout = true;
+    if (mode === "detail") draft.autoLayoutTemplate = "detail";
+    else delete draft.autoLayoutTemplate;
+    draft.layout = autoDraftLayout("antigravity", draft, metrics);
+  } else if (original) {
+    draft.layout = migrateAntigravityLayout(original, metrics);
+  }
+  let changed = draft.layout !== original;
+  // Carry a custom single-card draft into its own orientation before the generic
+  // legacy fallback can replace it. Keep the other orientation independent.
+  if ((changed || initializePair) && !draft.cardLayouts && draft.layout?.schema === "aqm.card/v3") {
+    draft.cardLayouts = {};
+    const wide = isWideLayout(draft.layout);
+    if (isLargeLayout(draft.layout) && canonical(draft.layout) !== canonical(deviceDefaultLayout("antigravity", wide)))
+      draft.cardLayouts[wide ? "stack" : "side"] = copy(draft.layout);
+    changed = true;
+  }
+  for (const key of ["side", "stack"] as const) {
+    const saved = draft.cardLayouts?.[key];
+    if (!saved || !draft.cardLayouts) continue;
+    const next = migrateAntigravityLayout(saved, metrics);
+    if (next === saved) continue;
+    if (canonical(next) === canonical(deviceDefaultLayout("antigravity", key === "stack"))) delete draft.cardLayouts[key];
+    else draft.cardLayouts[key] = next;
+    changed = true;
+  }
+  return changed;
+}
+
+export const antigravityLayoutMigrationKey = "aqm.antigravity-four-window-layout-migrated.v2";
 export function migrateAntigravityLayouts(
   accounts: Account[],
   drafts: Record<string, Draft>,
@@ -231,18 +269,11 @@ export function migrateAntigravityLayouts(
   for (const account of accounts) {
     const draft = drafts[account.id];
     if (account.provider !== "antigravity" || !draft || checked[account.id]) continue;
-    const mode = legacyAntigravityTemplateMode(draft.layout, draft.metrics ?? []);
-    if (mode) {
-      draft.autoLayout = true;
-      if (mode === "detail") draft.autoLayoutTemplate = "detail";
-      else delete draft.autoLayoutTemplate;
-      draft.layout = autoDraftLayout(account.provider, draft, draft.metrics ?? []);
-      changed = true;
-    }
+    if (upgradeAntigravityDraft(draft)) changed = true;
     checked[account.id] = true;
   }
-  storage.setItem(antigravityLayoutMigrationKey, JSON.stringify(checked));
   if (changed) saveAccountDrafts(drafts, storage);
+  storage.setItem(antigravityLayoutMigrationKey, JSON.stringify(checked));
   return changed;
 }
 export const layoutMigrationKey = "aqm.layout-v3-migrated.local";

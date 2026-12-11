@@ -37,6 +37,7 @@ export function framePixels(
 export class EditorPreview {
   private generation = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private lastEditFrame = 0;
   private native: boolean;
   private render: (layout: any, data: any) => Promise<PixelFrame>;
   private clear: () => void;
@@ -65,10 +66,16 @@ export class EditorPreview {
   invalidate() {
     this.generation++;
     clearTimeout(this.timer);
+    this.lastEditFrame = 0;
     this.clear();
   }
-  schedule(layout: { width: number; height: number }, data: unknown) {
-    this.invalidate();
+  schedule(layout: { width: number; height: number }, data: unknown, retainFrame = false) {
+    // A drag can generate dozens of frames. Retain the last good pixels only
+    // for edits within this card. Account and direction switches still clear.
+    if (retainFrame) {
+      this.generation++;
+      clearTimeout(this.timer);
+    } else this.invalidate();
     const generation = this.generation;
     if (!this.native) {
       this.status(
@@ -78,7 +85,11 @@ export class EditorPreview {
     }
     this.status("正在生成共享 LVGL 像素预览…");
     const snapshot = structuredClone({ layout, data });
+    const delay = retainFrame
+      ? Math.min(this.delay, Math.max(0, this.lastEditFrame + 32 - Date.now()))
+      : this.delay;
     this.timer = setTimeout(async () => {
+      if (retainFrame) this.lastEditFrame = Date.now();
       try {
         const frame = await this.render(snapshot.layout, snapshot.data);
         if (generation !== this.generation) return;
@@ -95,6 +106,6 @@ export class EditorPreview {
           "未验证 · 共享 LVGL 预览生成失败，请检查布局或重新打开桌面应用",
         );
       }
-    }, this.delay);
+    }, delay);
   }
 }

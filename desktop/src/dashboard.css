@@ -91,7 +91,6 @@
 .dashboard-antigravity-metrics { margin-top: 9px; }
 .dashboard-quota-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .dashboard-quota-columns:has(> :only-child) { grid-template-columns: minmax(0, 1fr); }
-.dashboard-antigravity-metrics > .dashboard-metric + .dashboard-quota-columns { padding-top: 7px; border-top: 1px solid var(--dashboard-track); }
 .dashboard-quota-family { display: flex; flex-direction: column; }
 .dashboard-quota-family > .dashboard-metric { flex: 1 0 auto; }
 .dashboard-quota-family-title { display: block; font-size: 13px; font-weight: 650; }

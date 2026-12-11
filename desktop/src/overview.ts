@@ -1,7 +1,7 @@
 import type { Account } from './accounts.ts';
 import type { MetricSummary, Provider } from './model.ts';
-import { isAntigravityArgonQuota, isBalanceProvider } from './model.ts';
-import { antigravityQuotas, bucket, mainMetrics, ordered } from './model/metrics.ts';
+import { isBalanceProvider } from './model.ts';
+import { antigravityQuotas, bucket, mainMetrics } from './model/metrics.ts';
 import { platformNames } from './platforms.ts';
 
 export type OverviewMetric = {
@@ -126,7 +126,6 @@ export function metricLabel(provider: string, m: MetricSummary): string {
   if (provider === 'kimi-api' && balance && m.label?.trim()) return m.label.trim();
   if (balance) return ({ total_balance: '可用余额', granted_balance: '赠送余额', topped_up_balance: '充值余额', limit: '总额度', used: '已用金额', quota_remaining: '密钥剩余额度' } as Record<string,string>)[balance[2]];
   const period = periodLabel(m);
-  if (provider === 'antigravity' && isAntigravityArgonQuota(m)) return `Argon · ${period}`;
   if (provider === 'codex' && (m.pool === 'general' || m.tag.startsWith('general.')) && period) return `通用 · ${period}`;
   if (provider === 'claude') {
     if (m.tag === 'five_hour') return '会话 · 5小时';
@@ -174,12 +173,11 @@ function select(provider: Provider, metrics: MetricSummary[], balance: boolean):
   if (provider === 'antigravity') {
     const percentages = available.filter(percent);
     const fallback = mainMetrics(percentages, 'antigravity');
-    const argon = ordered(percentages).find(isAntigravityArgonQuota);
     const pools = antigravityQuotas(percentages);
-    if (!argon && !pools.length) return fallback;
+    if (!pools.length) return fallback;
     // The older card also recognizes explicit extra windows such as a monthly pool.
-    const extra = fallback.filter(m => m.tag.startsWith('quota.') && !bucket(m) && !isAntigravityArgonQuota(m));
-    return [...(argon ? [argon] : []), ...pools, ...extra];
+    const extra = fallback.filter(m => m.tag.startsWith('quota.') && !bucket(m));
+    return [...pools, ...extra];
   }
   return sorted(available);
 }
@@ -196,7 +194,7 @@ export function buildOverview(input: OverviewInput): Overview {
     resetCredits = { count, text: `重置卡 ${count}次`, ...(expiresAt ? { expiresAt, expiresIn: relative?.replace('后重置', '后到期').replace('待刷新', '已到期') } : {}) };
   }
   const primary = selected[0] ? present(account.provider, selected[0], now, balance) : undefined;
-  const hasData = !!primary || !!resetCredits;
+  const hasData = !!primary || !!resetCredits || (account.provider === 'antigravity' && metrics.some(percent));
   // The original organization script used the reporting period as its success status.
   const organizationUsage = account.provider === 'openai-usage' && metrics.some(m => m.tag.startsWith('cost.') || m.tag.startsWith('completions.'));
   const status = organizationUsage && context?.status === 'UTC 本月，含今日未完成数据' ? 'ok' : context?.status;

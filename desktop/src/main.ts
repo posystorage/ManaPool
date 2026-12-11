@@ -25,6 +25,7 @@ import {
   materializeTemplate,
   templateSample,
   validateLayout,
+  type Layout,
   type Template,
   type Provider,
 } from "./model";
@@ -36,7 +37,7 @@ import { HidMonitor, type DeviceHello } from "./hid-monitor";
 import { DesktopLink } from "./desktop-link";
 import { DeviceConnection } from "./device-connection";
 import { resolveDraftLayouts, validateDeviceLayouts, type LayoutMode } from "./device-layouts";
-import { deviceDefaultLayout } from "./device-card-defaults";
+import { deviceDefaultLayout, migrateAntigravityLayout } from "./device-card-defaults";
 import { mountWifiSetup } from "./wifi-setup";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -144,12 +145,6 @@ const displayContext = () => ({
       : quotaContext.now === undefined ? undefined
       : quotaContext.now + Math.floor((Date.now() - metricsReceivedAt) / 1000),
 });
-function customized() {
-  if (account) {
-    drafts[account] = { ...drafts[account], autoLayout: false };
-    emitAppEvent("aqm-config");
-  }
-}
 const currentAccount = (): Account =>
   accounts.find((a) => a.id === account) ?? {
     id: "",
@@ -159,16 +154,24 @@ const currentAccount = (): Account =>
     enabled: false,
   };
 const provider = () => currentAccount().provider;
-function persistDraft() {
+function persistDraft(companion?: Layout) {
   if (!account) return;
   const { layout, mode: layoutMode } = cardEditor;
   const cardLayouts = { ...drafts[account]?.cardLayouts };
-  if (JSON.stringify(layout) === JSON.stringify(deviceDefaultLayout(provider(), layoutMode === "stack"))) delete cardLayouts[layoutMode];
-  else cardLayouts[layoutMode] = copy(layout);
+  function setCard(mode: LayoutMode, value: Layout) {
+    if (JSON.stringify(value) === JSON.stringify(deviceDefaultLayout(provider(), mode === "stack"))) delete cardLayouts[mode];
+    else cardLayouts[mode] = copy(value);
+  }
+  setCard(layoutMode, layout);
+  if (companion) setCard(layoutMode === "side" ? "stack" : "side", companion);
   drafts[account] = {
     ...drafts[account],
     layout: copy(layout),
     cardLayouts,
+    // The active layout is an explicit v3 projection, even when it matches
+    // the default. Only legacy drafts use query-driven layout regeneration.
+    autoLayout: false,
+    autoLayoutTemplate: undefined,
     script: $<HTMLTextAreaElement>("#script").value,
     metrics: copy(metrics),
     ...quotaContext,
@@ -229,10 +232,7 @@ const cardEditor = mountCardEditor(root, {
   draftLayouts: () => resolveDraftLayouts(provider(), drafts[account] ?? {}),
   renderCard: (layout, data) => invoke<PixelFrame>("render_card", { layout, data }),
   persist: persistDraft,
-  customized,
-  resetRecommendation: () => {
-    if (drafts[account]) delete drafts[account].autoLayoutTemplate;
-  },
+  customized: () => emitAppEvent("aqm-config"),
   message,
 });
 let messageTimer: ReturnType<typeof setTimeout> | undefined;
@@ -342,7 +342,6 @@ function templateOptions() {
 }
 function selectAccount(id: string) {
   if (busy || id === account || !accounts.some(a => a.id === id)) return;
-  persistDraft();
   account = id;
   pathChangedAccount();
 }
@@ -358,7 +357,11 @@ function pathChangedAccount(mode = cardEditor.mode) {
   emitAppEvent("aqm-account-changing");
   const draft = accountDraft(drafts, currentAccount(), scripts[provider()]);
   cardEditor.replaceLayout(resolveDraftLayouts(currentAccount().provider, draft)[mode], mode);
-  if (account) drafts[account] = draft;
+  if (account) {
+    const migrated = JSON.stringify(drafts[account]) !== JSON.stringify(draft);
+    drafts[account] = draft;
+    if (migrated) saveAccountDrafts(drafts);
+  }
   metrics = draft.metrics ?? [];
   quotaContext = {
     subscription: draft.subscription,
@@ -415,7 +418,9 @@ function storedTemplates(value: unknown): Template[] {
     } catch {
       return false;
     }
-  });
+  }).map((template: Template) => template.provider === "antigravity"
+    ? { ...template, layout: migrateAntigravityLayout(template.layout) }
+    : template);
 }
 async function saveAccount(a: Account) {
   for (const value of [a.account_name, a.remark])
@@ -488,6 +493,7 @@ $("#delete-account").onclick = () =>
     if (!target.id || !await confirmLocalRemoval(confirmRemoval, target.remark || target.account_name || "当前账号")) return;
     if (desktop) await invoke("account_delete", { id: target.id });
     delete drafts[target.id];
+    cardEditor.forget(target.id);
     profileEdits.delete(target.id);
     authStates.delete(target.id);
     authReads.delete(target.id);
@@ -679,7 +685,7 @@ document.addEventListener("aqm-metrics", event => {
     error: undefined,
   };
   metricsReceivedAt = Date.now();
-  cardEditor.draw();
+  cardEditor.refreshData();
   emitAppEvent("aqm-library");
   void refreshAuth();
 });
@@ -707,7 +713,7 @@ document.addEventListener("aqm-identity", event => {
   if (a.id === account) pathChangedAccount();
   else emitAppEvent("aqm-library");
 });
-$<HTMLTextAreaElement>("#script").addEventListener("input", persistDraft);
+$<HTMLTextAreaElement>("#script").addEventListener("input", () => persistDraft());
 $("#update-builtin-script").onclick = () => {
   const input = $<HTMLTextAreaElement>("#script");
   drafts[account] = {
@@ -1077,11 +1083,15 @@ $("#read-layout").onclick = () =>
     }
     validateDeviceLayouts(result.value);
     revision["cards" + id] = result.revision;
-    drafts[account].cardLayouts = { side: copy(result.value.side), stack: copy(result.value.stack) };
-    cardEditor.replaceLayout(copy(result.value[cardEditor.mode]));
-    cardEditor.draw();
-    emitAppEvent("aqm-config");
-    message("已读取设备两个方向的卡片");
+    const { side, stack } = result.value;
+    const narrow = provider() === "antigravity" ? migrateAntigravityLayout(side, metrics) : side;
+    const wide = provider() === "antigravity" ? migrateAntigravityLayout(stack, metrics) : stack;
+    const saved = cardEditor.mode === "side"
+      ? cardEditor.applyLayout(narrow, "side", wide)
+      : cardEditor.applyLayout(wide, "stack", narrow);
+    if (saved) message(narrow !== side || wide !== stack
+      ? "已读取两套布局，旧版默认卡片已在本机更新。写入设备后生效。"
+      : "已读取设备两个方向的卡片");
   });
 $("#apply").onclick = () =>
   work(async () => {
@@ -1097,6 +1107,7 @@ $("#apply").onclick = () =>
       if (current()) delete revision[key];
       throw error;
     }
+    cardEditor.deviceWritten();
     message("两个方向的卡片已保存到设备");
   });
 const repairButton = $<HTMLButtonElement>("#initialize");
@@ -1123,22 +1134,17 @@ function applyTemplate(id: string, targetId: string, force = false) {
   const target = accounts.find((a) => a.id === targetId);
   const template = [...builtins, ...templates].find((t) => t.id === id);
   if (!target || !template) throw Error("账号或模板有变化，请重新选择");
-  persistDraft();
   const draft = accountDraft(drafts, target, scripts[target.provider]);
   const chosen = materializeTemplate(template, draft.metrics?.length ? draft.metrics : undefined, target.provider, force);
   const mode: LayoutMode = isWideLayout(chosen) ? "stack" : "side";
   const pair = resolveDraftLayouts(target.provider, draft);
   pair[mode] = chosen;
   validateDeviceLayouts(pair);
-  draft.cardLayouts = { ...draft.cardLayouts, [mode]: copy(chosen) };
-  draft.layout = copy(chosen);
-  draft.autoLayout = false;
-  draft.autoLayoutTemplate = undefined;
-  drafts[targetId] = draft;
-  saveAccountDrafts(drafts);
-  account = targetId;
-  pathChangedAccount(mode);
-  message("模板已应用到该账号的卡片");
+  if (account !== targetId) {
+    account = targetId;
+    pathChangedAccount(mode);
+  }
+  if (cardEditor.applyLayout(chosen, mode)) message("模板已应用到该账号的卡片");
 }
 $("#use-template").onclick = () => {
   const id = $<HTMLSelectElement>("#templates").value;
@@ -1193,11 +1199,9 @@ $<HTMLInputElement>("#file").onchange = () =>
     const pair = resolveDraftLayouts(provider(), drafts[account]);
     pair[mode] = x;
     validateDeviceLayouts(pair);
-    persistDraft();
-    cardEditor.replaceLayout(x, mode);
-    customized();
-    cardEditor.draw();
-    message("布局已导入，尚未下发");
+    const imported = provider() === "antigravity" ? migrateAntigravityLayout(x, metrics) : x;
+    if (cardEditor.applyLayout(imported, mode))
+      message(imported === x ? "布局已导入，尚未下发" : "已导入并更新旧版默认布局，尚未下发");
   });
 async function acceptIdentityHint(id: string, hint: string): Promise<void> {
   if (busy) {
@@ -1296,7 +1300,7 @@ const shell = mountDesktopShell(root, {
     message("已保存下发方式，确认下发后在设备生效");
   }),
   metrics: () => metrics,
-  context: () => ({ ...displayContext(), templateName: drafts[account]?.autoLayout ? "推荐布局" : "自定义布局" }),
+  context: () => ({ ...displayContext(), templateName: drafts[account]?.cardLayouts?.[cardEditor.mode] ? "自定义布局" : "推荐布局" }),
   auth: () => authStates.get(account),
   authForAccount: id => authStates.get(id),
   loadAccountAuth: desktop ? refreshAuth : undefined,

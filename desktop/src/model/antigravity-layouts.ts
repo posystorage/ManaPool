@@ -1,6 +1,6 @@
 import type { Layout, Widget } from "../card-layout.ts";
 import {
-  antigravityFamilies, antigravityQuotas, bucket, isAntigravityArgonQuota, ordered, windowName,
+  antigravityFamilies, antigravityQuotas, bucket,
   type AntigravityFamily, type MetricSummary,
 } from "./metrics.ts";
 import { shell, tallCardHeader, wideHeader, widget } from "./layout-widgets.ts";
@@ -21,54 +21,60 @@ function antigravityCardPools(metrics: MetricSummary[]) {
   });
 }
 
-function antigravityCardArgonTag(metrics: MetricSummary[]): string | undefined {
-  const canonical = "quota.gemini-argon-wtu-weekly";
-  const argon = ordered(metrics).find(isAntigravityArgonQuota);
-  const known = metrics.find((metric) => metric.tag === canonical);
-  return argon?.tag ?? (!known || known.pool === "gemini-argon-wtu-weekly" && windowName(known) === "week" ? canonical : undefined);
-}
-
 function antigravityQuotaWidget(item: Widget): Widget {
   return { ...item, hide_when_unavailable: true };
 }
 
-export function antigravityCardVariant(metrics: MetricSummary[], variant: "columns" | "list"): Layout {
-  const layout = tallCardHeader(false);
+function antigravityHeader(): Layout {
+  const layout = tallCardHeader();
   const provider = layout.widgets.find((item) => item.id === "provider")!;
   provider.width = 104;
   const plan = layout.widgets.find((item) => item.id === "plan")!;
   Object.assign(plan, { type: "badge", x: 126, width: 50, font: 10 });
+  return layout;
+}
 
-  const columns = variant === "columns";
-  const argonTag = antigravityCardArgonTag(metrics);
-  if (argonTag) {
-    layout.widgets.push(
-      antigravityQuotaWidget(widget("argon_label", "text", 10, 53, 62, 18, 12, "", "Argon", argonTag)),
-      antigravityQuotaWidget(widget("argon_value", "value", 75, 53, 48, 18, 12, "value_unit", "", argonTag)),
-    );
-    if (columns)
-      layout.widgets.push(antigravityQuotaWidget(widget("argon_bar", "bar", 127, 61, 49, 5, 10, "remaining_percent", "", argonTag)));
+export function antigravityDetailCard(metrics: MetricSummary[]): Layout {
+  const layout = antigravityHeader();
+  for (const [group, pool] of antigravityCardPools(metrics).entries()) {
+    for (const [row, { label, tag }] of pool.windows.entries()) {
+      const id = `q${group}${row}`;
+      const y = 61 + group * 75 + row * 36;
+      layout.widgets.push(
+        antigravityQuotaWidget(widget(id + "label", "text", 10, y, 88, 18, 12, "", pool.name + " " + label, tag)),
+        antigravityQuotaWidget(widget(id + "value", "value", 101, y, 74, 18, 12, "value_unit", "", tag)),
+        antigravityQuotaWidget(widget(id + "bar", "bar", 10, y + 24, 83, 5, 10, "remaining_percent", "", tag)),
+        antigravityQuotaWidget(widget(id + "reset", "text", 101, y + 18, 74, 18, 12, "reset_in", "", tag)),
+      );
+    }
   }
+  layout.widgets.push(widget("pool_divider", "line", 10, 134, 165, 1, 10));
+  return layout;
+}
 
+export function antigravityCardVariant(metrics: MetricSummary[], variant: "columns" | "list"): Layout {
+  const layout = antigravityHeader();
+  const columns = variant === "columns";
   for (const [column, pool] of antigravityCardPools(metrics).entries()) {
     const x = columns ? 10 + column * 89 : 10;
     const width = columns ? 77 : 166;
-    const top = columns ? 80 : 71 + column * 71;
+    const top = columns ? 65 : 63 + column * 74;
     layout.widgets.push(widget(`pool${column}`, "text", x, top, width, 20, 14, "", pool.name));
 
     for (const [row, { label, tag }] of pool.windows.entries()) {
       const id = `q${column}${row}`;
-      const y = columns ? 105 + row * 48 : top + 20 + row * 23;
+      const y = columns ? 91 + row * 58 : top + 20 + row * 25;
       layout.widgets.push(
         antigravityQuotaWidget(widget(`${id}label`, "text", x, y, 28, 18, 12, "", label, tag)),
         antigravityQuotaWidget(widget(`${id}value`, "value", x + 30, y, columns ? 47 : 48, 18, 12, "value_unit", "", tag)),
-        antigravityQuotaWidget(widget(`${id}bar`, "bar", x, y + (columns ? 19 : 18), width, columns ? 5 : 4, 10, "remaining_percent", "", tag)),
-        antigravityQuotaWidget(widget(`${id}reset`, "text", columns ? x : x + 84, columns ? y + 26 : y, columns ? width : 82, 18, 12, "reset_in", "", tag)),
+        antigravityQuotaWidget(widget(`${id}bar`, "bar", x, y + (columns ? 21 : 18), width, columns ? 6 : 4, 10, "remaining_percent", "", tag)),
+        antigravityQuotaWidget(widget(`${id}reset`, "text", columns ? x : x + 84, columns ? y + 30 : y, columns ? width : 82, 18, 12, "reset_in", "", tag)),
       );
     }
   }
-  if (!columns)
-    layout.widgets.push(widget("pool_divider", "line", 10, 138, 166, 1, 10));
+  layout.widgets.push(columns
+    ? widget("pool_divider", "line", 92, 65, 1, 132, 10)
+    : widget("pool_divider", "line", 10, 133, 166, 1, 10));
   return layout;
 }
 
@@ -91,15 +97,8 @@ export function antigravityStackCard(metrics: MetricSummary[], columnHeader: boo
       );
     }
   }
-  const argonTag = antigravityCardArgonTag(metrics);
-  if (argonTag) {
-    const x = columnHeader ? 10 : 272;
-    const y = columnHeader ? 82 : headingY;
-    layout.widgets.push(
-      antigravityQuotaWidget(widget("argon_label", "text", x, y, 48, 18, 12, "", "Argon", argonTag)),
-      antigravityQuotaWidget(widget("argon_value", "value", x + 51, y, 49, 18, 12, "value_unit", "", argonTag)),
-    );
-  }
+  if (columnHeader)
+    layout.widgets.push(widget("heading_divider", "line", left, 24, 218, 1, 10));
   return layout;
 }
 
@@ -111,7 +110,6 @@ export function antigravityQuotaLayout(
 ): Layout {
   const layout = shell(wide);
   const shown = antigravityQuotas(metrics, familyOrder);
-  if (!wide) layout.widgets = layout.widgets.filter((w) => w.type !== "line");
   if (detail && !wide) {
     shown.forEach((m, i) => {
       const info = bucket(m)!;
@@ -171,7 +169,7 @@ export function antigravityQuotaLayout(
         `pool${col}`,
         "text",
         x,
-        wide ? 0 : 36,
+        wide ? 0 : 40,
         width,
         18,
         12,
@@ -183,7 +181,7 @@ export function antigravityQuotaLayout(
       .filter((m) => bucket(m)?.family === family)
       .forEach((m, row) => {
         const info = bucket(m)!;
-        const y = wide ? 21 + row * 22 : 54 + row * 40;
+        const y = wide ? 21 + row * 22 : 58 + row * 40;
         const id = `q${col}${info.window === "5h" ? 0 : 1}`;
         layout.widgets.push(
           widget(
@@ -242,42 +240,6 @@ export function antigravityQuotaLayout(
             ),
           );
       });
-  });
-  return layout;
-}
-/** Five quota entries fit the existing 24-widget protocol; Argon has no reset row. */
-export function antigravityArgonLayout(
-  metrics: MetricSummary[],
-  argon: MetricSummary,
-  wide: boolean,
-): Layout {
-  const layout = shell(wide);
-  if (!wide) layout.widgets = layout.widgets.filter((w) => w.type !== "line");
-  const x = wide ? 182 : 10, width = wide ? 174 : 158;
-  layout.widgets.push(
-    widget("argon_label", "text", x, wide ? 0 : 36, width - 50, 18, 12, "", "Argon", argon.tag),
-    widget("argon_value", "value", x + width - 50, wide ? 0 : 36, 50, 18, 12, "value_unit", "", argon.tag),
-  );
-  if (Number.isFinite(argon.remaining_percent))
-    layout.widgets.push(widget("argon_bar", "bar", x, wide ? 18 : 55, width, 3, 10, "remaining_percent", "", argon.tag));
-  const shown = antigravityQuotas(metrics);
-  const families = antigravityFamilies.filter((family) => shown.some((m) => bucket(m)?.family === family));
-  families.forEach((family, col) => {
-    const columnX = wide ? 182 + col * 88 : 10 + col * 84;
-    const columnWidth = wide ? 80 : families.length === 1 ? 158 : 74;
-    layout.widgets.push(widget(`pool${col}`, "text", columnX, wide ? 22 : 60, columnWidth, 14, 12, "", family === "claude" ? "Claude" : "Gemini"));
-    shown.filter((m) => bucket(m)?.family === family).forEach((m, row) => {
-      const info = bucket(m)!, y = wide ? 36 + row * 15 : 76 + row * 31;
-      const id = `q${col}${info.window === "5h" ? 0 : 1}`;
-      layout.widgets.push(
-        widget(id + "label", "text", columnX, y, 28, 14, 12, "", info.window === "week" ? "本周" : "5时", m.tag),
-        widget(id + "value", "value", columnX + 30, y, columnWidth - 30, 14, 12, "value_unit", "", m.tag),
-      );
-      if (Number.isFinite(m.remaining_percent))
-        layout.widgets.push(widget(id + "bar", "bar", columnX, y + 14, columnWidth, wide ? 1 : 2, 10, "remaining_percent", "", m.tag));
-      if (!wide && m.reset_at !== undefined && m.reset_at !== "")
-        layout.widgets.push(widget(id + "reset", "text", columnX, y + 17, columnWidth, 14, 12, "reset_in", "", m.tag));
-    });
   });
   return layout;
 }

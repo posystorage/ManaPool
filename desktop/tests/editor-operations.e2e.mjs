@@ -1,0 +1,184 @@
+import assert from "node:assert/strict";
+import { chromium } from "playwright-core";
+import { createTestServer } from "./test-server.mjs";
+
+const server = await createTestServer();
+const browser = await chromium.launch({ channel: process.env.AQM_BROWSER ?? "msedge", headless: true });
+try {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 980 } });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  await page.route("**/*", route => new URL(route.request().url()).hostname === "127.0.0.1" ? route.continue() : route.abort());
+  await page.addInitScript(() => {
+    localStorage.setItem("aqm.accounts", JSON.stringify(["acc_first", "acc_second"].map(id => ({
+      id, provider: "codex", account_name: "fixture@example.test", remark: id, enabled: true,
+    }))));
+    const original = Storage.prototype.setItem;
+    window.draftWrites = 0;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "aqm.account-drafts") {
+        if (window.failSave) throw new DOMException("test", "QuotaExceededError");
+        window.draftWrites++;
+      }
+      return original.call(this, key, value);
+    };
+  });
+  const open = async id => {
+    await page.locator('[data-page="accounts"]').click();
+    await page.locator('[data-account="' + id + '"]').click();
+    await page.locator('[data-account-tab="design"]').click();
+  };
+  const draft = () => page.evaluate(() => JSON.parse(localStorage.getItem("aqm.account-drafts")).acc_first);
+  const get = async id => (await draft()).layout.widgets.find(w => w.id === id);
+  const writeCount = () => page.evaluate(() => window.draftWrites);
+  const press = key => page.keyboard.press(key);
+  const undo = page.locator("#editor-undo");
+  const redo = page.locator("#editor-redo");
+  const status = page.locator("#editor-save-status");
+  const ghost = page.locator('#card [data-id="5h_value"]');
+  const identity = page.locator('#card [data-id="identity"]');
+  const x = page.getByLabel("横向位置", { exact: true });
+  await page.goto("http://127.0.0.1:" + server.httpServer.address().port);
+  await page.locator("#app:not([inert])").waitFor();
+  await open("acc_first");
+  const initial = await get("identity");
+  const writes = await writeCount();
+  assert.equal(await ghost.getAttribute("data-hint"), "数值");
+  assert.match(await ghost.getAttribute("title"), /不可用/);
+  assert.equal(await page.locator("#device-screen-preview [data-hint]").count(), 0);
+  await page.locator("#editor-show-placeholders").uncheck();
+  assert.equal(await ghost.getAttribute("data-hint"), null);
+  await page.locator("#editor-show-placeholders").check();
+  await page.locator("#editor-zoom").selectOption("2");
+  await identity.click();
+  assert.equal(await undo.isDisabled(), true);
+  assert.equal(await writeCount(), writes);
+  await press("ArrowLeft");
+  assert.equal((await get("identity")).x, initial.x - 1);
+  assert.equal(await identity.evaluate(el => el.style.left), (initial.x - 1) * 2 + "px");
+  assert.match(await status.textContent(), /已保存到本机.*设备/);
+  await press("Shift+ArrowUp");
+  assert.equal((await get("identity")).y, initial.y - 10);
+  await press("Control+z");
+  assert.equal((await get("identity")).y, initial.y);
+  await press("Control+Shift+z");
+  assert.equal((await get("identity")).y, initial.y - 10);
+  await undo.click();
+  await press("Control+y");
+  assert.equal((await get("identity")).y, initial.y - 10);
+  await press("Control+z");
+  await page.locator("#editor-zoom").selectOption("1");
+  await page.locator('[data-layer="identity"]').click();
+  assert(await redo.isEnabled());
+  await x.fill("5");
+  assert.match(await status.textContent(), /正在编辑/);
+  await press("ArrowDown");
+  assert.equal(await x.inputValue(), "4");
+  assert.equal(await x.evaluate(el => el === document.activeElement), true);
+  assert.equal((await get("identity")).y, initial.y);
+  await press("Enter");
+  assert.equal((await get("identity")).x, 4);
+  assert(await redo.isDisabled());
+  await press("Control+z");
+  await press("Control+z");
+  assert.deepEqual(await get("identity"), initial);
+  assert(await undo.isDisabled());
+
+  const box = await identity.boundingBox();
+  const start = async () => {
+    await page.mouse.move(box.x + 14, box.y + 6);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 9, box.y + 11, { steps: 4 });
+  };
+  await start();
+  assert.match(await status.textContent(), /正在调整/);
+  await press("Escape");
+  await page.mouse.up();
+  assert.deepEqual(await get("identity"), initial);
+  assert(await undo.isDisabled());
+  await start();
+  await page.mouse.up();
+  assert.equal((await get("identity")).x, initial.x - 5);
+  await press("Control+z");
+  assert(await undo.isDisabled());
+  await page.locator('[data-add="text"]').click();
+  const newId = (await draft()).layout.widgets.at(-1).id;
+  const input = page.getByLabel("文字内容", { exact: true });
+  await input.fill("本地文字");
+  await press("Control+s");
+  assert.equal((await get(newId)).text, "本地文字");
+  await input.fill("正在输入");
+  await page.evaluate(() => document.dispatchEvent(new CustomEvent("aqm-metrics", {
+    detail: { account: "acc_first", metrics: [
+      { tag: "general.primary_window", label: "周额度", value: 0, remaining_percent: 0, unit: "%", window: "week" },
+    ], data: { now: 1800000000 } },
+  })));
+  assert.equal(await input.inputValue(), "正在输入");
+  assert.equal(await page.locator('#card [data-id="week_value"]').getAttribute("data-hint"), null);
+  await ghost.click();
+  assert.equal((await get(newId)).text, "正在输入");
+  await press("Control+z");
+  assert.equal((await get(newId)).text, "本地文字");
+  assert.equal((await draft()).metrics[0].value, 0);
+  await page.locator("#properties .danger").click();
+  assert.equal(await get(newId), undefined);
+  await press("Control+z");
+  assert.equal((await get(newId)).text, "本地文字");
+  assert.equal(await page.locator(".hit-overlay.selected").getAttribute("data-id"), newId);
+  await page.locator("#recommended-layout").click();
+  assert.equal(await get(newId), undefined);
+  await undo.click();
+  assert.equal((await get(newId)).text, "本地文字");
+  await page.locator("#size").selectOption("1");
+  assert(await undo.isDisabled());
+  await page.locator('[data-add="line"]').click();
+  const stack = (await draft()).cardLayouts.stack;
+  await page.locator("#size").selectOption("0");
+  assert(await redo.isEnabled());
+  await redo.click();
+  assert.equal(await get(newId), undefined);
+  assert.deepEqual((await draft()).cardLayouts.stack, stack);
+  await undo.click();
+  await page.locator('[data-account-tab="settings"]').click();
+  assert.match(await page.locator("#message").textContent(), /卡片布局已保存到本机/);
+  const before = await writeCount();
+  await press("ArrowRight");
+  await press("Control+z");
+  assert.equal(await writeCount(), before);
+  await open("acc_second");
+  assert(await undo.isDisabled());
+  await open("acc_first");
+  assert(await undo.isEnabled());
+  await page.locator('[data-layer="' + newId + '"]').click();
+  await page.evaluate(() => { window.failSave = true; });
+  await press("ArrowRight");
+  assert.match(await status.textContent(), /失败/);
+  assert.equal(await page.locator("#editor-save").textContent(), "重试保存");
+  assert.equal((await get(newId)).x, 8);
+  assert.equal(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true }))), false);
+  await page.locator('[data-account-tab="settings"]').click();
+  assert.match(await page.locator("#message").textContent(), /尚未保存/);
+  await page.locator('[data-account-tab="design"]').click();
+  await page.evaluate(() => { window.failSave = false; });
+  await page.locator("#editor-save").click();
+  assert.equal((await get(newId)).x, 9);
+  assert.match(await status.textContent(), /已保存到本机/);
+  assert.equal(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true }))), true);
+  const imported = (await draft()).layout;
+  imported.widgets.at(-1).x = 10;
+  await page.locator("#file").setInputFiles({ name: "fixture.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(imported)) });
+  await page.locator("#app:not([inert])").waitFor();
+  assert.equal((await get(newId)).x, 10);
+  await undo.click();
+  assert.equal((await get(newId)).x, 9);
+  await page.locator("#templates").selectOption("builtin-codex-narrow");
+  await page.locator("#use-template").click();
+  assert.equal(await get(newId), undefined);
+  await undo.click();
+  assert.equal((await get(newId)).x, 9);
+  assert.deepEqual(errors, []);
+  console.log("PASS editor interaction, save feedback, history isolation, shortcuts and error recovery");
+} finally {
+  await browser.close();
+  await server.close();
+}

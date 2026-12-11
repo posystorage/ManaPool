@@ -17,13 +17,18 @@ function cardDesign() {
   return `
     <section data-account-view="design" hidden>
       <div class="toolbar">
-        <button type="button" id="editor-read-device-quota">读取设备额度</button>
-        <span id="legacy-balance-help" role="status" hidden>组织查询不提供账户余额。请选择「应用推荐布局」改用本月费用和用量。</span>
-        <span class="studio-editor-note">布局编辑自动保存在本机</span>
         <select id="size" aria-label="卡片布局方向"></select>
+        <div class="editor-actions">
+          <button type="button" id="editor-undo" title="撤销 (Ctrl+Z)" aria-keyshortcuts="Control+z Meta+z" disabled><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2 2 6l4 4M2 6h7a4 4 0 0 1 0 8H6"/></svg>撤销</button>
+          <button type="button" id="editor-redo" title="重做 (Ctrl+Y / Ctrl+Shift+Z)" aria-keyshortcuts="Control+y Control+Shift+z Meta+Shift+z" disabled><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 2 4 4-4 4m4-4H7a4 4 0 0 0 0 8h3"/></svg>重做</button>
+        </div>
+        <span class="studio-editor-note" id="editor-save-status" role="status"></span>
+        <button type="button" id="editor-save" title="保存到本机 (Ctrl+S)" aria-keyshortcuts="Control+s Meta+s">保存到本机</button>
+        <button id="apply" class="primary">将两套布局写入设备</button>
+        <span id="legacy-balance-help" role="status" hidden>组织查询不提供账户余额。请选择「应用推荐布局」改用本月费用和用量。</span>
       </div>
       <div class="toolbar">
-        <button id="apply" class="primary">将两套布局写入设备</button>
+        <button type="button" id="editor-read-device-quota">读取设备额度</button>
         <button id="recommended-layout">应用推荐布局</button>
         <select id="templates" aria-label="当前模板"></select>
         <button id="use-template">应用模板</button>
@@ -34,11 +39,13 @@ function cardDesign() {
       </div>
       <div class="stage">
         <div class="active-card-editor">
-          <div class="card-scroll"><div id="card"></div></div>
+          <div class="card-scroll"><div id="card" tabindex="0" role="group" aria-label="卡片编辑画布" aria-describedby="editor-key-help"></div></div>
           <div class="preview-label">
             <span id="dimensions"></span>
             <label class="editor-zoom">像素倍率<select id="editor-zoom"><option value="1">1×</option><option value="2">2×</option></select></label>
             <div id="editor-preview-status" role="status"></div>
+            <label class="editor-hints"><input type="checkbox" id="editor-show-placeholders" checked>灰显空控件（仅编辑时）</label>
+            <div id="editor-key-help">方向键微调 1 px · 按住 Shift 移动 10 px</div>
           </div>
         </div>
         <button id="other-layout" type="button"><span id="other-layout-label"></span><canvas id="other-layout-preview"></canvas></button>
@@ -48,7 +55,7 @@ function cardDesign() {
         <div class="widget-tools">
           <button data-add="text">文字</button><button data-add="value">数值</button><button data-add="bar">进度</button><button data-add="badge">徽标</button><button data-add="line">线条</button>
         </div>
-        <div id="layers"></div>
+        <div id="layers" role="group" aria-label="控件图层"></div>
         <div id="properties"></div>
       </aside>
       <details class="studio-metric-help">

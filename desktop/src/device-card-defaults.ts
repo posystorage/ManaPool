@@ -1,4 +1,5 @@
-import { antigravityCardVariant, antigravityStackCard, codexQuotaCard, type Layout } from "./model.ts";
+import { antigravityCardVariant, antigravityStackCard, codexQuotaCard, isWideLayout, type Layout, type MetricSummary } from "./model.ts";
+import { upgradeRetiredCard } from "./model/legacy-antigravity.ts";
 import { canonical } from "./sync-state.ts";
 import {
   deviceCardLayouts,
@@ -30,4 +31,11 @@ export function isSupersededDeviceDefault(provider: string, layout: Layout): boo
   const old = deviceCardLayouts[provider];
   const value = canonical(layout);
   return value === canonical(old.side) || value === canonical(old.stack);
+}
+
+/** Returns the original reference unless the entire card matches an unedited shipped design. */
+export function migrateAntigravityLayout(layout: Layout, metrics: MetricSummary[] = []): Layout {
+  if (isSupersededDeviceDefault("antigravity", layout))
+    return deviceDefaultLayout("antigravity", isWideLayout(layout));
+  return upgradeRetiredCard(layout, metrics);
 }

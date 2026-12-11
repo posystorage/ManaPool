@@ -36,13 +36,15 @@ test("Antigravity columns and list preserve real windows and their reset times",
     const layout = antigravityCardVariant(metrics, variant);
     assertNoOverlap(layout);
     assert.deepEqual([layout.width, layout.height], [186, 211]);
-    assert.equal(layout.widgets.length, 24);
+    assert.equal(layout.widgets.length, 23);
+    const header = layout.widgets.find(item => item.id === "divider")!;
+    assert.deepEqual([header.x, header.y, header.width, header.height], [10, 57, 165, 1]);
     const first = layout.widgets.find((item) => item.text === "Gemini")!;
     const second = layout.widgets.find((item) => item.text === "Claude")!;
     const divider = layout.widgets.find((item) => item.id === "pool_divider");
     if (variant === "columns") {
       assert(first.x < second.x && first.y === second.y);
-      assert.equal(layout.widgets.find((item) => item.id === "argon_bar")?.metric_tag, argon.tag);
+      assert(divider && first.x < divider.x && divider.x < second.x);
     } else {
       assert(divider && first.y < divider.y && divider.y < second.y);
       assert.equal(first.x, second.x);
@@ -52,7 +54,7 @@ test("Antigravity columns and list preserve real windows and their reset times",
       assert.deepEqual(widgets.map((item) => item.binding), ["", "value_unit", "remaining_percent", "reset_in"]);
       assert(widgets.every((item) => item.hide_when_unavailable));
     }
-    assert.equal(layout.widgets.find((item) => item.id === "argon_value")?.metric_tag, argon.tag);
+    assert.deepEqual(antigravityCardVariant([...gemini, ...claude], variant), layout);
     assert.deepEqual(antigravityCardVariant([...metrics].reverse(), variant), layout);
   }
 });
@@ -63,14 +65,16 @@ test("Antigravity horizontal cards retain both groups under either title layout"
     const layout = antigravityStackCard(metrics, columnHeader);
     assertNoOverlap(layout);
     assert.deepEqual([layout.width, layout.height], [382, 101]);
-    assert.equal(layout.widgets.length, 24);
+    assert.equal(layout.widgets.length, columnHeader ? 23 : 22);
+    const header = layout.widgets.find(item => item.type === "line" && item.height === 1)!;
+    assert.deepEqual([header.x, header.y, header.width], columnHeader ? [154, 24, 218] : [10, 33, 362]);
     const first = layout.widgets.find((item) => item.text === "Gemini")!;
     const second = layout.widgets.find((item) => item.text === "Claude")!;
     assert(first.x < second.x && first.y === second.y);
     const expected = metrics.slice(0, 4).map((metric) => metric.tag);
     assert.deepEqual(layout.widgets.filter((item) => item.binding === "reset_in").map((item) => item.metric_tag), expected);
     assert.deepEqual(layout.widgets.filter((item) => item.type === "bar").map((item) => item.metric_tag), expected);
-    assert.equal(layout.widgets.find((item) => item.id === "argon_value")?.metric_tag, argon.tag);
+    assert.deepEqual(antigravityStackCard([...gemini, ...claude], columnHeader), layout);
   }
 });
 

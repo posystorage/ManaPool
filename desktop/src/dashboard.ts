@@ -60,9 +60,8 @@ export function dashboardMetricRow(metric: DashboardMetric, compact = false): HT
 }
 
 function antigravityCardMetrics(root: HTMLSpanElement, metrics: DashboardMetric[]): void {
-  const { argon, groups, other } = antigravityQuotaGroups(metrics);
+  const { groups, other } = antigravityQuotaGroups(metrics);
   root.classList.add('dashboard-antigravity-metrics');
-  if (argon) root.append(dashboardMetricRow(argon, true));
   if (groups.length) {
     const columns = document.createElement('span');
     columns.className = 'dashboard-quota-columns';
@@ -103,7 +102,7 @@ export function renderDashboard(
     title.append(text('dashboard-account-name', account.remark || account.account_name || '未命名账号'));
     if (account.remark && account.account_name) title.append(text('dashboard-account-detail', account.account_name));
     const { visible, columns, hidden } = dashboardSummary(model);
-    const link = hidden > 0 ? text('dashboard-more', `还有 ${hidden} 项 ↗`) : text('dashboard-arrow', '↗');
+    const link = hidden > 0 && visible.length ? text('dashboard-more', `还有 ${hidden} 项 ↗`) : text('dashboard-arrow', '↗');
     link.title = '查看完整额度明细';
     identity.append(title, link);
     face.append(identity);
@@ -126,7 +125,7 @@ export function renderDashboard(
       face.append(metrics);
     } else {
       const draft = drafts[account.id];
-      const empty = draft?.queryState === 'loading' ? '正在查询' :
+      const empty = draft?.queryState === 'loading' ? '正在查询' : hidden ? `查看 ${hidden} 项明细` :
         draft?.queryState === 'error' || draft?.queryState === 'success' || draft?.queriedAt !== undefined ?
           '尚无可显示指标' : '待查询';
       face.append(text('dashboard-empty', empty));

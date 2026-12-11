@@ -46,7 +46,7 @@ test('DeepSeek total appears first and the summary limits text rows without losi
   assert.equal(summary.columns, false);
 });
 
-test('Antigravity cards show four account windows and a fifth only for the verified Argon bucket', () => {
+test('Antigravity keeps the same four windows when a legacy Argon bucket is present', () => {
   const argon = 'quota.gemini-argon-wtu-weekly';
   const windows = ['quota.gemini-5h', 'quota.gemini-weekly', 'quota.3p-5h', 'quota.3p-weekly'];
   const allMetrics = [
@@ -61,13 +61,26 @@ test('Antigravity cards show four account windows and a fifth only for the verif
     const incoming = allMetrics.filter(metric => metric.tag !== argon || tags.includes(argon));
     const before = structuredClone(incoming);
     const result = buildDashboardCard(account('antigravity'), draft(incoming), 1800000000);
-    assert.deepEqual(result.metrics.map(metric => metric.tag), tags);
+    assert.deepEqual(result.metrics.map(metric => metric.tag), windows);
     assert.equal(result.details.length, tags.length + 1);
-    assert.equal(dashboardSummary(result).hidden, 1);
+    assert.equal(dashboardSummary(result).hidden, tags.includes(argon) ? 2 : 1);
     assert(result.metrics.every(metric => metric.percent !== undefined && metric.reset));
-    assert.equal(result.metrics.find(metric => metric.tag === argon)?.quotaGroup, tags.includes(argon) ? 'argon' : undefined);
+    assert.equal(result.details.find(metric => metric.tag === argon)?.quotaGroup, undefined);
     assert.equal(result.metrics.find(metric => metric.tag === windows[0])?.windowLabel, '5小时');
     assert.deepEqual(incoming, before);
+  }
+});
+
+test('Antigravity fallback keeps old quota records in detail only and preserves unrelated metrics', () => {
+  const legacy = quota('quota.gemini-argon-wtu-weekly', { label: '旧额度' });
+  const other = { tag: 'credit.monthly', label: '积分', value: 12, unit: 'credits' };
+  for (const incoming of [[legacy], [legacy, other]]) {
+    const result = buildDashboardCard(account('antigravity'), draft(incoming));
+    const summary = dashboardSummary(result);
+    assert.deepEqual(summary.visible.map(m => m.tag), incoming.slice(1).map(m => m.tag));
+    assert.equal(summary.hidden, 1);
+    assert.deepEqual(result.details.map(m => m.tag), incoming.map(m => m.tag));
+    assert.equal(result.details[0].label, '旧额度');
   }
 });
 

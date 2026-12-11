@@ -29,6 +29,10 @@ export function isAntigravityArgonQuota(m: MetricSummary): boolean {
   return m.tag.startsWith("quota.") && percentage(m) &&
     m.pool === "gemini-argon-wtu-weekly" && windowName(m) === "week";
 }
+/** Old device reports may lack the pool, unit, status or period. Never filter by display name. */
+export function isLegacyArgonMetric(m: MetricSummary): boolean {
+  return m.tag === "quota.gemini-argon-wtu-weekly" || m.pool === "gemini-argon-wtu-weekly";
+}
 export function windowName(m: MetricSummary): string | undefined {
   const value = m.window?.toLowerCase();
   if (value === "month" || value === "monthly") return "month";
@@ -83,7 +87,7 @@ export function mainMetrics<T extends MetricSummary>(
     const usage = ordered(metrics.filter(m => m.tag.startsWith("completions.") && usable(m)));
     return [...costs, ...usage].slice(0, 4);
   }
-  const available = ordered(metrics.filter(usable));
+  const available = ordered(metrics.filter(m => usable(m) && (provider !== "antigravity" || !isLegacyArgonMetric(m))));
   if (isBalanceProvider(provider) || balanceMetrics(metrics)) {
     const balances = available.filter((m) =>
       /^balance\.[^.]+\.total_balance$/.test(m.tag),
@@ -113,10 +117,9 @@ export function mainMetrics<T extends MetricSummary>(
     return available.filter(percentage).sort((a, b) => (a.period_seconds ?? Infinity) - (b.period_seconds ?? Infinity) || a.tag.localeCompare(b.tag));
   if (extendedProvider(provider)) return available.filter(m => m.unit !== "timestamp").slice(0, 4);
   const knownBuckets = antigravityQuotas(available, familyOrder);
-  const argon = available.find(isAntigravityArgonQuota);
   const explicitBuckets = available.filter(m => percentage(m) && m.tag.startsWith("quota.") && !!windowName(m) && /^(3p|claude|gemini)[-:]/i.test(m.pool ?? ""));
   if (explicitBuckets.some(m => !["5h", "week"].includes(windowName(m)!))) return explicitBuckets;
-  if (knownBuckets.length || argon) return [...(argon ? [argon] : []), ...knownBuckets];
+  if (knownBuckets.length) return knownBuckets;
   const windows = available.filter(
     (m) =>
       percentage(m) &&
@@ -142,7 +145,7 @@ export function bucket(
 ):
   | { base: string; family: "claude" | "gemini"; window: "5h" | "week" }
   | undefined {
-  if (!m.tag.startsWith("quota.") || !percentage(m)) return;
+  if (isLegacyArgonMetric(m) || !m.tag.startsWith("quota.") || !percentage(m)) return;
   const match = /^(3p|claude|gemini)[-:](5h|weekly)$/i.exec(m.pool ?? "");
   if (!match) return;
   const window = match[2].toLowerCase() === "5h" ? "5h" : "week";

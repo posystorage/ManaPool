@@ -92,15 +92,23 @@ test('AG account quotas use one canonical window per family and retain a real mo
   assert.deepEqual(view.details.map(m => m.raw), metrics);
 });
 
-test('verified hub Argon weekly bucket is shown first without hiding the four original windows', () => {
+test('legacy Argon data stays in raw details without displacing the four account windows', () => {
   const metrics = ['3p-5h', '3p-weekly', 'gemini-5h', 'gemini-weekly', 'gemini-argon-wtu-weekly'].map(pool => quota(`quota.${pool}`, {
     pool, window: pool.endsWith('5h') ? '5H' : 'week',
   }));
   const view = buildOverview({ account: account('antigravity'), metrics, context });
-  assert.equal(view.primary?.tag, 'quota.gemini-argon-wtu-weekly');
-  assert.equal(view.primary?.label, 'Argon · 本周');
-  assert.equal(view.auxiliary.length, 4);
-  assert.deepEqual(new Set([view.primary!, ...view.auxiliary].map(m => m.pool)), new Set(metrics.map(m => m.pool)));
+  assert.deepEqual([view.primary!, ...view.auxiliary].map(m => m.pool), [
+    'gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly',
+  ]);
+  assert.deepEqual(view.details.map(m => m.raw), metrics);
+  assert.equal(view.details.at(-1)?.label, metrics.at(-1)?.label);
+});
+test('legacy Argon without canonical windows never takes priority over actual model metrics', () => {
+  const metrics = [quota('quota.old', { pool: 'gemini-argon-wtu-weekly', window: 'week' }), quota('model.gemini-flash')];
+  const view = buildOverview({ account: account('antigravity'), metrics, context });
+  assert.equal(view.primary?.tag, 'model.gemini-flash');
+  assert.equal(view.auxiliary.length, 0);
+  assert.deepEqual(view.details.map(m => m.raw), metrics);
 });
 test('timestamps accept seconds, milliseconds and ISO and never expose a raw timestamp', () => {
   const iso = new Date(now * 1000).toISOString();
@@ -142,6 +150,8 @@ test('successful live quota query remains verified when only extra metric detail
     context: { ...context, status: 'METRICS_TRUNCATED' },
   });
   assert.equal(view.state, 'ready');
+  assert.equal(view.primary, undefined);
+  assert.equal(view.details[0].text, '65%');
   assert.equal(view.verified, true);
   assert.equal(view.status, 'METRICS_TRUNCATED');
 });

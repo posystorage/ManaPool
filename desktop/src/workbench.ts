@@ -275,12 +275,12 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
       replay: replay ? JSON.parse(input("fixtures")) : null,
     };
     let report: any;
-    emitAppEvent("aqm-query-state", { account: s.account, state: "loading" });
+    if (!replay) emitAppEvent("aqm-query-state", { account: s.account, state: "loading" });
     try { report = await exclusiveQuery(() => invoke<any>("run_query", {
       account: s.account,
       query,
     })); } catch (error) {
-      emitAppEvent("aqm-query-state", { account: s.account, state: "error", error: queryError(error instanceof Error ? error.message : String(error)) });
+      if (!replay) emitAppEvent("aqm-query-state", { account: s.account, state: "error", error: queryError(error instanceof Error ? error.message : String(error)) });
       if (viewMatches(s.account,generation)) {
         showLog({ok:false,error:safeCode(String(error)),source:replay?"replay":"desktop_live"},s.provider);
       }
@@ -288,9 +288,9 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
     }
     // Results belong to the account that started the query. View changes only
     // invalidate painting; they must not discard its data or leave it loading.
-    if (report.ok)
-      publishQueryMetrics(s.account, report, replay ? "replay" : "desktop_live", Math.floor(Date.now() / 1000));
-    else
+    if (report.ok && !replay)
+      publishQueryMetrics(s.account, report, "desktop_live", Math.floor(Date.now() / 1000));
+    else if (!report.ok && !replay)
       emitAppEvent("aqm-query-state", { account: s.account, state: "error", error: queryError(report.error ?? "QUERY_FAILED") });
     if (!viewMatches(s.account, generation)) return;
     showLog(report,s.provider);
@@ -603,7 +603,7 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
     deviceReport = report;
     mark("设备结果回读 · 请核对获取时间与任务编号", deviceReport, s.account, generation);
     if (deviceReport.ok) {
-      publishQueryMetrics(s.account, deviceReport, "device");
+      // Reading an editor preview must not publish or persist a new quota sample.
       await render(deviceReport.data, h.state(), generation);
     }
   });

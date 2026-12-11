@@ -46,3 +46,16 @@ test('real quota timestamp survives replay and uses Unix milliseconds', () => {
   assert.equal(latestRealQuotaTime(device), 1700000010000);
   assert.equal(latestRealQuotaTime({ ...device, lastRealQueriedAt: undefined, source: 'replay' }), undefined);
 });
+
+test('an older or undated device reading and a replay cannot replace a live quota', () => {
+  const live = { source: 'desktop_live', queriedAt: 1800000000, metrics: [{tag:'cost.USD', value:88}] } as Draft;
+  for (const queriedAt of [undefined, NaN, 0, 1799990000, 1799990000000]) {
+    const result = querySuccessDraft(live, {source:'device', queriedAt, metrics:[]});
+    assert.equal(result, live);
+  }
+  assert.equal(querySuccessDraft(live, {source:'replay', queriedAt:1800000001}), live);
+  const fresh = querySuccessDraft(live, {source:'device', queriedAt:1800000001000, metrics:[]});
+  assert.equal(fresh.source,'device');
+  assert.equal(latestRealQuotaTime(fresh),1800000001000);
+  assert.deepEqual(fresh.metrics,[]);
+});

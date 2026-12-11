@@ -62,6 +62,10 @@ export type Draft = {
 export function querySuccessDraft(draft: Draft, detail: { metrics?: Metric[]; data?: any; queriedAt?: number; source?: Draft['source'] }): Draft {
   const previous = latestRealQuotaTime(draft);
   const current = detail.source === 'desktop_live' || detail.source === 'device' ? quotaTimeMillis(detail.queriedAt) : undefined;
+  // The values, source and timestamp form one sample. Never advance them independently.
+  if (detail.source === "replay" || (previous !== undefined && (current === undefined || current < previous))) {
+    return draft;
+  }
   const lastRealQueriedAt = current === undefined ? previous : previous === undefined ? current : Math.max(previous, current);
   return { ...draft, metrics: detail.metrics ?? [], subscription: detail.data?.subscription,
     now: detail.data?.now, status: detail.data?.status, updated: detail.data?.updated,

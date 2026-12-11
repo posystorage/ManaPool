@@ -616,7 +616,18 @@ document.addEventListener("aqm-metrics", event => {
   const id = event.detail.account;
   if (!accounts.some(a => a.id === id)) return;
   const metadata = accounts.find(a => a.id === id)!;
-  drafts[id] = querySuccessDraft(accountDraft(drafts, metadata, scripts[metadata.provider]), event.detail);
+  const previous = accountDraft(drafts, metadata, scripts[metadata.provider]);
+  const next = querySuccessDraft(previous, event.detail);
+  if (previous === next) {
+    if (event.detail.source !== "replay") {
+      message("收到更早或未标注时间的查询结果，保留已有额度");
+      if (previous.queryState === "loading") {
+        emitAppEvent("aqm-query-state", { account: id, state: "success" });
+      }
+    }
+    return;
+  }
+  drafts[id] = next;
   saveAccountDrafts(drafts);
   if (event.detail.account !== account) return;
   metrics = event.detail.metrics ?? [];

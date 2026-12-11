@@ -56,7 +56,7 @@ type DocumentDetails = {
   'aqm-navigate': { page: string; tab?: string };
   'aqm-route-changed': { page: string; tab?: string };
   'aqm-query-state': { account: string } & (
-    { state: 'loading'; error?: undefined } | { state: 'error'; error: string }
+    { state: 'loading' | 'success'; error?: undefined } | { state: 'error'; error: string }
   );
   'aqm-sync-preview': { direction: 'push' | 'pull'; summary: string; ready: boolean; details?: string[] };
   'aqm-sync-report': SyncReport;

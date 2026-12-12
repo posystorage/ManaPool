@@ -29,6 +29,6 @@ desktop/ 内保留 src/、src-tauri/、providers/、tests/；firmware/ 内保留
 1. PR 和主分支运行源码扫描、Windows x64 桌面构建、ESP-IDF 6.1.0 ESP32-S3 构建及离线回归。桌面与固件使用锁文件，共享依赖固定来源及摘要。
 2. Windows 作业接收同次固件构建生成的 OTA 包，用桌面解析器校验。主机回归按编译器和组件依赖分配给对应 runner。分别记录实际构建、跨端解析及硬件验收状态。
 3. 受保护标签触发发布。核对同一提交的桌面与固件版本、镜像信息、兼容清单和 SHA-256，再汇总已验证产物生成草稿。仅发布作业获得发布写权限。
-4. 发布附件为 Windows EXE、签名 OTA BIN 和首次初始化 Intel HEX。HEX 包含五个镜像及其绝对写入地址，整擦会清除配置。发布前按支持的设备型号记录真机升级与断电回滚验收。
+4. 发布附件为 Windows 上位机、签名 OTA 包、Windows x64 一键烧录 ZIP 和独立 Intel HEX。打包器将五段镜像合并为一份 HEX，逐段核对地址、长度及 SHA-256，ZIP 内直接使用同一份 HEX。初始化会整片擦除。Windows 作业对成品执行离线测试。发布前按支持的设备型号记录真机升级与断电回滚验收。
 
 工作流入口见 [CI](../.github/workflows/ci.yml) 和 [Release](../.github/workflows/release.yml)。维护者操作见[签名发布](release.md)及 [OTA 格式与验签](ota-signing.md)。

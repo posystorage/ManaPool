@@ -50,7 +50,8 @@ try {
     path: "test-results/studio-overview.png",
     fullPage: true,
   });
-  assert.equal(await page.locator("#dashboard-cards button:visible").count(), 7);
+  assert.equal(await page.locator("#dashboard-cards button[data-account-id]:visible").count(), 7);
+  assert.equal(await page.locator("#dashboard-cards .dashboard-card-refresh:visible:disabled").count(), 7);
   await page.locator('[data-page="accounts"]').click();
   assert.equal(await page.locator("#accounts button:visible").count(), 7);
   await page.locator('[data-page="devices"]').click();

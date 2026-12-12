@@ -55,6 +55,8 @@ jobs:
           printf '%s\n' "$OTA_KEY" > "$key"
           unset OTA_KEY
           bash tools/build/firmware-ci.sh package "$key"
+      - name: Verify merged Intel HEX and build offline Windows flash ZIP
+        run: bash tools/build/firmware-ci.sh flash
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: firmware-release
@@ -86,6 +88,12 @@ jobs:
         with:
           name: cjson-host-test-input
           path: workspace/build/firmware-source/firmware/managed_components/espressif__cjson/cJSON
+      - name: Test the offline flash ZIP without a device
+        shell: pwsh
+        run: |
+          & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/flash/tests/flash-windows.test.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tools/flash/tests/check-release.ps1 -ReleaseDirectory workspace/firmware-release
       - name: Run firmware startup and OTA admission tests
         shell: pwsh
         run: |
@@ -130,7 +138,7 @@ jobs:
         working-directory: workspace/release
         run: |
           set -euo pipefail
-          files=(ManaPool.exe ManaPool-initialization.hex app.bin)
+          files=(ManaPool.exe ManaPool-initialization-windows-x64.zip ManaPool-initialization.hex app.bin)
           for file in "${files[@]}"; do test -s "$file"; done
           printf '\n### SHA-256\n\n```text\n' >> release-notes.md
           sha256sum "${files[@]}" >> release-notes.md

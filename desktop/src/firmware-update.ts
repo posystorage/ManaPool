@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { publishOtaActive } from './app-events';
 import { desktop, discover, request } from './transport';
-import { OTA_PACKAGE_HEADER_BYTES, checkCompatibility, firmwareDeviceState, FirmwareTransfer, otaErrorMessage, recoveryResult, supportsLanOtaStreaming, supportsUsbOtaStreaming, type OtaHello, type OtaManifest, type OtaStatus } from './firmware-update-model.ts';
+import { OtaRejected, OTA_PACKAGE_HEADER_BYTES, checkCompatibility, firmwareDeviceState, FirmwareTransfer, recoveryResult, supportsLanOtaStreaming, supportsUsbOtaStreaming, type OtaHello, type OtaManifest, type OtaStatus } from './firmware-update-model.ts';
+import { otaFailure } from './firmware-update-errors.ts';
 import './firmware-update.css';
 import { OtaTrace, type DesktopBlockTiming } from './firmware-update-trace.ts';
 
@@ -35,12 +36,12 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
       <p>检测到 USB 下载接口时，先松开 BOOT，按 EN 重启。如果原固件能正常运行，请重新连接，使用兼容的签名包在线升级。若无法启动，请停止写入，核对本版本说明。当前未提供保留数据的有线恢复脚本。</p>
       <h3>整片擦除并初始化</h3>
       <p class="error">初始化会清除设备账号、凭据、网络与配对信息。请先备份配置并取回续期凭据。无法取回时，先确认各账号可以重新授权。</p>
-      <p>确认接受数据丢失后，按同版本 README 第五节的说明，使用 <code>Flash-ManaPool-initialize.cmd</code> 和配套的 <code>ManaPool-initialization.hex</code>。此页面不会执行整片擦除。</p>
+      <p>确认可以清空设备后，从对应版本的发布页下载 <code>ManaPool-initialization-windows-x64.zip</code>。包内已包含合并后的 HEX 镜像，无需另行下载。</p>
+      <p>完整解压后，按同版本 README 第五节的说明让设备进入 USB BOOT 模式，双击 <code>Flash-ManaPool.cmd</code>。核对目标设备和端口后，输入 <code>Y</code> 确认整片擦除并初始化。此页面不会执行整片擦除。</p>
       <button type="button" id="ota-project">查看项目说明与发布附件</button>
     </section>
     <div class="firmware-files"><label>升级固件 app.bin<input id="ota-image" type="file" accept=".bin"></label></div>
     <p id="ota-package-info">尚未选择升级包</p>
-    <p class="firmware-development">请选择带签名的 ManaPool OTA 发布包。分区或共享资源不匹配时，请先查阅同版本初始化说明，切勿直接擦除。</p>
     <div class="toolbar">
       <button id="ota-start" class="primary" disabled>确认升级</button>
       <button id="ota-abort" disabled>取消升级</button>
@@ -61,7 +62,19 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
     const node = el(id);
     if (node.textContent !== text) node.textContent = text;
   };
-  const state = (message: string) => setText('ota-state', message);
+  const state = (message: string) => {
+    const node = el('ota-state');
+    if (node.textContent === message) return;
+    node.dataset.result = /^[^：]*失败：/.test(message) ? 'error' : message.startsWith('升级成功') ? 'success' : '';
+    const [sentence, code] = message.split('\n错误码：', 2);
+    node.replaceChildren(sentence);
+    if (code) {
+      const detail = document.createElement('span');
+      detail.className = 'ota-error-code';
+      detail.textContent = `\n错误码：${code}`;
+      node.append(detail);
+    }
+  };
   const packageInfo = (message: string) => setText('ota-package-info', message);
   const setHidden = (id: string, hidden: boolean) => {
     const node = el(id);
@@ -80,6 +93,7 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
   let rebootDeadline = 0;
   let activationRequested = false;
   let failureReason = '';
+  let operation = '升级';
   let inspectAgain = false;
   let observedPath = path();
   let panelVisible = visible();
@@ -107,7 +121,7 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
   const canCancel = () => !!transfer?.session && !activationRequested &&
     !['activating', 'rebooting'].includes(transfer.snapshot?.state ?? '') &&
     (inPhase('transferring') || inPhase('recovering'));
-  const recoveryState = (message: string) => state(failureReason ? `${failureReason}。${message}` : message);
+  const recoveryState = (message: string) => state(failureReason || message);
   const awaitsBoot = () => inPhase('recovering') || inPhase('activating');
   const schedulePoll = () => {
     const needed = desktop && (awaitsBoot() || (visible() && !isActive()));
@@ -183,15 +197,11 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
     });
   };
   const prepare = async (target: string, file: File) => {
-    if (file.size > 4 * 1024 * 1024 + OTA_PACKAGE_HEADER_BYTES) throw Error('升级包超过当前大小限制。');
-    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (file.size > 4 * 1024 * 1024 + OTA_PACKAGE_HEADER_BYTES) throw Error('升级包过大，请选择对应版本的 app.bin。');
+    const bytes = new Uint8Array(await file.arrayBuffer().catch(() => {
+      throw Error('无法读取升级包，请检查文件是否存在或重新选择。');
+    }));
     return invoke<PreparedPackage>('firmware_prepare', { path: target, image: Array.from(bytes) });
-  };
-  const errorText = (error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message === 'OTA_PACKAGE_HEADER') return '当前文件缺少升级包头或需要使用签名的 ManaPool OTA 格式，请选择 OTA 发布包中的 app.bin。';
-    if (message === 'OTA_IMAGE_SHA256') return '固件校验失败，请重新获取 app.bin。';
-    return otaErrorMessage(error);
   };
   const inspect = async () => {
     if (!desktop || !visible() || isActive()) return;
@@ -220,13 +230,13 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
         let hello: OtaHello;
         try {
           hello = await request(target, { op: 'hello' });
-        } catch {
+        } catch (error) {
           if (!selectionMatches()) continue;
           appConnected = false;
           retryDeviceCheck = true;
           showNoApp();
           void scanRom();
-          state('未读取到设备应用固件，请恢复连接。');
+          state(otaFailure(error, '设备连接'));
           continue;
         }
         if (!selectionMatches()) continue;
@@ -236,7 +246,7 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
           continue;
         }
         if (!file) continue;
-        state('正在检查升级包和设备。');
+        if (!failureReason) state('正在检查升级包和设备。');
         const prepared = await prepare(target, file);
         // Review the validated package without retaining a device configuration lock.
         await release(prepared.lease);
@@ -249,9 +259,9 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
         };
         const version = hello.ota?.running_version ?? hello.firmware ?? '未知版本';
         packageInfo(`${version} → ${prepared.manifest.version} · ${prepared.manifest.size.toLocaleString()} 字节`);
-        state('检查通过。确认升级后，设备将自动重启。');
+        recoveryState('检查通过。确认升级后，设备将自动重启。');
       } catch (error) {
-        if (selectionMatches()) state(errorText(error));
+        if (selectionMatches()) state(otaFailure(error, '升级包检查'));
       }
     } while (inspectAgain && visible());
     phase = 'idle';
@@ -273,8 +283,16 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
       packageInfo('尚未选择升级包');
     }
     phase = 'idle';
-    recoveryState(message);
+    if (!keepPackage) failureReason = '';
+    state(message);
     controls();
+  };
+  const recordTerminalFailure = (status: Pick<OtaStatus, 'state' | 'error'> | undefined) => {
+    if (status?.state === 'failed' && (status.error || !failureReason)) {
+      failureReason = otaFailure(status.error || '设备未提供失败原因，请重新连接后重试。', operation);
+    } else if (status?.state === 'aborted' && status.error && !failureReason) {
+      failureReason = otaFailure(status.error, operation);
+    }
   };
   const verifyBoot = async () => {
     const target = checked;
@@ -306,32 +324,40 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
         if (result) {
           const canRetry = !activationRequested && candidate === target.path &&
             hello.ota?.boot_id === target.oldBoot && !firmwareDeviceState(hello).blocker;
-          const retryMessage = '设备已确认结束本次升级，配置操作已恢复。可直接重新确认升级。';
-          await finish(canRetry ? retryMessage : result, canRetry);
+          const sameBoot = hello.ota?.boot_id === target.oldBoot;
+          const terminal = hello.ota?.state;
+          if (sameBoot && (terminal === 'failed' || terminal === 'aborted') && transfer) {
+            const code = await transfer.terminalError().catch(() => undefined);
+            if (!current()) return;
+            recordTerminalFailure({ state: terminal, error: code });
+          }
+          // Cleanup and release of the package must never replace a device error.
+          const outcome = (!activationRequested || sameBoot) && failureReason ? failureReason : result;
+          await finish(outcome, canRetry);
           return;
         }
         if (['pending_verify', 'local_check'].includes(hello.ota?.boot_state ?? '')) {
           recoveryState('已重新连接，新固件正在启动自检。');
         } else if (canCancel() && candidate === target.path && hello.ota?.boot_id === target.oldBoot) {
-          recoveryState('已连接原设备。可以取消本次升级，设备确认清理后可立即重试。');
+          recoveryState('升级尚未结束，可取消本次升级。');
         } else {
-          recoveryState('已连接原设备，正在等待升级、清理或重启结束。');
+          recoveryState('正在等待设备返回升级结果。');
         }
         break;
       }
       if (!current()) return;
       if (!originalFound) {
         setText('ota-device-state', '等待原设备重新连接');
-        if (inPhase('recovering')) recoveryState('等待原设备重新连接，也可以退出升级。');
+        if (inPhase('recovering')) recoveryState('升级结果待确认，请重新连接原设备。');
       }
       if (inPhase('activating') && Date.now() >= rebootDeadline) {
         phase = 'recovering';
-        recoveryState('尚未确认升级结果。重新连接后会自动检查，也可以退出升级。');
+        recoveryState('升级结果待确认，请重新连接原设备。');
       }
     } catch (error) {
       if (checked === target && (current() || inPhase('finishing'))) {
         phase = 'recovering';
-        recoveryState(errorText(error));
+        recoveryState(otaFailure(error, '升级结果检查'));
       }
     } finally {
       if (checking === check) {
@@ -352,6 +378,7 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
     if (!visible() || !inPhase('idle') || !target || (test && !target.lanTest) || target.path !== path() || target.file !== image.files?.[0]) return;
     if (test && !window.confirm('将写入备用应用槽的前 3 块，然后取消。确认开始 Wi-Fi 传输测试？')) return;
     phase = 'transferring';
+    operation = test ? 'Wi-Fi 传输测试' : '升级';
     activationRequested = false;
     failureReason = '';
     state('正在重新核对设备与升级包。');
@@ -364,7 +391,7 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
       const firmwareInvoke = async <T>(command: string, args: Record<string, unknown>, onBlock?: (timing: DesktopBlockTiming | undefined, ok: boolean) => void) => {
         const response = await invoke<{ ok: boolean; error?: string; result: T; desktop_timing?: DesktopBlockTiming }>(command, { ...args, lease: prepared.lease });
         onBlock?.(response.desktop_timing, response.ok);
-        if (!response.ok) throw Error(response.error ?? '设备拒绝升级请求');
+        if (!response.ok) throw new OtaRejected(response.error || '设备拒绝升级请求。');
         return response.result;
       };
       let activeTrace: OtaTrace | undefined;
@@ -378,11 +405,11 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
       };
       const hello: OtaHello = await wrapped({ op: 'hello' });
       if (target.path !== path() || hello.device_id !== target.deviceId || hello.ota?.boot_id !== target.oldBoot)
-        throw Error('设备或启动会话已变化，请重新选择升级包。');
+        throw Error('设备已更换或重启，请重新选择升级包。');
       if (prepared.image_sha256 !== target.imageHash) throw Error('升级包已变化，请重新选择。');
       checkCompatibility(prepared.manifest, hello);
       const useLan = supportsLanOtaStreaming(target.path, hello);
-      if (test && !useLan) throw Error('设备当前固件不支持 Wi-Fi 二进制升级。');
+      if (test && !useLan) throw Error('当前固件不支持 Wi-Fi 传输测试。');
       activeTrace = useLan ? new OtaTrace(prepared.manifest.version, test) : undefined;
       trace = activeTrace;
       setText('ota-log', '');
@@ -394,7 +421,8 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
         if (!inPhase('transferring')) return;
         const percent = Math.floor(s.next_offset / prepared.manifest.size * 100);
         if (progress.value !== percent) progress.value = percent;
-        state(`${stages[s.state] ?? s.state} · ${s.next_offset.toLocaleString()} / ${s.total.toLocaleString()} 字节`);
+        if (s.state === 'failed') state(otaFailure(s.error || '设备未提供失败原因，请重新连接后重试。', operation));
+        else state(`${stages[s.state] ?? s.state} · ${s.next_offset.toLocaleString()} / ${s.total.toLocaleString()} 字节`);
         controls();
       };
       const currentTransfer = new FirmwareTransfer({
@@ -429,11 +457,11 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
       if (test) {
         autoCancelling = true;
         phase = 'cancelling';
-        state('三块写入完成，正在取消并确认设备清理。');
+        state('传输测试完成，正在结束测试。');
         controls();
         await currentTransfer.abort();
-        if (currentTransfer.snapshot?.state !== 'aborted') throw Error('设备未返回取消确认。');
-        await finish('三块传输测试完成，设备已确认取消。', true);
+        recordTerminalFailure(currentTransfer.snapshot);
+        await finish(failureReason || 'Wi-Fi 传输测试成功，未切换固件。', true);
         return;
       }
       phase = 'activating';
@@ -444,29 +472,32 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
     } catch (error) {
       if (!inPhase('transferring') && !inPhase('activating') && !(autoCancelling && inPhase('cancelling'))) return;
       if (!beginSent) {
-        await finish(errorText(error)).catch(e => {
+        failureReason = otaFailure(error, operation);
+        await finish(failureReason).catch(() => {
           phase = 'recovering';
-          state(errorText(e));
+          state(failureReason);
           controls();
         });
         return;
       }
+      if (error instanceof OtaRejected) activationRequested = false;
       if (transfer) transfer.cancelled = true;
-      failureReason = errorText(error);
+      failureReason = otaFailure(error, operation);
       if (test && inPhase('transferring') && transfer?.session) {
         phase = 'cancelling';
-        recoveryState('正在取消本次测试并确认设备清理。');
+        state(failureReason);
         controls();
         try {
           await transfer.abort();
-          await finish('设备已结束本次测试，请查看耗时日志。', true);
+          recordTerminalFailure(transfer.snapshot);
+          await finish(failureReason, true);
           return;
-        } catch (abortError) {
-          failureReason += `。取消未确认：${errorText(abortError)}`;
+        } catch {
+          // Keep the cause of the failed test while polling for completion.
         }
       }
       phase = 'recovering';
-      recoveryState(canCancel() ? '可取消本次升级或退出。' : '重新连接后会自动检查，也可以退出升级。');
+      state(failureReason);
       controls();
     }
     void verifyBoot();
@@ -480,14 +511,14 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
     const afterFailure = inPhase('recovering');
     checking = undefined;
     phase = 'cancelling';
-    recoveryState('正在取消，等待设备确认清理完成。');
+    state('正在取消升级。');
     controls();
     try {
       let original: OtaHello | undefined;
       if (afterFailure) {
         const hello: OtaHello = await request(target.path, { op: 'hello' });
         if (hello.device_id !== target.deviceId || hello.ota?.boot_id !== target.oldBoot)
-          throw Error('取消需要原设备和原启动会话。');
+          throw Error('设备已更换或重启，请检查原设备的升级状态。');
         original = hello;
       }
       await currentTransfer.abort(afterFailure ? 12_000 : undefined);
@@ -495,12 +526,11 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
         showDevice({ ...original, ota: { ...original.ota, busy: false, pending: false,
           state: currentTransfer.snapshot?.state } }, target.path);
       }
-      await finish(afterFailure
-        ? '设备已确认取消，配置操作已恢复。可直接重新确认升级。'
-        : '设备已确认取消，配置操作已恢复。', afterFailure);
+      recordTerminalFailure(currentTransfer.snapshot);
+      await finish(failureReason || '升级已取消。', afterFailure || !!failureReason);
     } catch (error) {
       phase = 'recovering';
-      recoveryState(errorText(error));
+      state(otaFailure(error, '取消升级'));
       controls();
       void verifyBoot();
     }
@@ -513,10 +543,10 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
     checking = undefined;
     retryDeviceCheck = true;
     try {
-      await finish('已退出升级，设备端结果未确认。重新选择升级包前，请等待设备结束当前操作。');
+      await finish('已退出升级，设备端结果未确认。');
     } catch (error) {
       phase = 'recovering';
-      state(`无法退出升级。请重试。${errorText(error)}`);
+      state(otaFailure(error, '退出升级'));
       controls();
     }
   };
@@ -527,6 +557,7 @@ export function mountFirmwareUpdate(path: () => string, romBoot?: () => Promise<
     const currentPath = path();
     if (observedPath === currentPath) return;
     observedPath = currentPath;
+    if (!isActive()) failureReason = '';
     viewGeneration++;
     appConnected = false;
     knownPorts = [];

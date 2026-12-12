@@ -1,0 +1,32 @@
+/* Only the offline demonstration has this simulated breadcrumb and page structure. */
+#app #back { padding:0; background:none; border:0; min-height:32px; width:24px; }
+#app #back .symbol { transform:rotate(180deg); width:20px; height:20px; }
+#app .demo-label { border-left:1px solid var(--line); padding-left:22px; font-size:12px; color:var(--muted); }
+#app .page-top { display:flex; align-items:center; gap:15px; justify-content:space-between; padding-bottom:24px; }
+#app .page-top button, #app .template-grid button, .preview-dialog button {
+  display:inline-flex; gap:8px; align-items:center; justify-content:center; min-height:38px;
+}
+#app .template-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:var(--gap); }
+@media(max-width:980px) {
+  #app .demo-label { display:none; }
+  #app .template-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  #app #accounts button { grid-template-columns:32px 1fr auto; }
+  #app #accounts button .account-list-badges { grid-area:3/2; flex-wrap:wrap; }
+  #app #accounts button>.symbol:last-child { grid-column:3; }
+}
+@media(max-width:645px) {
+  #app > main { display:block; }
+  #app > main>aside { padding:0 8px; border:0; border-bottom:1px solid var(--line); height:49px; }
+  #app .studio-navigation { flex-direction:row; justify-content:space-around; }
+  #app .studio-navigation>button { height:48px; flex:1; }
+  #app .studio-navigation .sidebar-version { display:none; }
+  #app .workspace { height:calc(100dvh - var(--top) - 49px); }
+  #app .template-grid { grid-template-columns:1fr; }
+  #app #current-page { display:none; }
+  #app .studio-breadcrumb { padding:0; }
+  #app .quick { gap:9px; margin-inline:6px; }
+  #app .swatches { display:flex; }
+  #app .brand { border:0; width:47px; flex-basis:47px; }
+  #app .page-top { padding-block:17px; }
+  #app .page-top button { padding:5px 8px; font-size:12px; white-space:nowrap; }
+}

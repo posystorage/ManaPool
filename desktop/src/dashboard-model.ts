@@ -29,6 +29,9 @@ export type DashboardCard = {
   details: DashboardMetric[];
   note?: string;
   updated: string;
+  queriedAt?: string;
+  sourceLabel?: string;
+  balanceBreakdown?: { grantedPercent?: number };
   status?: string;
   verified: boolean;
 };
@@ -84,6 +87,11 @@ function statusText(draft?: DashboardSnapshot): string | undefined {
   if (draft?.metrics?.length && !draft.source) return '缓存数据，来源未知';
 }
 
+/** Omit the model-limit notice on the dashboard only. Preserve errors and source warnings. */
+export function buildDashboardSummaryCard(account: Account, draft?: DashboardSnapshot): DashboardCard {
+  return buildDashboardCard(account, draft?.status === 'METRICS_TRUNCATED' ? { ...draft, status: undefined } : draft);
+}
+
 /** Keep the complete result for the account page, including model-level quotas. */
 export function dashboardSummary(card: DashboardCard) {
   const candidates = card.metrics;
@@ -99,6 +107,18 @@ export function dashboardSummary(card: DashboardCard) {
   // A pair of leading quotas can share a row above full-width balances or dates.
   const columns = visible.length > 2 && visible.slice(0, 2).every(metric => metric.percent !== undefined);
   return { visible, columns, hidden: card.details.length - visible.length };
+}
+
+// Only the primary currency's two matching components can share the wallet row.
+// A zero or inconsistent total is still useful text but cannot support a chart.
+function deepSeekBreakdown(metrics: OverviewMetric[]): DashboardCard['balanceBreakdown'] {
+  const [total, granted, toppedUp] = metrics;
+  if (!total?.unit || total.tag !== `balance.${total.unit}.total_balance` ||
+      granted?.unit !== total.unit || granted.tag !== `balance.${total.unit}.granted_balance` ||
+      toppedUp?.unit !== total.unit || toppedUp.tag !== `balance.${total.unit}.topped_up_balance`) return;
+  const amount = Number(total.raw.value), gift = Number(granted.raw.value), cash = Number(toppedUp.raw.value);
+  if (amount <= 0 || gift < 0 || cash < 0 || Math.abs(amount - (gift + cash)) > amount * Number.EPSILON * 4) return {};
+  return { grantedPercent: Math.min(100, gift / amount * 100) };
 }
 
 export function buildDashboardCard(account: Account, draft?: DashboardSnapshot, now = Date.now() / 1000): DashboardCard {
@@ -132,13 +152,17 @@ export function buildDashboardCard(account: Account, draft?: DashboardSnapshot, 
   const metrics = !antigravity ? details : selected.length
     ? selected.flatMap(m => details.find(d => d.tag === m.tag) ?? [])
     : details.filter((_, index) => !isLegacyArgonMetric(shown[index].raw));
-  const updatedAt = formatLocalDate(draft?.queriedAt);
+  const seconds = timestampSeconds(draft?.queriedAt);
+  const updatedAt = formatLocalDate(seconds);
+  const queriedAt = seconds === undefined ? undefined :
+    `${updatedAt}:${String(new Date(seconds * 1000).getSeconds()).padStart(2, '0')}`;
   const source = draft?.source === 'desktop_live' ? '桌面' : draft?.source === 'device' ? '设备' :
     draft?.source === 'desktop_snapshot' ? '设备保存的电脑快照' : draft?.source === 'replay' ? '离线回放' : undefined;
   const dataUpdated = formatLocalDate(draft?.updated);
   const updated = updatedAt ? `${draft?.source === 'replay' ? '上次回放' : '上次成功查询'} ${updatedAt}${source ? ` · ${source}` : ''}` :
     draft?.source === 'replay' ? '尚无回放时间 · 离线回放' :
     dataUpdated ? `数据更新时间 ${dataUpdated} · 查询时间未知` : '尚无成功查询记录';
-  return { account, brand: overview.brand, plan: overview.plan, metrics, details, updated,
+  return { account, brand: overview.brand, plan: overview.plan, metrics, details, updated, queriedAt, sourceLabel: source,
+    balanceBreakdown: account.provider === 'deepseek' ? deepSeekBreakdown(selected) : undefined,
     status: statusText({ ...draft, status: overview.status }), note: overview.note, verified: overview.verified };
 }

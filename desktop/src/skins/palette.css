@@ -1,0 +1,172 @@
+/* Palette contract. A sample can carry a different data-skin from the page. */
+[data-skin] {
+  --line: color-mix(in srgb, var(--ink) 13%, transparent);
+  --border: var(--line);
+  --muted: var(--secondary);
+  --accent: var(--primary);
+  --surface: var(--panel);
+  --surface-raised: var(--raised);
+  --tint: color-mix(in srgb, var(--primary) 12%, var(--panel));
+  --weak: color-mix(in srgb, var(--ink) 6%, transparent);
+  --rim: color-mix(in srgb, var(--ink) 13%, var(--panel));
+  --track: color-mix(in srgb, var(--ink) 11%, var(--panel));
+  --font: "Segoe UI Variable Text", "Segoe UI", "HarmonyOS Sans SC", "Microsoft YaHei UI", sans-serif;
+  --numeric: "Bahnschrift","DIN Alternate","Segoe UI Variable Display",var(--font);
+  --mono: "Cascadia Mono","Consolas",monospace;
+  --control-radius: 9px;
+  --bar-radius: 4px;
+  --bar-height: 6px;
+  --grid-opacity: .045;
+  --radius: 16px;
+  --relief: 0 8px 22px #080e241c, inset 0 1px #ffffff06;
+  --ok:#55dfb1;
+  --error:#ff9392;
+  --warm:#ffbc79;
+  --p1:#70aaff;
+  --p2:#6ee7d9;
+  --p3:#b9a0ff;
+  --p4:#ff9a77;
+  --p5:#f5cb78;
+  --p6:#a0cfff;
+}
+:is([data-skin="glacier"],[data-skin="dawn"],[data-skin="mint"]) {
+  color-scheme: light;
+  --on-primary:#fff;
+  --ok:#007856;
+  --error:#ba302c;
+  --warm:#a35310;
+  --p1:#2169d6;
+  --p2:#00857f;
+  --p3:#6844cc;
+  --p4:#c85025;
+  --p5:#966300;
+  --p6:#344da9;
+  --grid-opacity:.038;
+  --relief: 0 5px 14px #22437707, 0 2px 4px #18305706, inset 0 1px #fff;
+}
+:is([data-skin="tide"],[data-skin="orbit"],[data-skin="radar"]) {
+  color-scheme: dark;
+}
+[data-skin="tide"] {
+  --base:#070f1d;
+  --chrome:#0b1424;
+  --panel:#101e32;
+  --raised:#182c44;
+  --ink:#edf6ff;
+  --secondary:#98aec6;
+  --primary:#5be6f5;
+  --on-primary:#042434;
+  --bright:#3e93fa;
+  --ambience:#123555;
+  --rim:#253951;
+  --radius:14px;
+}
+[data-skin="glacier"] {
+  --base:#eff4fb;
+  --chrome:#f9fbff;
+  --panel:#fff;
+  --raised:#f0f5ff;
+  --ink:#102848;
+  --secondary:#546987;
+  --primary:#1c59e7;
+  --bright:#329adf;
+  --ambience:#c6e2ff;
+  --rim:#dae3f1;
+  --radius:16px;
+}
+[data-skin="orbit"] {
+  --base:#100d1f;
+  --chrome:#17132a;
+  --panel:#211c38;
+  --raised:#32294f;
+  --ink:#f7f2ff;
+  --secondary:#b6accf;
+  --primary:#cbadff;
+  --on-primary:#230842;
+  --bright:#ec89de;
+  --ambience:#49226e;
+  --p1:#96bdff;
+  --p2:#ff9dcf;
+  --p3:#c6acff;
+  --p4:#ffad87;
+  --p5:#f8c49a;
+  --p6:#8ee1ef;
+  --radius:21px;
+  --control-radius:22px;
+  --relief:0 10px 18px #10002233, inset 0 1px #ffffff0c;
+  --grid-opacity:0;
+}
+[data-skin="dawn"] {
+  --base:#f6f3ed;
+  --chrome:#fffdf8;
+  --panel:#fffefb;
+  --raised:#f7efe6;
+  --ink:#352a25;
+  --secondary:#71635b;
+  --primary:#bf401b;
+  --bright:#f58c32;
+  --ambience:#ffdfb7;
+  --p1:#366693;
+  --p2:#b44727;
+  --p3:#765481;
+  --p4:#c24616;
+  --p5:#9a640b;
+  --p6:#61594d;
+  --rim:#e2d9cd;
+  --relief:0 2px 0 #3b1f0807;
+  --radius:9px;
+  --control-radius:6px;
+  --bar-radius:1px;
+  --bar-height:7px;
+}
+[data-skin="radar"] {
+  --base:#10130f;
+  --chrome:#121610;
+  --panel:#1b201a;
+  --raised:#282f23;
+  --ink:#f2f7e9;
+  --secondary:#abb5a4;
+  --primary:#c1fa56;
+  --on-primary:#121906;
+  --bright:#6aba45;
+  --ambience:#293d15;
+  --rim:#394132;
+  --ok:#b7eb61;
+  --radius:4px;
+  --control-radius:4px;
+  --bar-radius:0;
+  --bar-height:8px;
+  --mono:"Cascadia Mono",Consolas,monospace;
+  --numeric:var(--mono);
+  --relief:none;
+  --grid-opacity:.055;
+  --p1:var(--primary);
+  --p2:var(--primary);
+  --p3:var(--primary);
+  --p4:var(--primary);
+  --p5:var(--primary);
+  --p6:var(--primary);
+}
+[data-skin="mint"] {
+  --base:#ebf4f0;
+  --chrome:#f7fcf9;
+  --panel:#fafffd;
+  --raised:#e1f3eb;
+  --ink:#113931;
+  --secondary:#4a6a63;
+  --primary:#006b5c;
+  --bright:#35b388;
+  --ambience:#beebdb;
+  --rim:#cedfd9;
+  --radius:20px;
+  --control-radius:13px;
+  --bar-height:7px;
+  --bar-radius:9px;
+  --p1:#007964;
+  --p2:#017f7b;
+  --p3:#1873a5;
+  --p4:#bb6328;
+  --p5:#65821a;
+  --p6:#416c61;
+  --grid-opacity:0;
+}

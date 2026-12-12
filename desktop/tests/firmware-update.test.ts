@@ -1,18 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FirmwareTransfer, checkCompatibility, firmwareDeviceState, recoveryResult, supportsUsbOtaStreaming, type OtaIO, type OtaManifest, type OtaStatus } from '../src/firmware-update-model.ts';
+import { otaErrorMessage, otaFailure, otaReasons } from '../src/firmware-update-errors.ts';
+import { OtaRejected, FirmwareTransfer, checkCompatibility, firmwareDeviceState, recoveryResult, supportsUsbOtaStreaming, type OtaIO, type OtaManifest, type OtaStatus } from '../src/firmware-update-model.ts';
 const manifest:OtaManifest={schema:2,product:'manapool',board_id:'esp32s3-monitor',target:'esp32s3',version:'1.0.0',size:5000,sha256:'a'.repeat(64),baseline_id:'aqm-s3-flex-v2',layout_id:'aqm-app4x2-res7-cfgflex-v2',config_schema:1,ota_protocol:2,resource_sha256:'b'.repeat(64),signature_algorithm:'ecdsa-p256-sha256',signing_key_sha256:'c'.repeat(64),signature:'d'.repeat(128)};
 test('recovery requires the original device, explicit idle state and a completed boot self-test',()=>{
   const h={device_id:'original',ota:{boot_id:'old',busy:false,pending:false,state:'aborted',boot_state:'confirmed',running_sha256:'expected'}};
   const result=(v:any)=>recoveryResult(v,'original','old','expected');
-  assert.match(result(h)!,/已恢复/);
+  assert.equal(result(h),'升级已取消。');
+  assert.match(result({...h,ota:{...h.ota,state:'failed'}})!, /^升级失败：/);
   assert.equal(result({...h,device_id:'replacement'}),undefined);
   for(const change of [{busy:true},{pending:true},{busy:undefined},{state:'receiving'},{state:'ready'},{boot_id:''}])assert.equal(result({...h,ota:{...h.ota,...change}}),undefined);
   assert.equal(result({...h,ota:{...h.ota,boot_id:'new',boot_state:'pending_verify'}}),undefined);
   assert.match(result({...h,ota:{...h.ota,boot_id:'new',state:'idle'}})!,/升级成功/);
   const rebootBeforeActivation = {...h,ota:{...h.ota,boot_id:'new',state:'idle'}};
-  assert.match(recoveryResult(rebootBeforeActivation,'original','old',undefined)!,/请求激活前中断/);
-  assert.match(result({...h,ota:{...h.ota,boot_id:'new',state:'idle',running_sha256:'other'}})!,/未判定升级成功/);
+  assert.match(recoveryResult(rebootBeforeActivation,'original','old',undefined)!,/^升级失败：设备在切换固件前重启/);
+  assert.match(result({...h,ota:{...h.ota,boot_id:'new',state:'idle',running_sha256:'other'}})!,/^升级失败：设备重启后运行的固件与所选升级包不一致/);
   assert.match(result({...h,ota:{...h.ota,boot_id:'new',state:'idle',boot_state:'rolled_back',boot_failed_checks:['resources','settings']}})!,/已回滚.*共享资源、配置/);
   assert.match(result({...h,ota:{...h.ota,boot_id:'new',state:'idle',boot_state:'failed'}})!,/启动自检失败/);
 });
@@ -24,6 +26,7 @@ function fixture(mode='normal') {
     chunk:async offset=>({offset,length:Math.min(4096,5000-offset),sha256:'c'.repeat(64),data:'ab'.repeat(Math.min(4096,5000-offset))}),
     request:async b=>{
       calls.push(b);
+      if(b.op==='ota.begin' && mode==='begin-rejected')throw new OtaRejected('OTA_BUSY');
       if(b.op==='ota.begin') { begin++; assert.equal(b.confirmation,true); if(mode==='begin-ack'&&begin===1)throw Error('timeout'); }
       if(b.op==='ota.write' && mode==='lan-body-timeout') {
         writes++;
@@ -52,7 +55,7 @@ test('lost write ACK uses committed status and does not blindly send another blo
 test('LAN OTA reports the stalled block and reads the device offset before retrying', async () => {
   const f = fixture('lan-body-timeout');
   await assert.rejects(f.transfer.transfer(manifest, 'wifi'),
-    /区块 1（偏移 0）连续 3 次未提交：设备未收齐本区块的请求/);
+    /区块 1（偏移 0）连续 3 次未提交：局域网传输超时.*\n错误码：LAN_REQUEST_BODY_TIMEOUT/);
   assert.deepEqual(f.calls.slice(2).map(call => call.op),
     ['ota.write', 'ota.status', 'ota.write', 'ota.status', 'ota.write', 'ota.status']);
   assert(f.calls.filter(call => call.op === 'ota.write').every(call => call.offset === 0));
@@ -139,7 +142,7 @@ test('a changed boot invalidates USB block recovery before any resend', async ()
 });
 test('exhausted USB block retries report the block and reason and allow a confirmed abort', async () => {
   const f = streamFixture(async () => { throw Error('OTA_USB_BLOCK_CRC32'); });
-  await assert.rejects(f.transfer.transfer(manifest, 'usb'), /区块 1连续 3 次未提交：设备检测到区块 CRC32 校验失败/);
+  await assert.rejects(f.transfer.transfer(manifest, 'usb'), /区块 1连续 3 次未提交：USB 数据校验失败.*\n错误码：OTA_USB_BLOCK_CRC32/);
   assert.equal(f.calls.filter(call => call === 'block:0').length, 3);
   assert.equal(f.calls.includes('ota.finalize'), false);
   await f.transfer.abort();
@@ -156,13 +159,22 @@ test('USB block failures retain transport context and distinguish terminal Flash
   }, s => {
     if (s.next_offset === 4096) throw Error('USB_DISCONNECTED');
   });
-  await assert.rejects(disconnected.transfer.transfer(manifest, 'usb'), /区块 2：等待设备的区块确认超时。查询设备状态失败：原 USB 升级连接已断开/);
+  await assert.rejects(disconnected.transfer.transfer(manifest, 'usb'), /区块 2：等待 USB 写入确认超时[\s\S]*OTA_USB_RESULT_TIMEOUT[\s\S]*查询设备状态失败：USB 连接已断开[\s\S]*USB_DISCONNECTED/);
+  let wrote = false;
+  const lostStatus = streamFixture(async () => {
+    wrote = true;
+    throw Error('OTA_USB_FLASH_TIMEOUT');
+  }, () => {
+    if (wrote) throw Error('HID_READ_FAILED');
+  });
+  await assert.rejects(lostStatus.transfer.transfer(manifest, 'usb'), error =>
+    otaFailure(error) === otaFailure('OTA_USB_FLASH_TIMEOUT'));
   const terminal = streamFixture(async (_offset, s) => {
     s.state = 'failed';
     s.error = 'WRITE:ESP_ERR_FLASH_OP_FAIL';
     throw Error('OTA_USB_FLASH_WRITE');
   });
-  await assert.rejects(terminal.transfer.transfer(manifest, 'usb'), /区块 1：设备写入 Flash 失败（ESP_ERR_FLASH_OP_FAIL）/);
+  await assert.rejects(terminal.transfer.transfer(manifest, 'usb'), /区块 1：设备写入固件失败.*\n错误码：WRITE:ESP_ERR_FLASH_OP_FAIL/);
 });
 test('cancellation waits for an in-flight USB block before requesting abort', async () => {
   let start!: () => void;
@@ -288,6 +300,11 @@ test('short LAN OTA waits for three committed blocks and can abort without finis
   assert(!actions.includes('ota.finalize'));
   assert(!actions.includes('ota.activate'));
 });
+test('a rejected begin is not retried as a lost ACK',async()=>{
+  const f=fixture('begin-rejected');
+  await assert.rejects(f.transfer.transfer(manifest,'request1'), /OTA_BUSY/);
+  assert.deepEqual(f.calls.map(c=>c.op), ['ota.begin']);
+});
 test('lost begin ACK retries the same client id',async()=>{
   const f=fixture('begin-ack');await f.transfer.transfer(manifest,'request1');assert.deepEqual(f.calls.slice(0,2).map(c=>c.client_request_id),['request1','request1']);
 });
@@ -307,7 +324,7 @@ test('compatibility requires matching resources and a signed release trusted by 
   assert.throws(()=>checkCompatibility({...manifest, signature:''}, hello), /签名信息/);
   assert.throws(()=>checkCompatibility(manifest,{...hello,ota:{...hello.ota,boot_id:undefined}}),/启动身份/);
   assert.throws(()=>checkCompatibility(manifest,{...hello,ota:{...hello.ota,desktop_confirmation:undefined}}),/旧版上位机/);
-  assert.match(firmwareDeviceState({device_id:'old'}).blocker!,/USB BOOT.*整片擦除.*备份配置.*取回续期凭据/);
+  assert.match(firmwareDeviceState({device_id:'old'}).blocker!,/USB BOOT.*备份配置.*取回续期凭据.*整片擦除/);
   assert.match(firmwareDeviceState({...hello,ota:{...hello.ota,busy:true}}).label,/忙碌/);
   assert.match(firmwareDeviceState({...hello,ota:{...hello.ota,boot_state:'pending_verify'}}).label,/启动自检/);
   assert.match(firmwareDeviceState({...hello,ota:{...hello.ota,boot_state:'local_check'}}).blocker!,/等待/);
@@ -326,4 +343,43 @@ test('cancel is single-flight and waits for worker cleanup before resolving',asy
     return {...s};
   }},5000);t.session='s';t.boot='b';
   const a=t.abort(),b=t.abort();assert.equal(a,b);await a;assert.equal(aborts,1);assert.ok(polls>=5);assert.equal(t.snapshot?.state,'aborted');
+});
+
+test('OTA failures put the cause first and retain exactly one original code', () => {
+  const power = 'QUIESCE_POWER:ESP_ERR_INVALID_STATE';
+  assert.equal(otaFailure(new Error(power)), '升级失败：设备电压过低或无法读取电压，请充电或检查供电。\n错误码：' + power);
+  assert.equal(otaFailure('OTA_USB_READ'), '升级失败：USB 读取确认信息失败，请检查数据线和接口。\n错误码：OTA_USB_READ');
+  assert.equal(otaFailure('LAN_OFFLINE'), '升级失败：局域网连接失败，请检查设备 Wi-Fi 和电脑网络。\n错误码：LAN_OFFLINE');
+  assert.match(otaFailure('QUIESCE_CONFIG:ESP_ERR_TIMEOUT'), /^升级失败：设备配置存储正忙/);
+  assert.match(otaFailure('QUIESCE_QUERY:ESP_FAIL'), /^升级失败：设备未能保存额度缓存/);
+  assert.match(otaFailure('SET_BOOT:ESP_FAIL'), /无法切换到新固件.*\n错误码：SET_BOOT:ESP_FAIL$/);
+  assert.match(otaFailure('OTA_MANIFEST_board_id', '升级包检查'), /^升级包检查失败：升级包的主板型号无效/);
+  assert.match(otaFailure('FUTURE_FAILURE:ESP_FAIL'), /^升级失败：设备返回了未知错误.*\n错误码：FUTURE_FAILURE:ESP_FAIL$/);
+  for (const code of Object.keys(otaReasons)) {
+    const full = otaFailure(code);
+    assert.equal(full, '升级失败：' + otaReasons[code] + '。\n错误码：' + code);
+    assert.doesNotMatch(full, /配置操作已恢复|重新确认升级|已确认结束|升级失败：升级失败/);
+    assert.equal(otaErrorMessage(otaErrorMessage(code)), otaErrorMessage(code));
+  }
+  assert.equal(otaFailure('升级已取消'), '升级已取消。');
+  assert.equal(otaFailure('取消结果待确认，请重新连接设备。', '取消升级'), '取消结果待确认，请重新连接设备。');
+  assert.match(otaFailure('VAULT_NOT_FOUND_OR_LOCKED'), /本机配对信息/);
+  assert.equal(otaFailure(Error('internal block detail', {cause: Error(power)})), otaFailure(power));
+  assert.doesNotMatch(otaFailure(Error('lost begin ACK')), /lost begin ACK/);
+});
+
+test('only the failed status from this boot and transfer can explain a lost activation response', async () => {
+  const f = fixture();
+  await f.transfer.transfer(manifest, 'request1');
+  const status = f.transfer.snapshot!;
+  Object.assign(status, {state:'failed',error:'SET_BOOT:ESP_FAIL'});
+  assert.equal(await f.transfer.terminalError(), 'SET_BOOT:ESP_FAIL');
+  Object.assign(status, {state:'aborted',error:'INACTIVITY_TIMEOUT'});
+  assert.equal(await f.transfer.terminalError(), 'INACTIVITY_TIMEOUT');
+  const transfer = new FirmwareTransfer({now:Date.now,sleep:async()=>{},status:()=>{},
+    chunk:async()=>{throw Error('unexpected chunk')},
+    request:async()=>({...status,session:'other-session'})},manifest.size);
+  transfer.session='old-session';
+  transfer.boot=status.boot_id;
+  assert.equal(await transfer.terminalError(), undefined);
 });

@@ -2,13 +2,13 @@
 
 ManaPool 通过 USB HID 或已配对的 Wi-Fi 更新应用槽。设备先使用构建时植入的 P-256 公钥验证发布者签名。验签通过后才建立升级会话并允许写入应用槽。接收完成后，设备核对镜像 SHA-256 和 ESP 应用镜像，随后才允许选择新启动槽。新应用首次启动沿用原有自检和回滚流程。
 
-上位机用包内公钥校验签名，并与所选设备报告的信任公钥指纹比较。运行旧固件的设备需要先通过 USB BOOT 安装植入发行公钥的 ManaPool 固件。首次初始化包带镜像地址与 SHA-256 清单，采用整片擦除流程，操作前需备份设备配置。无签名公钥的开发构建仍可生成固件和首次初始化镜像，设备拒绝通过 OTA 接收升级。
+上位机用包内公钥校验签名，并与所选设备报告的信任公钥指纹比较。运行旧固件的设备需要先通过 USB BOOT 安装植入发行公钥的 ManaPool 固件。首次初始化使用内嵌各段地址的合并 HEX。Windows 一键包会校验 HEX 与工具的 SHA-256，采用整片擦除流程，操作前需备份设备配置并取回续期凭据。无签名公钥的开发构建仍可生成固件和首次初始化镜像，设备拒绝通过 OTA 接收升级。
 
 ## 构建和签包
 
 - 构建只需要公钥。公钥文件是单行 130 个十六进制字符，对应 SEC1 未压缩的 P-256 公钥（`04`、32 字节 X、32 字节 Y）。本地构建使用 `tools/build/firmware.ps1 -OtaPublicKeyFile <公钥文件>`，直接使用 ESP-IDF 时传入 `-D MANAPOOL_OTA_PUBLIC_KEY_FILE=<公钥文件>`。
 - 签包另外需要同一密钥对的 P-256 PEM 私钥。正式私钥由离线签名环境或受保护的 GitHub 发布环境注入。固件只嵌入公钥，打包器核对应用内嵌公钥、实参公钥与签名私钥三者一致。首次初始化和后续发布固件使用同一可信公钥。
-- 在 ESP-IDF Python 环境运行下面的命令。构建路径和输出路径应位于项目 `workspace/` 中，版本使用 `firmware/CMakeLists.txt` 中的 `PROJECT_VER`。输出中的 `ota/app.bin` 用于上位机升级，`first-initialization/app.bin` 是首次初始化命令使用的原始 ESP 应用镜像。
+- 在 ESP-IDF Python 环境运行下面的命令。构建路径和输出路径应位于项目 `workspace/` 中，版本使用 `firmware/CMakeLists.txt` 中的 `PROJECT_VER`。输出中的 `ota/app.bin` 用于上位机升级，`first-initialization/app.bin` 是合并 HEX 时使用的原始 ESP 应用镜像。生成独立 HEX 和一键 ZIP 见[发布与验证步骤](release.md#一键烧录包的构建与验证)。
 
 ```powershell
 python -B firmware/tools/package_baseline.py --build <构建目录> --version <版本> --output <输出目录> --signing-key <私钥PEM> --public-key <公钥文件>

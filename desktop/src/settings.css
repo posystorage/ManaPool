@@ -21,7 +21,8 @@
 [data-page-view="settings"] .proxy-settings :is(input, select):not([type="checkbox"]) { box-sizing: border-box; width: 100%; }
 .proxy-settings [data-status], .proxy-settings [data-copy-note], .proxy-settings [data-credential-note], .proxy-scope-note { color: var(--muted); }
 .proxy-settings [data-status]:empty, .proxy-settings [data-copy-note]:empty { margin: 0; }
-.proxy-settings .proxy-warning { color: var(--error); }
+.proxy-settings .proxy-warning, .proxy-settings [data-reset-proxy] { color: var(--error); }
+.proxy-settings [data-reset-proxy]:enabled:hover { border-color: var(--error); }
 @media (max-width: 760px) {
   .proxy-address-fields, .proxy-credential-fields { grid-template-columns: 1fr; }
 }

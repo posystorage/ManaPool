@@ -7,5 +7,14 @@ export default defineConfig({
     watch: { ignored: ["**/src-tauri/**", "**/test-results/**"] },
   },
   envPrefix: ["VITE_"],
-  build: { target: "es2022" },
+  build: {
+    target: "es2022",
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('/node_modules/@tauri-apps/api/')) return 'tauri';
+        },
+      },
+    },
+  },
 });

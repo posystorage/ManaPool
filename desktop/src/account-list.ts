@@ -4,6 +4,7 @@ import { supportsDevice } from "./model";
 import { defaultDeployment, deliveryFor } from "./model/providers";
 import { brandName, planTag } from "./overview";
 import { credentialLabel } from "./credential-label";
+import { icon } from "./skins/icons";
 import "./account-list.css";
 
 export function accountDisplayName(account: Account) {
@@ -57,6 +58,7 @@ export function renderAccountList(root: HTMLElement, accounts: Account[], option
       renewal.textContent = label;
       badges.append(renewal);
     }
+    button.insertAdjacentHTML("afterbegin", icon(account.provider));
     button.append(name, identity, badges);
     return button;
   });

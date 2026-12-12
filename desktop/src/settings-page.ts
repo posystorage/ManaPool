@@ -15,6 +15,15 @@ export function mountSettingsPage(h: {
 }) {
   const root = document.querySelector<HTMLElement>('[data-page-view="settings"]')!;
   root.innerHTML = `<div class="studio-pagehead"><h1>设置与诊断</h1><small>桌面偏好保存在本机；设备操作需显式同步</small></div>
+  <details id="appearance-settings" class="studio-box skin-pane" open>
+    <summary><strong>界面皮肤</strong><span id="selected-skin"></span></summary>
+    <div id="skin-picker"></div>
+    <label class="preference"><span><strong>总览插图</strong><small>在额度总览顶部显示当前皮肤的插图</small></span>
+      <input type="checkbox" role="switch" id="art-toggle"></label>
+    <label class="preference"><span><strong>紧凑布局</strong><small>减小总览卡片的间距和高度，保留额度信息</small></span>
+      <input type="checkbox" role="switch" id="compact-toggle"></label>
+    <p id="appearance-status" role="status">外观自动保存到本机，不改变设备上的卡片模板。</p>
+  </details>
   <section class="studio-box"><h2>桌面查询 · 当前应用</h2><label><input id="desktop-refresh-enabled" type="checkbox">允许桌面自动查询</label><label>桌面默认间隔（秒，30–1800）<input id="desktop-refresh-seconds" type="number" min="30" max="1800" step="1"></label><div id="desktop-refresh-presets"></div><p id="settings-runtime" role="status"></p><p>启动、恢复或改变间隔后等待完整间隔；程序关闭后不执行。目标间隔可能因串行排队、休眠、网络或失败退避延后，失败最长退避 30 分钟。手动查询仍可使用。</p><button id="desktop-refresh-save">保存桌面设置</button><button id="desktop-refresh-cancel">取消桌面编辑</button><button id="desktop-refresh-reset">恢复桌面刷新默认</button><p id="desktop-refresh-status" role="status"></p></section>
   <section class="studio-box"><h2>按账号调整刷新设置</h2><label>账号<select id="settings-account"></select></label>
     <div id="settings-desktop-refresh"><div id="desktop-refresh-editor">

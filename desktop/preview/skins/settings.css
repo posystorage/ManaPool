@@ -1,0 +1,46 @@
+#app .skin-pane, #app .board-detail {
+  padding:clamp(20px,2.15vw,34px); background:var(--panel); border:1px solid var(--rim); border-radius:var(--radius);
+  box-shadow:var(--relief); margin-bottom:20px;
+}
+#app .pane-head, #app .preference, #app .board-detail { display:flex; align-items:center; gap:18px; }
+#app .pane-head, #app .preference { justify-content:space-between; }
+#app .pane-head { margin-bottom:22px; }
+#app .pane-head h2, #app .board-detail h2, .preview-dialog h2 { margin:0; font-size:19px; font-weight:620; color:var(--ink); }
+#app .pane-head span { font-size:13px; color:var(--primary); }
+#app .help { font-size:13px; color:var(--muted); }
+#app #search-demo { background:var(--panel); color:var(--ink); border:1px solid var(--rim); border-radius:var(--control-radius);
+  width:min(100%,390px); padding:10px 14px; margin-bottom:20px; }
+#app #accounts { display:grid; max-height:none; gap:10px; }
+#app #accounts button { display:grid; grid-template-columns:40px 1fr auto 26px; grid-template-rows:auto auto; align-items:center;
+  gap:3px 15px; padding:14px 18px; background:var(--panel); border-color:var(--rim); border-radius:var(--radius); text-align:left; }
+#app #accounts button:hover { border-color:var(--primary); }
+#app #accounts .symbol:first-child { grid-row:span 2; color:var(--primary); width:28px; height:28px; }
+#app #accounts button>span:first-of-type { color:var(--ink); font:600 15px/1.5 var(--font); }
+#app #accounts button small { grid-area:2/2; color:var(--muted); }
+#app #accounts .account-list-badges { display:flex; margin:0; gap:8px; grid-area:1/3/3/4; width:auto; }
+#app #accounts .account-list-badges span { background:var(--weak); border:none; color:var(--muted); padding:5px 9px; }
+#app #accounts button>.symbol:last-child { grid-area:1/4/3/5; color:var(--muted); }
+#app .board-detail { gap:clamp(30px,5vw,110px); }
+#app .board-detail>div:first-child { width:35%; color:var(--primary); max-width:300px; }
+#app .board-detail p { font-size:15px; }
+#app .skin-pane details { margin:10px 0 20px; }
+#app .skin-pane summary { font-size:14px; color:var(--ink); }
+#app .template-grid button { padding:20px; flex-direction:column; border-radius:var(--radius); gap:19px; }
+#app .template-grid button>span { display:flex; gap:10px; align-items:center; }
+#app .mono-card { width:188px; height:240px; padding:10px; color:black; background:white; font:13px/1.55 var(--font);
+  text-align:left; display:flex; flex-direction:column; gap:3px; }
+#app .mono-card strong { font-size:17px; font-weight:500; }
+#app .mono-card small { color:#000; padding-bottom:9px; border-bottom:1px solid #000; margin-bottom:7px; }
+#app .mono-card span { display:flex; justify-content:space-between; font-size:12px; margin-block:5px; }
+.preview-dialog { width:min(430px,94vw); background:var(--panel); color:var(--ink); border:1px solid var(--rim);
+  border-radius:var(--radius); box-shadow:0 16px 75px #0003; padding:23px; }
+.preview-dialog::backdrop { background:#070d2059; backdrop-filter:blur(5px); }
+.preview-dialog p { color:var(--muted); font:14px/1.7 var(--font); }
+.dialog-head { display:flex; align-items:center; gap:20px; justify-content:space-between; }
+.dialog-head button { width:32px; height:32px; padding:0; }
+.preview-dialog .dashboard-metrics { gap:15px; padding:12px 0; }
+.preview-dialog .dashboard-metric+.dashboard-metric { border:0; }
+.preview-dialog .balance-ring { display:none; }
+.preview-dialog .dashboard-metric-reset { color:var(--muted); font-size:12px; }
+.provider-list { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+.provider-list span { display:flex; align-items:center; gap:8px; padding:11px; background:var(--weak); border-radius:8px; }

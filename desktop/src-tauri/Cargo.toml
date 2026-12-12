@@ -1,6 +1,6 @@
 [package]
 name = "manapool"
-version = "0.15.5"
+version = "0.16.1"
 edition = "2021"
 description = "ManaPool card designer and device manager"
 [features]

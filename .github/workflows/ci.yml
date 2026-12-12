@@ -49,10 +49,15 @@ jobs:
           export OTA_PUBLIC
           bash tools/build/firmware-ci.sh build
           bash tools/build/firmware-ci.sh package "$key"
+      - name: Verify merged Intel HEX and build offline Windows flash ZIP
+        run: bash tools/build/firmware-ci.sh flash
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: test-key-ota
-          path: workspace/release/app.bin
+          name: test-key-firmware
+          path: |
+            workspace/release/app.bin
+            workspace/release/ManaPool-initialization.hex
+            workspace/release/ManaPool-initialization-windows-x64.zip
           retention-days: 1
           if-no-files-found: error
 
@@ -75,12 +80,18 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: test-key-ota
+          name: test-key-firmware
           path: workspace/test-results/firmware
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: cjson-host-test-input
           path: workspace/build/firmware-source/firmware/managed_components/espressif__cjson/cJSON
+      - name: Test the offline flash ZIP without a device
+        shell: pwsh
+        run: |
+          & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/flash/tests/flash-windows.test.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tools/flash/tests/check-release.ps1 -ReleaseDirectory workspace/test-results/firmware
       - name: Run firmware startup and OTA admission tests
         shell: pwsh
         run: |

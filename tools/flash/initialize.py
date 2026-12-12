@@ -1,4 +1,4 @@
-"""Initialize a ManaPool ESP32-S3 from a published first-initialization directory."""
+"""Developer CLI for a locally built ManaPool first-initialization directory."""
 import argparse
 from importlib.metadata import version as installed_version
 import json
@@ -29,7 +29,7 @@ def default_package():
     return ROOT / "workspace/release" / match[1] / "first-initialization"
 
 
-def validated_images(directory, staging):
+def load_verified_images(directory, public_key_file):
     plan = json.loads((directory / "initialization.json").read_text(encoding="utf-8"))
     required = {
         "schema": 2, "product": "manapool", "target": "esp32s3",
@@ -58,7 +58,7 @@ def validated_images(directory, staging):
     fw.validate_esp_image(images["bootloader.bin"], 56, 0x8000, "bootloader")
     app = images["app.bin"]
     fw.validate_esp_image(app, 288, fw.APP_SLOT_SIZE, "app")
-    public_hex = (ROOT / "firmware/keys/ota-release-p256.hex").read_text(encoding="ascii").strip().lower()
+    public_hex = public_key_file.read_text(encoding="ascii").strip().lower()
     resources = images["resources.bin"]
     if (not re.fullmatch(r"04[0-9a-f]{128}", public_hex)
             or fw.OTA_KEY_MARKER + public_hex.encode() + b"\0" not in app
@@ -70,6 +70,11 @@ def validated_images(directory, staging):
             or images["ota_data_initial.bin"] != fw.EMPTY_OTADATA):
         raise ValueError("镜像版本、项目、发行公钥、资源绑定或初始 OTA 数据不匹配。")
 
+    return plan, images
+
+
+def validated_images(directory, staging):
+    plan, images = load_verified_images(directory, ROOT / "firmware/keys/ota-release-p256.hex")
     print(f"初始化包：{directory}\n固件版本：{plan['firmware_version']}", flush=True)
     args = []
     for name, address in OFFSETS.items():

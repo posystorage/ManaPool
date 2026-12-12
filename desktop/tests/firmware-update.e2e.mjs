@@ -120,11 +120,15 @@ try {
   assert.equal(await page.evaluate(() => window.otaMock.calls.filter(call => call[0] === 'rom_boot_devices').length), 0);
   await page.locator('[data-device-tab="maintenance"]').click();
   await page.getByText('检测到 ESP32 USB 下载接口（COM7）', {exact:true}).waitFor({ timeout: 1500 });
+  assert.equal(await page.locator('.firmware-development').count(), 0);
   const help = page.locator('#ota-rom-help');
-  await help.getByText('Flash-ManaPool-initialize.cmd', {exact:true}).waitFor();
-  assert.match(await help.innerText(), /先恢复连接[\s\S]+整片擦除[\s\S]+清除设备账号[\s\S]+备份配置并取回续期凭据/);
-  assert.match(await help.innerText(), /ManaPool-initialization\.hex/);
-  assert.doesNotMatch(await help.innerText(), /Flash-ESP32-recovery/);
+  await help.waitFor();
+  const guidance = await help.innerText();
+  assert.match(guidance, /先恢复连接[\s\S]+整片擦除[\s\S]+清除设备账号[\s\S]+备份配置并取回续期凭据/);
+  assert.match(guidance, /ManaPool-initialization-windows-x64\.zip.*HEX 镜像.*无需另行下载/);
+  assert.match(guidance, /完整解压.*USB BOOT.*双击 Flash-ManaPool\.cmd.*核对目标设备和端口.*输入 Y 确认整片擦除/);
+  assert.match(guidance, /此页面不会执行整片擦除/);
+  assert.doesNotMatch(guidance, /Flash-ESP32-recovery|Flash-ManaPool-initialize\.cmd|ManaPool-initialization\.hex/);
   assert(await help.locator('#ota-project').isVisible());
   assert.equal(await page.locator('#project-link').getAttribute('href'), 'https://github.com/posystorage/ManaPool');
   assert.equal(await page.locator('#ota-start').isDisabled(),true);
@@ -173,7 +177,7 @@ try {
   await page.waitForFunction(()=>document.querySelector('#ota-state').textContent.includes('缺少升级包头'));
   await page.locator('#ota-image:not([disabled])').waitFor();
   await choose({...manifest,resource_sha256:'0'.repeat(64)});
-  await page.waitForFunction(()=>document.querySelector('#ota-state').textContent.includes('resource_sha256'));
+  await page.waitForFunction(()=>document.querySelector('#ota-state').textContent.includes('升级包检查失败：升级包的共享资源与设备不匹配'));
   assert.equal(await page.locator('#ota-start').isDisabled(),true);
   await page.locator('#ota-image:not([disabled])').waitFor();
   assert.equal(await page.evaluate(()=>window.otaMock.prepared),2);
@@ -181,7 +185,7 @@ try {
   await choose(manifest); await page.locator('#ota-start:not([disabled])').waitFor();
   await page.evaluate(()=>window.otaMock.oldBoot='boot-changed');
   await page.locator('#ota-start').click();
-  await page.waitForFunction(()=>document.querySelector('#ota-state').textContent.includes('启动会话已变化'));
+  await page.waitForFunction(()=>document.querySelector('#ota-state').textContent.includes('升级失败：设备已更换或重启'));
   assert.equal(await page.evaluate(()=>window.otaMock.calls.some(c=>c[1]==='ota.begin')),false);
   await choose(manifest); await page.locator('#ota-start:not([disabled])').waitFor();
   await page.evaluate(()=>window.otaMock.holdWrites=true);
@@ -238,7 +242,7 @@ try {
   await page.locator('#ota-test:not([disabled])').waitFor({state:'attached'});
   await page.locator('#ota-trace-panel summary').click();
   await page.locator('#ota-test').click();
-  await page.waitForFunction(()=>document.querySelector('#ota-state').textContent.includes('三块传输测试完成，设备已确认取消'));
+  await page.waitForFunction(()=>document.querySelector('#ota-state').textContent.includes('Wi-Fi 传输测试成功，未切换固件。'));
   assert.deepEqual(await page.evaluate(()=>window.otaMock.lanOffsets),[0,16384,32768]);
   assert.equal(await page.evaluate(()=>window.otaMock.calls.some(c=>c[1]==='ota.finalize'||c[1]==='ota.activate')),false);
   assert.equal(await page.evaluate(()=>window.otaMock.releases.at(-1)),'aborted');

@@ -5,7 +5,7 @@ import { mountHomeArrangement } from "./home-arrangement";
 import { sameWorkspacePage, workspaceHistory, pageNames, type WorkspaceRoute } from "./workspace-navigation";
 import { dashboardMetricRow, renderDashboard } from "./dashboard";
 import { antigravityQuotaGroups, buildDashboardCard, type DashboardMetric } from "./dashboard-model";
-import type { Account, Draft, Metric } from "./accounts";
+import { latestRealQuotaTime, type Account, type Draft, type Metric } from "./accounts";
 import { emitAppEvent, type DeploymentPreview } from "./app-events";
 import { supportsDevice } from "./model";
 import { accessOnlyProvider, canRenew, defaultDeployment, deliveryFor, type Delivery } from "./model/providers";
@@ -28,6 +28,7 @@ type ShellHooks = {
   accounts: () => Account[];
   drafts: () => Record<string, Draft>;
   refreshAll?: () => Promise<void>;
+  refreshAccount?: (id: string) => Promise<void>;
   current: () => Account;
   metrics: () => Metric[];
   connection: () => string;
@@ -81,9 +82,12 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     if (navigation.current.page !== "dashboard") return;
     const ready = h.ready?.() !== false;
     const accounts = h.accounts();
+    const drafts = h.drafts();
+    const refreshBlocked = refreshingAll || accounts.some(a => drafts[a.id]?.queryState === "loading");
     const refresh = el<HTMLButtonElement>("#dashboard-refresh");
-    refresh.disabled = !ready || !h.refreshAll || !accounts.length || refreshingAll;
-    refresh.textContent = refreshingAll ? "正在刷新额度…" : "刷新全部额度";
+    refresh.disabled = !ready || !h.refreshAll || !accounts.length || refreshBlocked;
+    refresh.setAttribute("aria-busy", String(refreshingAll));
+    refresh.querySelector("span")!.textContent = refreshingAll ? "正在刷新额度…" : "刷新全部额度";
     const add = el<HTMLButtonElement>("#dashboard-add");
     const empty = el("#dashboard-onboarding");
     empty.hidden = !ready || accounts.length > 0;
@@ -91,12 +95,19 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     const actions = empty.hidden ? refresh.parentElement! : empty;
     if (add.parentElement !== actions) actions.append(add);
     add.hidden = !ready;
-    add.textContent = accounts.length ? "添加账号" : "添加第一个账号";
+    add.querySelector("span")!.textContent = accounts.length ? "添加账号" : "添加第一个账号";
     if (!ready) { el("#dashboard-cards").textContent = "正在读取本地账号…"; return; }
     const cards = el("#dashboard-cards");
-    const focused = document.activeElement instanceof HTMLElement ? document.activeElement.dataset.accountId : undefined;
-    renderDashboard(cards, accounts, h.drafts(), { openAccount });
-    if (focused) cards.querySelector<HTMLElement>(`[data-account-id="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+    const latest = accounts.reduce((time, a) => Math.max(time, latestRealQuotaTime(drafts[a.id]) ?? 0), 0);
+    const updated = latest ? formatLocalDate(latest) : undefined;
+    const when = updated?.slice(0, 10) === formatLocalDate(Date.now())?.slice(0, 10) ? updated?.slice(11) : updated;
+    el("#dashboard-meta").textContent = `${accounts.length} 个账号${when ? "  ·  最近更新 " + when : ""}`;
+    renderDashboard(cards, accounts, drafts, { openAccount, refreshAccount: h.refreshAccount && refreshAccount, refreshBlocked });
+  }
+  async function refreshAccount(id: string) {
+    if (!h.refreshAccount || refreshingAll || h.drafts()[id]?.queryState === "loading") return;
+    try { await h.refreshAccount(id); }
+    catch (error) { h.message(error instanceof Error ? error.message : "额度刷新未完成", true); }
   }
   el("#dashboard-refresh").onclick = async () => {
     if (!h.refreshAll || refreshingAll) return;
@@ -107,7 +118,7 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     finally { refreshingAll = false; dashboard(); }
   };
   window.setInterval(() => { if (!document.hidden) dashboard(); }, 60_000);
-  const connectionButton = el<HTMLButtonElement>(".aside-note");
+  const connectionButton = el<HTMLButtonElement>("#board");
   connectionButton.onclick = () => visit({ page: "devices", tab: "connection" });
   const pushAccounts = el<HTMLButtonElement>("#push-accounts");
   pushAccounts.onclick = () => emitAppEvent("aqm-push-accounts");
@@ -588,7 +599,9 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     const label = path ? path.startsWith("lan://") ? "LAN 已连接" : "HID 已连接" : "未连接设备";
     const summary = el("#device-connection-summary");
     const detail = id ? label + " · " + id : label;
-    connectionButton.textContent = detail;
+    connectionButton.dataset.connected = String(Boolean(path));
+    connectionButton.setAttribute("aria-label", label);
+    el("#board-status").textContent = label;
     if (summary.querySelector("span")?.textContent !== detail)
       summary.replaceChildren(textElement("small", "连接状态"), textElement("span", detail));
     updateSyncActions();

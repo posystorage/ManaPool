@@ -32,6 +32,8 @@
   color: var(--muted);
 }
 
+#device-query-status.error { color: var(--error); }
+
 .device-arrangement-note {
   margin: 10px 0 0;
   font-size: 12px;
@@ -66,8 +68,8 @@
   margin: 0;
   padding: 12px;
   border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--surface);
+  border-radius: var(--control-radius);
+  background: var(--surface-raised);
   line-height: 1.65;
 }
 #device-sync-result ul { padding-inline-start: 20px; }

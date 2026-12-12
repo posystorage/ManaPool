@@ -1,6 +1,6 @@
 {
   "name": "manapool",
-  "version": "0.15.5",
+  "version": "0.16.1",
   "private": true,
   "type": "module",
   "scripts": {

@@ -9,20 +9,75 @@
   margin-top: 4px;
 }
 
+.studio-shell #accounts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.studio-shell #accounts button {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  align-content: start;
+  gap: 3px 10px;
+  min-width: 0;
+  width: 100%;
+  min-height: 76px;
+  padding: 15px 16px;
+  overflow: hidden;
+  text-align: left;
+  border-radius: var(--radius);
+  box-shadow: var(--relief);
+}
+
+.studio-shell #accounts button > .symbol {
+  grid-row: span 2;
+  align-self: center;
+  width: 34px;
+  height: 34px;
+  padding: 5px;
+  color: var(--primary);
+  background: var(--tint);
+  border-radius: var(--control-radius);
+}
+
+.studio-shell #accounts button > span:first-of-type {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.studio-shell #accounts button > span,
+.studio-shell #accounts button > small {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.studio-shell #accounts button > small {
+  font-weight: 400;
+}
+
 .studio-shell #accounts button .account-list-badges {
   display: flex;
+  grid-column: 1 / -1;
   flex-wrap: wrap;
   gap: 4px 6px;
-  margin-top: 4px;
+  margin-top: 8px;
   white-space: normal;
 }
 
 .studio-shell #accounts button .account-list-badges > span {
-  width: auto;
   max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   padding: 2px 6px;
   border: 1px solid var(--line);
-  border-radius: 4px;
+  border-radius: var(--control-radius);
+  background: var(--panel);
   color: var(--muted);
   font-size: 12px;
   font-weight: 400;

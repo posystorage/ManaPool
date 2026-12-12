@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDashboardCard, dashboardSummary } from '../src/dashboard-model.ts';
+import { buildDashboardCard, buildDashboardSummaryCard, dashboardSummary } from '../src/dashboard-model.ts';
 import type { Account, Draft, Metric } from '../src/accounts.ts';
 import type { Provider } from '../src/model.ts';
 import { formatLocalDate } from '../src/overview.ts';
@@ -12,6 +12,19 @@ const draft = (metrics: Metric[], extra: Partial<Draft> = {}): Draft =>
   ({ metrics, source: 'desktop_live', queriedAt: 1800000000, queryState: 'success', ...extra } as Draft);
 const quota = (tag: string, extra: Partial<Metric> = {}): Metric =>
   ({ tag, label: '窗口', value: 65, unit: '%', remaining_percent: 65, ...extra });
+
+test('only the dashboard suppresses the metric cap notice, without losing errors or source warnings', () => {
+  const a = account('antigravity');
+  const saved = draft([quota('quota.gemini-5h')], { status: 'METRICS_TRUNCATED' });
+  const summary = (extra: Partial<Draft>) => buildDashboardSummaryCard(a, { ...saved, ...extra }).status ?? '';
+  assert.equal(buildDashboardSummaryCard(a, saved).status, undefined);
+  assert.match(buildDashboardCard(a, saved).status ?? '', /额度汇总优先保留.*部分模型明细已省略/);
+  assert.equal(summary({ queryState: 'loading' }), '正在查询');
+  assert.match(summary({ queryState: 'error', error: 'HTTP_TIMEOUT' }), /查询失败.*超时/);
+  assert.match(summary({ source: 'replay' }), /离线回放/);
+  assert.match(summary({ source: undefined }), /来源未知/);
+  assert.match(summary({ status: 'MODELS_HTTP_TIMEOUT' }), /模型明细未完整获取.*超时/);
+});
 
 test('dashboard preserves every quota and distinguishes repeated labels and pools', () => {
   const metrics = Array.from({ length: 7 }, (_, index) =>
@@ -44,6 +57,45 @@ test('DeepSeek total appears first and the summary limits text rows without losi
   assert.equal(summary.hidden, 2);
   assert.equal(card.details.length, 6);
   assert.equal(summary.columns, false);
+});
+
+test('DeepSeek derives the ring from matching, available components of the primary wallet', () => {
+  const wallet = (total: number, gift: number, cash: number, unit = 'CNY'): Metric[] =>
+    ['granted_balance', 'topped_up_balance', 'total_balance'].map((field, index) => ({
+      tag: `balance.${unit}.${field}`, label: field, unit, value: [gift, cash, total][index],
+    }));
+  const card = (metrics: Metric[]) => buildDashboardCard(account('deepseek'), draft(metrics));
+  const cny = wallet(128.64, 32.16, 96.48);
+  const usd = wallet(20, 20, 0, 'USD');
+  assert.equal(card([...usd, ...cny]).balanceBreakdown?.grantedPercent, 25);
+  assert.equal(card(usd).balanceBreakdown?.grantedPercent, 100);
+  assert.equal(card(wallet(5, 0, 5)).balanceBreakdown?.grantedPercent, 0);
+  assert.equal(card(wallet(0, 0, 0)).balanceBreakdown?.grantedPercent, undefined);
+  assert.equal(card(wallet(10, 4, 5)).balanceBreakdown?.grantedPercent, undefined);
+  assert.equal(card(wallet(5, -1, 6)).balanceBreakdown?.grantedPercent, undefined);
+  assert.equal(card([cny[2], cny[0], usd[1]]).balanceBreakdown, undefined);
+  assert.equal(card([cny[2], cny[0], { ...cny[1], status: 'unavailable' }]).balanceBreakdown, undefined);
+  assert.equal(card([cny[2], cny[0], { ...cny[1], unit: 'USD' }]).balanceBreakdown, undefined);
+  assert.equal(buildDashboardCard(account('kimi-api'), draft(cny)).balanceBreakdown, undefined);
+});
+
+test('dashboard clock shows the local date and 24-hour time with the source of that sample', () => {
+  const seconds = new Date(2026, 11, 12, 23, 7, 9).getTime() / 1000;
+  for (const [source, sourceLabel] of [
+    ['desktop_live', '桌面'], ['device', '设备'], ['desktop_snapshot', '设备保存的电脑快照'], ['replay', '离线回放'],
+  ] as const) {
+    for (const queriedAt of [seconds, seconds * 1000]) {
+      const result = buildDashboardCard(account('codex'), draft([], { source, queriedAt }));
+      assert.equal(result.queriedAt, '2026-12-12 23:07:09');
+      assert.equal(result.sourceLabel, sourceLabel);
+    }
+  }
+  const legacy = buildDashboardCard(account('codex'), draft([quota('general.week')], {
+    source: undefined, queriedAt: undefined, updated: '2026-12-01T00:00:00Z',
+  }));
+  assert.equal(legacy.queriedAt, undefined);
+  assert.equal(legacy.sourceLabel, undefined);
+  assert.match(legacy.status!, /来源未知/);
 });
 
 test('Antigravity keeps the same four windows when a legacy Argon bucket is present', () => {

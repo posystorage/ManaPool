@@ -1,0 +1,76 @@
+/* Surface treatments and small details change with the palette. */
+[data-skin="tide"] #app .dashboard-card {
+  background-image:radial-gradient(ellipse 96% 65% at 85% -18%,#2e9cb41b,transparent),
+    linear-gradient(125deg,#2b80aa0d 0%,transparent 51%,#1421384a);
+}
+[data-skin="tide"] #app .dashboard-meter:not(.low)>span { box-shadow:0 0 10px #28cbff40; }
+[data-skin="tide"] #app .dashboard-card::before, [data-skin="orbit"] #app .dashboard-card::before {
+  content:""; position:absolute; width:58%; height:1px; top:0; left:8%;
+  background:linear-gradient(90deg,transparent,var(--service),transparent); opacity:.55;
+}
+[data-skin="tide"] #app .dashboard-quota-family:nth-child(2),
+[data-skin="orbit"] #app .dashboard-quota-family:nth-child(2) { --fill:var(--p3); --fill-end:var(--p1); }
+[data-skin="tide"] #app .art { filter:drop-shadow(0 0 6px #2dc6f688); }
+[data-skin="tide"] #app .studio-navigation>button[aria-pressed="true"]:not(.sidebar-version)::after { box-shadow:0 0 10px var(--primary); }
+[data-skin="glacier"] #app .dashboard-card {
+  --fill-end:#1c55e8; --fill:#4baffd;
+  background-image:linear-gradient(150deg,#f6faff,transparent 50%);
+}
+[data-skin="glacier"] #app .studio-navigation>button[aria-pressed="true"]:not(.sidebar-version) {
+  background:linear-gradient(115deg,#1445cd,#286cfa); color:white; box-shadow:0 5px 11px #1c53e026;
+}
+[data-skin="glacier"] #app .studio-navigation .sidebar-version { box-shadow:none; }
+[data-skin="glacier"] #app .dashboard-quota-family:nth-child(2) { --fill-end:#6258db; --fill:#a397ff; }
+[data-skin="orbit"] #app .workspace { background:radial-gradient(ellipse at 52% 2%, #492763 0%,transparent 43%),radial-gradient(ellipse at 95% 91%, #241c4e, transparent 45%),var(--base); }
+[data-skin="orbit"] #app .dashboard-card {
+  background:linear-gradient(135deg,#ffffff08,transparent 50%),radial-gradient(ellipse 100% 73% at 110% -20%,#9452cf3b,transparent),#211b37d9;
+  --fill-end:#9575ff; --fill:#f2a3ff; --rim:#423654;
+}
+[data-skin="orbit"] #app .service-icon { border-radius:50%; }
+[data-skin="orbit"] #app .dashboard-meter:not(.low)>span { box-shadow:0 0 11px #cf99ff38; }
+[data-skin="orbit"] #app .dashboard-meter { height:5px; }
+:is([data-skin="radar"],[data-skin="dawn"]) #app .dashboard-meter {
+  mask-image:repeating-linear-gradient(to right, #000 0 8px,transparent 8px 10px);
+}
+[data-skin="dawn"] #app .dashboard-meter { --fill-end:#cf411f; --fill:#ff9d46; }
+[data-skin="dawn"] #app .dashboard-meter.low>span { background:#be1b43; }
+[data-skin="dawn"] #app .dashboard-metric:has(.low) .dashboard-metric-value { color:#be1b43; }
+[data-skin="dawn"] #app .dashboard-card { border-top:2px solid var(--service); }
+[data-skin="dawn"] #app .dashboard-card-footer { border-top-style:dashed; }
+[data-skin="dawn"] #app .studio-navigation>button[aria-pressed="true"]:not(.sidebar-version) { box-shadow:inset 3px 0 0 var(--primary); }
+[data-skin="radar"] #app .workspace {
+  background-image:radial-gradient(ellipse 70% 350px at 48% -98px,var(--ambience), transparent 90%),radial-gradient(#d5ff9020 .75px,transparent .8px);
+  background-size:100% 100%,16px 16px;
+}
+[data-skin="radar"] #app .studio-pagehead::before { display:none; }
+[data-skin="radar"] #app .dashboard-card { --fill-end:var(--primary); }
+[data-skin="radar"] #app .dashboard-card::after, [data-skin="radar"] #app .dashboard-card::before {
+  content:""; position:absolute; border:solid #b0d481; height:8px; width:8px; opacity:.85;
+}
+[data-skin="radar"] #app .dashboard-card::before { border-width:2px 0 0 2px; left:0; top:0; }
+[data-skin="radar"] #app .dashboard-card::after { border-width:0 2px 2px 0; right:0; bottom:0; }
+[data-skin="radar"] #app .dashboard-metric-value { font-weight:500; }
+[data-skin="radar"] #app .dashboard-card-footer { border-top-style:dashed; }
+[data-skin="radar"] #app .studio-navigation>button[aria-pressed="true"]:not(.sidebar-version) { background:var(--primary);color:var(--on-primary); }
+[data-skin="radar"] #app .service-icon { background:transparent; border:1px solid #b2de5d6b; }
+[data-skin="mint"] #app .dashboard-card { --fill-end:var(--primary); --fill:var(--bright); }
+[data-skin="mint"] #app .service-icon { border-radius:50%; }
+[data-skin="mint"] #app .studio-navigation>button[aria-pressed="true"]:not(.sidebar-version) { background:#cdeee3; }
+[data-skin="mint"] #app .dashboard-card { box-shadow:0 8px 15px #10332708; }
+[data-skin="mint"] #app .art { opacity:.83; }
+.trace { opacity:0; }
+/* A single introduction, then no idle animation. Only the hero animates. */
+@media (prefers-reduced-motion:no-preference) {
+  #app .art svg { animation:arrive .65s ease-out; }
+  #app .art .sweep { animation:sweep 3.2s ease-in-out; transform-origin:0 0; }
+  #app .art .trace { stroke-dasharray:9 100; animation:trace 2.5s ease-in-out; }
+  #app .art .route { stroke-dasharray:100; animation:route 1.9s ease-in-out; }
+  [data-skin="dawn"] #app .art g { animation:rise 1.2s ease-out; }
+  [data-skin="orbit"] #app .art svg { animation:tilt 1.8s ease-out; }
+}
+@keyframes arrive { from { opacity:0; transform:translateY(5px); } }
+@keyframes rise { from { transform:translateY(42px); opacity:.25; } }
+@keyframes tilt { from { transform:rotate(9deg) scale(.9); opacity:.4; } }
+@keyframes sweep { from { transform:rotate(-360deg); } }
+@keyframes trace { 0% { stroke-dashoffset:9; } 20%,80% { opacity:1; } 100% { stroke-dashoffset:-100; } }
+@keyframes route { from { stroke-dashoffset:100; } }

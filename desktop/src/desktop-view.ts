@@ -2,6 +2,9 @@ import { appVersion } from "./app-version";
 import { glmPlanServices } from "./account-service";
 import { renderDeviceWorkspace } from "./device-workspace";
 
+import { icon, terminal } from "./skins/icons";
+import { skins } from "./skins/themes";
+
 function navigation() {
   return `<nav class="studio-navigation" aria-label="工作区">
     <button data-page="dashboard"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="3" y="14" width="8" height="7" rx="1"/><rect x="14" y="11" width="7" height="10" rx="2"/></svg>总览</button>
@@ -9,6 +12,10 @@ function navigation() {
     <button data-page="templates"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18m-11 0v10"/></svg>卡片模板</button>
     <button data-page="devices"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="3"/><path d="M7 5h10v10H7zm4 14h2"/></svg>设备管理</button>
     <button data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h6m5 0h7M3 12h11m5 0h2M3 18h3m5 0h10"/><circle cx="11.5" cy="6" r="2.5"/><circle cx="16.5" cy="12" r="2.5"/><circle cx="8.5" cy="18" r="2.5"/></svg>设置与诊断</button>
+    <button id="board" type="button" data-connected="false" title="打开设备管理 · 设备连接与配网" aria-label="未连接设备">
+      ${terminal}<span class="board-id">ManaPool S3</span>
+      <span class="board-link"><i class="led"></i><span id="board-status">未连接设备</span></span>
+    </button>
     <button type="button" class="sidebar-version" data-page="about" aria-label="关于 ManaPool，版本 ${appVersion}" title="关于 ManaPool">v${appVersion}</button>
   </nav>`;
 }
@@ -274,16 +281,30 @@ function logsPage() {
 export function renderDesktopView(root: HTMLElement) {
   root.classList.add("studio-shell");
   root.innerHTML = `
-    <header><div class="brand"><b>ManaPool</b></div><nav class="studio-breadcrumb" aria-label="当前位置"><button id="nav-back" type="button" aria-label="返回上一页" title="返回上一页" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5m0 0 6-6m-6 6 6 6"/></svg></button><span>ManaPool</span><span aria-hidden="true">/</span><ol id="nav-location"><li><span aria-current="page">总览</span></li></ol></nav><button type="button" class="aside-note" title="选择设备与连接方式">未连接设备</button></header>
+    <header data-tauri-drag-region="deep">
+      <div class="brand">${icon("logo")}<b>ManaPool</b></div>
+      <nav class="studio-breadcrumb" aria-label="当前位置">
+        <button id="nav-back" type="button" aria-label="返回上一页" title="返回上一页" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5m0 0 6-6m-6 6 6 6"/></svg></button>
+        <span>工作区</span><span class="slash" aria-hidden="true">/</span>
+        <ol id="nav-location"><li><span aria-current="page">总览</span></li></ol>
+      </nav>
+      <div class="quick">
+        <button id="appearance" type="button" title="进入外观设置" aria-label="界面皮肤设置">${icon("color")}<span></span></button>
+        <div class="swatches" role="group" aria-label="快速切换皮肤">
+          ${skins.map(s => `<button type="button" data-choice="${s.id}" data-skin="${s.id}" title="${s.name} · ${s.en}" aria-label="切换到${s.name}"></button>`).join("")}
+        </div>
+      </div>
+    </header>
     <main>
       <aside>${navigation()}</aside>
       <section class="workspace">
         <section data-page-view="dashboard">
           <div class="studio-pagehead studio-between">
-            <h1>额度总览</h1>
+            <div class="art" aria-hidden="true"></div>
+            <div class="view-title"><h1>额度总览</h1><p id="dashboard-meta"></p></div>
             <div class="studio-page-actions">
-              <button id="dashboard-refresh">刷新全部额度</button>
-              <button id="dashboard-add" class="primary" hidden>添加账号</button>
+              <button id="dashboard-refresh">${icon("refresh")}<span>刷新全部额度</span></button>
+              <button id="dashboard-add" class="primary" hidden>${icon("add")}<span>添加账号</span></button>
             </div>
           </div>
           <section id="dashboard-onboarding" aria-labelledby="dashboard-empty-title" hidden>

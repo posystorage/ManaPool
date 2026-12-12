@@ -1,5 +1,6 @@
 # All local work, fixtures with real data and generated release assets
 /workspace/
+/Flash-ManaPool-initialize.cmd
 
 # Build products accidentally generated alongside source
 node_modules/

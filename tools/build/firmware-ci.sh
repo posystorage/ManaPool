@@ -28,7 +28,6 @@ case "${1:-}" in
     python firmware/tools/package_baseline.py --build "$build" --version "$version" \
       --public-key "$key_file" --signing-key "$2" --output workspace/build/package
     cp workspace/build/package/ota/app.bin workspace/release/app.bin
-    python tools/release/initialization_hex.py workspace/build/package/first-initialization workspace/release/ManaPool-initialization.hex
     python - <<'PY'
 import json
 import os
@@ -55,7 +54,8 @@ changelog = Path('docs/releases') / f"v{plan['firmware_version']}.md"
 if changelog.is_file():
     notes.append(changelog.read_text(encoding='utf-8').strip())
 notes.extend([
-    "首次初始化使用 Intel HEX，包含 bootloader、分区表、初始 OTA 数据、应用和资源。初始化需整片擦除。",
+    "Windows x64 首次烧录请下载 `ManaPool-initialization-windows-x64.zip`，完整解压后进入 USB BOOT，双击 `Flash-ManaPool.cmd`。核对设备后输入 Y 确认。**整片擦除会清空设备，旧设备请先取回续期凭据。**",
+    "一键包已含离线工具和合并固件，无需另装 Python 或下载 HEX。手动烧录可单独下载相同的 `ManaPool-initialization.hex`。",
     "装配 0 Ω 的 R21 后，GPIO41 可在开机时复位深度休眠的 CST836U。升级前请核对 R21。",
     "常规升级使用 app.bin，由上位机与设备校验签名。",
     "<details><summary>Native dependency notices</summary>",
@@ -67,5 +67,10 @@ Path('workspace/release/release-notes.md').write_text('\n\n'.join(notes) + '\n')
 
 PY
     ;;
-  *) echo "Usage: bash tools/build/firmware-ci.sh build | package PRIVATE_KEY_FILE" >&2; exit 2 ;;
+  flash)
+    # This step runs after the signing key has been removed.
+    python tools/release/windows_flash.py workspace/build/package/first-initialization \
+      --public-key "$key_file" --output-dir workspace/release
+    ;;
+  *) echo "Usage: bash tools/build/firmware-ci.sh build | package PRIVATE_KEY_FILE | flash" >&2; exit 2 ;;
 esac

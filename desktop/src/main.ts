@@ -9,6 +9,7 @@ import { queryDesktopQuota } from "./quota-service";
 import { mountDeviceWorkspace } from "./device-workspace";
 import { mountDesktopShell } from "./ui";
 import { renderDesktopView } from "./desktop-view";
+import { mountWindowControls } from "./window-controls";
 import { mountSync, validDirectory, type AccountSnapshot } from "./sync";
 import { deviceAccountValue } from "./sync-state";
 import { saveDeviceCards } from "./cards-write";
@@ -64,6 +65,11 @@ import {
   CredentialBackupPoll, canReclaim, confirmDeviceRemoval, confirmLocalRemoval, reclaimUnavailableReason,
   credentialOwnershipError, credentialStatus, mayHaveDeviceRefresh, type ConfirmRemoval, type CredentialStatus,
 } from "./credential-ownership";
+import { loadAppearance, mountAppearance } from "./skins/appearance";
+import "./skins/palette.css";
+import "./skins/shell.css";
+import "./skins/surfaces.css";
+import "./skins/chooser.css";
 
 let devices: Device[] = [],
   path = "",
@@ -198,7 +204,10 @@ function persistAccounts() {
 }
 let queryRuntime = false;
 const root = document.querySelector<HTMLDivElement>("#app")!;
+const appearance = loadAppearance();
+document.documentElement.dataset.skin = appearance.skin;
 renderDesktopView(root);
+mountWindowControls(error => message(error, true));
 const $ = <T extends HTMLElement = HTMLElement>(s: string) =>
   root.querySelector<T>(s)!;
 function updateProfileState(feedback = "", error = false) {
@@ -1304,6 +1313,12 @@ $("#size").addEventListener("change", () => emitAppEvent("aqm-config"));
 mountDeviceWorkspace(root);
 const shell = mountDesktopShell(root, {
   drafts: () => drafts,
+  refreshAccount: desktop ? id => exclusiveQuery(async () => {
+    if (busy || firmwareUpdateActive() || document.querySelector("dialog[open]")) {
+      throw Error("请等待当前操作完成后再刷新额度");
+    }
+    await queryAccountSnapshot(id);
+  }) : undefined,
   refreshAll: desktop ? () => exclusiveQuery(async () => {
     let successes = 0;
     const ids = accounts.map(a => a.id);
@@ -1441,6 +1456,7 @@ mountSettingsPage({
     for (const a of accounts) if (!id || a.id === id) autoRefresh.defer(a.id);
   },
 });
+mountAppearance(root, appearance);
 if (desktop) void invoke<boolean>("desktop_auto_refresh_allowed").then(allowed => { autoRefreshAllowed = allowed; }).catch(() => {});
 if (desktop) setInterval(() => {
   if (!autoRefreshAllowed || !libraryReady || busy || firmwareUpdateActive() || document.querySelector("dialog[open]")) return;

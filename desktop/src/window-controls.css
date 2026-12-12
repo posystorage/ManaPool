@@ -1,0 +1,44 @@
+:root { --caption-width: 46px; }
+#app > header[data-tauri-drag-region] { user-select: none; }
+body:has(#window-controls) #app > header { padding-right: calc(3 * var(--caption-width)); }
+#window-controls {
+  position: fixed;
+  inset: 0 0 auto auto;
+  height: calc(var(--top) - 1px);
+  z-index: 10;
+  display: flex;
+  align-items: stretch;
+  user-select: none;
+}
+#window-controls::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 30%;
+  height: 40%;
+  border-left: 1px solid var(--line);
+  pointer-events: none;
+}
+#window-controls button {
+  display: grid;
+  place-items: center;
+  width: var(--caption-width);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  cursor: default;
+  outline-offset: -3px;
+}
+#window-controls svg { width: 12px; height: 12px; stroke: currentColor; stroke-width: 1; fill: none; }
+#window-controls button:hover { background: var(--weak); }
+#window-controls button:active { background: var(--tint); }
+#window-controls #window-close:hover { background: #c42b1c; color: white; }
+#window-controls #window-close:active { background: #a62319; }
+@media (max-width: 1100px) {
+  :root { --caption-width: 40px; }
+}
+@media (max-width: 925px) {
+  body:has(#window-controls) #app .swatches { display: none; }
+}

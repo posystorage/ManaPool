@@ -38,6 +38,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build\firmware.ps1
 
 LCD 为 400×300 单色面板。从固件 0.15.13 起，关机时 CST836U 进入深度休眠。板上需要装配 0 Ω 的 R21，将 GPIO41 同时接到 LCD 和触控复位脚，以便在开机或关机失败恢复时唤醒触控。未装 R21 的板请先核对硬件，再升级。SD 卡状态由最近一次探测或弹出结果决定。采样后的 VBUS 电压通过软件控制 USB PHY 的 BVALID。
 
-复位期间按住 RIGHT 可进入面板诊断。保持 RIGHT 释放并按住 LEFT 可进入 ROM 下载模式。首次初始化需要核对 Flash 型号及初始化清单，整片擦除会清除设备配置。
+复位期间按住 RIGHT 可进入面板诊断。保持 RIGHT 释放并按住 LEFT 可进入 ROM 下载模式。首次初始化前需要核对板型和 Flash 容量。Windows 用户可直接下载[一键烧录包](../README.md#五初始化与上手指南)，整片擦除会清除设备配置。
 
 中文显示字库基于 OFL 授权，详见[字库许可](components/ui/fonts/OFL.txt)与[重新生成说明](components/ui/fonts/README.md)。

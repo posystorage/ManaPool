@@ -1,0 +1,145 @@
+#include <assert.h>
+#include <stdio.h>
+#include "battery_estimate.h"
+
+enum
+{
+    ESP_OK = 0
+};
+typedef struct
+{
+    int64_t sampled_us;
+    int input_mv, error;
+    bool valid, calibrated;
+} board_voltage_t;
+typedef struct
+{
+    int battery_mv, battery_percent;
+    bool battery_estimated;
+} aqm_snapshot_t;
+static aqm_snapshot_t s_data;
+static board_voltage_t sample;
+static bool fake_external, fake_querying;
+static unsigned source_reads;
+
+static board_voltage_t board_battery_voltage(void)
+{
+    return sample;
+}
+static bool board_vbus_present(void)
+{
+    source_reads++;
+    return fake_external;
+}
+static bool query_service_busy(void)
+{
+    return fake_querying;
+}
+
+/* INSERT_REFRESH */
+/* INSERT_DISPLAY */
+
+static void check_curve(void)
+{
+    const int reference[] = {3200, 3687, 3741, 3775, 3793, 3821, 3884, 3945, 4008, 4086, 4200};
+    for (int i = 0; i <= 10; ++i)
+    {
+        aqm_snapshot_t preview = {.battery_mv = reference[i]};
+        int percent = estimate_battery(&preview);
+        assert(percent == 10 * i);
+    }
+    int previous = 0;
+    for (int mv = 2800; mv <= 4500; ++mv)
+    {
+        int percent = battery_percent_from_mv(mv, -1);
+        assert(percent >= previous && percent <= 100);
+        assert((percent == 0) == (mv <= 3200));
+        assert((percent == 100) == (mv >= 4200));
+        previous = percent;
+    }
+    int unknown = battery_percent_from_mv(-1, -1);
+    int excessive = battery_percent_from_mv(4501, -1);
+    int recovery = battery_percent_from_mv(3300, -1);
+    int midpoint = battery_percent_from_mv(3784, -1);
+    assert(unknown == -1 && excessive == -1 && recovery == 2 && midpoint == 35);
+    int stable = battery_percent_from_mv(3825, 50);
+    int higher = battery_percent_from_mv(3826, 50);
+    int lower = battery_percent_from_mv(3818, 50);
+    assert(stable == 50 && higher == 51 && lower == 49);
+}
+
+static int update(int mv, int seconds)
+{
+    sample.input_mv = mv;
+    sample.sampled_us += seconds * 1000000;
+    bool changed = refresh_battery();
+    int percent = estimate_battery(&s_data);
+    assert(s_data.battery_mv == mv && s_data.battery_percent == percent);
+    assert(changed);
+    return percent;
+}
+
+static void check_samples(void)
+{
+    s_data = (aqm_snapshot_t){.battery_mv = -1};
+    bool changed = refresh_battery();
+    assert(!changed && !s_data.battery_estimated);
+    sample = (board_voltage_t){.valid = true, .calibrated = true};
+    int percent = update(3821, 1);
+    assert(percent == 50 && source_reads == 1);
+    changed = refresh_battery();
+    assert(!changed && source_reads == 1);
+    percent = update(3884, 1);
+    assert(percent == 53);
+    changed = refresh_battery();
+    assert(!changed && source_reads == 2);
+    percent = update(3884, 1);
+    assert(percent == 54 && source_reads == 3);
+    sample.error = 1;
+    sample.sampled_us += 1000000;
+    changed = refresh_battery();
+    assert(!changed && source_reads == 3);
+    sample.error = ESP_OK;
+    sample.calibrated = false;
+    changed = refresh_battery();
+    assert(!changed && source_reads == 3);
+    sample.calibrated = true;
+    fake_external = true;
+    percent = update(4086, 1);
+    assert(percent == 90);
+    fake_external = false;
+    percent = update(3884, 1);
+    assert(percent == 60);
+    fake_querying = true;
+    percent = update(3741, 1);
+    assert(percent == 60);
+    percent = update(3741, 1);
+    assert(percent < 60 && percent > 20);
+    fake_querying = false;
+    percent = update(3884, 1);
+    assert(percent == 60);
+    percent = update(3821, 30);
+    assert(percent == 55);
+    fake_querying = true;
+    percent = update(3200, 1);
+    assert(percent == 0);
+    percent = update(3300, 1);
+    assert(percent == 2);
+    percent = update(4200, 1);
+    assert(percent == 100);
+    percent = update(4600, 1);
+    assert(percent == -1);
+    percent = update(3821, 1);
+    assert(percent == 50);
+    sample.sampled_us += 1000000;
+    changed = refresh_battery();
+    assert(!changed);
+}
+
+int main(void)
+{
+    check_curve();
+    check_samples();
+    puts("PASS: battery curve, raw mV, sample deduplication, hysteresis, supply changes, query dips and low readings");
+    return 0;
+}

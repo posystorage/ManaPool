@@ -18,6 +18,8 @@ static touch_snapshot_t s_input[TOUCH_INPUT_CAPACITY];
 static unsigned s_input_head, s_input_count;
 static bool s_input_overrun;
 static bool s_recover,s_started,s_pause;
+static bool s_idle, s_mode_changed, s_d0_uncertain;
+static touch_power_stats_t s_power;
 static bus_device_t s_device;
 static SemaphoreHandle_t s_irq,s_pause_ack;
 touch_snapshot_t touch_snapshot(void)
@@ -91,8 +93,16 @@ static bool pause_requested(void)
 }
 void touch_request_recovery(void)
 {
-    portENTER_CRITICAL(&s_lock);s_recover=true;portEXIT_CRITICAL(&s_lock);
-    if(s_irq)xSemaphoreGive(s_irq);
+    /* Physical keys can always reach the existing recovery action. */
+    portENTER_CRITICAL(&s_lock);
+    s_recover = true;
+    s_power.disabled = true;
+    portEXIT_CRITICAL(&s_lock);
+    if (s_irq)
+    {
+        BaseType_t notified = xSemaphoreGive(s_irq);
+        (void)notified;
+    }
 }
 static void IRAM_ATTR touch_isr(void *arg)
 {
@@ -166,6 +176,87 @@ static esp_err_t panel_init(void)
     }
     return ESP_OK;
 }
+touch_power_stats_t touch_power_stats(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    touch_power_stats_t stats = s_power;
+    portEXIT_CRITICAL(&s_lock);
+    return stats;
+}
+
+void touch_set_idle(bool idle)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool changed = s_idle != idle;
+    s_idle = idle;
+    s_mode_changed = s_mode_changed || changed;
+    portEXIT_CRITICAL(&s_lock);
+    if (changed && s_irq)
+    {
+        BaseType_t notified = xSemaphoreGive(s_irq);
+        (void)notified;
+    }
+}
+
+static void read_identity(void)
+{
+    uint8_t reg = 0xA6;
+    uint8_t bytes[6];
+    esp_err_t result = i2c_bus_transfer(s_device, &reg, 1, bytes, sizeof(bytes), 20);
+    portENTER_CRITICAL(&s_lock);
+    s_power.identity_valid = result == ESP_OK;
+    if (result != ESP_OK)
+    {
+        s_power.disabled = true;
+    }
+    if (result == ESP_OK)
+    {
+        s_power.firmware = bytes[0] | ((uint16_t)bytes[1] << 8);
+        s_power.module = bytes[2];
+        s_power.project = bytes[3];
+        s_power.chip = bytes[4] | ((uint16_t)bytes[5] << 8);
+        if (s_power.chip == 0 || s_power.chip == UINT16_MAX)
+        {
+            s_power.identity_valid = false;
+            s_power.disabled = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
+/* Only the touch worker owns D0. ACK is a bus result, not proof of 50 Hz. */
+static bool set_gesture(bool enter)
+{
+    const uint8_t command[2] = {0xD0, enter ? 0x01 : 0x00};
+    esp_err_t result = i2c_bus_transfer(s_device, command, sizeof(command), NULL, 0, 20);
+    portENTER_CRITICAL(&s_lock);
+    s_d0_uncertain = enter || result != ESP_OK;
+    s_power.gesture_ack = enter && result == ESP_OK;
+    if (result != ESP_OK)
+    {
+        s_power.disabled = true;
+        s_power.failures++;
+    }
+    else if (enter)
+    {
+        s_power.entered++;
+    }
+    else
+    {
+        s_power.exits++;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return result == ESP_OK;
+}
+
+static void fail_first_report(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_power.disabled = true;
+    s_power.failures++;
+    portEXIT_CRITICAL(&s_lock);
+}
+
 static void task(void *arg)
 {
     (void)arg;
@@ -174,13 +265,25 @@ static void task(void *arg)
     bool block = true;
     bool sample_now = true;
     bool contact_down = false;
-    for(;;) {
+    bool gesture = false;
+    bool retry_point = false;
+    uint32_t serviced = 0;
+    for (;;)
+    {
         bool paused = pause_requested();
         if (paused)
         {
+            if (s_d0_uncertain)
+            {
+                bool exited = set_gesture(false);
+                (void)exited;
+                gesture = false;
+            }
             state.paused=true;state.pressed=false;state.cancelled=true;state.initializing=false;publish(state);
             contact_down = false;
-            i2c_bus_touch_serviced(i2c_bus_touch_irq_sequence(),false,false);
+            retry_point = false;
+            uint32_t paused_sequence = i2c_bus_touch_irq_sequence();
+            i2c_bus_touch_serviced(paused_sequence, false, false);
             while (paused)
             {
                 xSemaphoreGive(s_pause_ack);
@@ -193,7 +296,14 @@ static void task(void *arg)
         portENTER_CRITICAL(&s_lock);bool retry=s_recover;s_recover=false;portEXIT_CRITICAL(&s_lock);
         if (retry)
         {
+            if (s_d0_uncertain)
+            {
+                bool exited = set_gesture(false);
+                (void)exited;
+                gesture = false;
+            }
             attempts = 0;
+            retry_point = false;
             state.online = false;
         }
         if(!state.online) {
@@ -229,6 +339,7 @@ static void task(void *arg)
                 continue;
             }
             attempts = 0;
+            read_identity();
             publish(state);
             sample_now = true;
             int64_t init_end_us = esp_timer_get_time();
@@ -241,21 +352,92 @@ static void task(void *arg)
              * A stable idle panel waits for its next report interrupt. */
             TickType_t wait_ticks = (contact_down || failures != 0) ?
                 pdMS_TO_TICKS(25) : portMAX_DELAY;
-            BaseType_t wake = xSemaphoreTake(s_irq, wait_ticks);
+            portENTER_CRITICAL(&s_lock);
+            bool mode_pending = s_mode_changed && !contact_down && failures == 0 && !block;
+            portEXIT_CRITICAL(&s_lock);
+            BaseType_t wake = xSemaphoreTake(s_irq, mode_pending ? 0 : wait_ticks);
             (void)wake;
+            uint32_t pending = i2c_bus_touch_irq_sequence();
             portENTER_CRITICAL(&s_lock);
             bool control_requested = s_pause || s_recover;
+            bool change = s_mode_changed && !control_requested && pending == serviced &&
+                          !contact_down && failures == 0 && !block;
+            bool enter = s_idle && s_power.identity_valid && !s_power.disabled;
+            if (change)
+            {
+                s_mode_changed = false;
+            }
             portEXIT_CRITICAL(&s_lock);
             if (control_requested)
             {
                 continue;
             }
+            if (gesture && !change && pending == serviced)
+            {
+                continue;
+            }
+            if (change)
+            {
+                if (enter && !gesture)
+                {
+                    bool idle = board_online_standby();
+                    int level = gpio_get_level(BOARD_TOUCH_INT_GPIO);
+                    if (idle && level != 0)
+                    {
+                        gesture = set_gesture(true);
+                        if (!gesture)
+                        {
+                            /* A failed transaction can still have reached the panel. */
+                            bool restored = set_gesture(false);
+                            if (!restored)
+                            {
+                                state.online = false;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                else if (!enter && gesture)
+                {
+                    bool exited = set_gesture(false);
+                    gesture = false;
+                    if (!exited)
+                    {
+                        state.online = false;
+                    }
+                    continue;
+                }
+                else
+                {
+                    continue;
+                }
+            }
         }
         sample_now = false;
         uint32_t sequence=i2c_bus_touch_irq_sequence();
+        serviced = sequence;
         uint8_t reg=2,bytes[5];
         esp_err_t ret=i2c_bus_transfer(s_device,&reg,1,bytes,5,20);
-        if(ret!=ESP_OK) {
+        /* Preserve a possible first report before the exit command. */
+        bool first = gesture || retry_point;
+        bool retrying = retry_point;
+        retry_point = false;
+        if (gesture)
+        {
+            bool exited = set_gesture(false);
+            gesture = false;
+            if (!exited)
+            {
+                state.online = false;
+                ret = ESP_ERR_INVALID_RESPONSE;
+            }
+        }
+        if (ret != ESP_OK)
+        {
+            if (first && state.online)
+            {
+                fail_first_report();
+            }
             const char *error = esp_err_to_name(ret);
             ESP_LOGW(TAG, "read reg=0x02 failed: %s consecutive=%u irq=%lu",
                      error, failures + 1, (unsigned long)sequence);
@@ -286,6 +468,20 @@ static void task(void *arg)
 #endif
             &point);
         bool contact = result == CST_PRESSED || result == CST_MULTIPLE;
+        if (first && result == CST_INVALID)
+        {
+            fail_first_report();
+        }
+        if (first && !retrying && result == CST_RELEASED)
+        {
+            /* A gesture IRQ can precede the first XY report. Do not invent
+             * a press for an empty packet or a replayed key wake. */
+            i2c_bus_touch_serviced(sequence, false, false);
+            vTaskDelay(pdMS_TO_TICKS(15));
+            retry_point = true;
+            sample_now = true;
+            continue;
+        }
         if (contact || (result == CST_RELEASED && contact_down))
         {
             board_note_activity();
@@ -303,6 +499,12 @@ static void task(void *arg)
         if(result==CST_INVALID)state.errors++;
         state.cancelled=block;state.raw_x=point.raw_x;state.raw_y=point.raw_y;
         state.pressed=result==CST_PRESSED&&!block;
+        if (first && state.pressed)
+        {
+            portENTER_CRITICAL(&s_lock);
+            s_power.first_points++;
+            portEXIT_CRITICAL(&s_lock);
+        }
         if(state.pressed){state.x=point.x;state.y=point.y;}
         i2c_bus_touch_serviced(sequence, contact, false);
         publish(state);
@@ -392,7 +594,7 @@ esp_err_t touch_enter_deep_sleep(void)
     touch_snapshot_t state = touch_snapshot();
     const uint8_t command[] = {0xA5, 0x03};
     esp_err_t result = i2c_bus_transfer(s_device, command, sizeof(command), NULL, 0, 20);
-    if (result == ESP_ERR_INVALID_RESPONSE && !state.online)
+    if (result == ESP_ERR_INVALID_RESPONSE && !state.online && !s_d0_uncertain)
     {
         ESP_LOGW(TAG, "deep sleep A5 03: offline touch did not ACK; continuing power-off");
         return ESP_OK;

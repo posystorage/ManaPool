@@ -1,8 +1,10 @@
 #include <assert.h>
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "board_policy.h"
 typedef int esp_err_t;
 typedef struct
 {
@@ -25,6 +27,11 @@ typedef struct
 #define ESP_LOGW(tag, format, result) ((void)(tag), (void)(result))
 #define CONFIG_BOARD_VBUS_ABSENT_MV 800
 #define CONFIG_BOARD_VBUS_ON_MV 4750
+#define CONFIG_BOARD_VBUS_OFF_MV 4350
+#define CONFIG_BOARD_VBUS_DIVIDER_NUM 2
+#define CONFIG_BOARD_VBUS_DIVIDER_DEN 1
+#define CONFIG_BOARD_VBUS_GAIN_PPM 1000000
+#define CONFIG_BOARD_VBUS_OFFSET_MV 0
 #define BOARD_BAT_EN_GPIO 3
 #define BOARD_AMP_EN_GPIO 45
 #define CONFIG_BOARD_BATTERY_DIVIDER_NUM 2
@@ -39,12 +46,18 @@ enum
 #define portENTER_CRITICAL(lock) ((void)0)
 #define portEXIT_CRITICAL(lock) ((void)0)
 static board_voltage_t s_battery, s_vbus;
-static board_voltage_t next_battery;
-static int s_battery_adc;
+static board_voltage_t next_battery, next_vbus;
+static int s_battery_adc, s_vbus_adc;
 static unsigned battery_notifications;
 static void (*s_battery_callback)(void);
+static void (*s_vbus_callback)(void);
 static board_voltage_t sample(int *adc, int num, int den, int gain, int offset)
 {
+    if (adc == &s_vbus_adc)
+    {
+        assert(num == 2 && den == 1 && gain == 1000000 && offset == 0);
+        return next_vbus;
+    }
     assert(adc == &s_battery_adc && num == 2 && den == 1 && gain == 1000000 && offset == 0);
     return next_battery;
 }
@@ -127,6 +140,44 @@ static int64_t esp_timer_get_time(void)
 {
     return fake_now;
 }
+
+typedef int BaseType_t;
+typedef uint32_t TickType_t;
+#define pdMS_TO_TICKS(ms) (ms)
+#define pdTRUE 1
+static int s_voltage_task = 1;
+static unsigned pending_samples;
+static bool stalled;
+static jmp_buf adc_blocked;
+static TickType_t next_wait;
+static BaseType_t xTaskNotifyGive(int task)
+{
+    assert(task == s_voltage_task);
+    pending_samples++;
+    return pdTRUE;
+}
+static uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t wait)
+{
+    assert(clear == pdTRUE);
+    if (pending_samples)
+    {
+        unsigned notifications = pending_samples;
+        pending_samples = 0;
+        return notifications;
+    }
+    next_wait = wait;
+    longjmp(adc_blocked, 1);
+}
+static void vTaskDelay(TickType_t delay)
+{
+    fake_now += delay * 1000;
+    if (!stalled && pending_samples)
+    {
+        pending_samples = 0;
+        s_vbus = next_vbus;
+        s_vbus.sampled_us = fake_now;
+    }
+}
 static esp_err_t gpio_set_level(int pin, int level)
 {
     if (pin == BOARD_BAT_EN_GPIO)
@@ -202,6 +253,10 @@ static esp_err_t esp_pm_lock_release(esp_pm_lock_handle_t lock)
     guard_depth--;
     return ESP_OK;
 }
+static bool power_control_busy(void)
+{
+    return guard_depth > 0;
+}
 static bool ota_service_busy(void)
 {
     return updating_firmware;
@@ -251,20 +306,28 @@ static void test_cpu_policy(void)
     assert(pm_config_calls == 4 && last_pm_config.light_sleep_enable && wake_config_calls == 1);
 
     updating_firmware = true;
-    update_cpu_policy();
-    assert(pm_config_calls == 5 && last_pm_config.max_freq_mhz == 160 && !last_pm_config.light_sleep_enable);
-    updating_firmware = false;
     querying_account = true;
     update_cpu_policy();
-    assert(pm_config_calls == 5 && last_pm_config.max_freq_mhz == 160);
+    assert(pm_config_calls == 5 && last_pm_config.min_freq_mhz == 160 &&
+           last_pm_config.max_freq_mhz == 160 && !last_pm_config.light_sleep_enable);
+    updating_firmware = false;
+    update_cpu_policy();
+    assert(pm_config_calls == 6 && last_pm_config.min_freq_mhz == 40 &&
+           last_pm_config.max_freq_mhz == 160 && last_pm_config.light_sleep_enable);
+    update_cpu_policy();
+    assert(pm_config_calls == 6);
     querying_account = false;
     update_cpu_policy();
-    assert(pm_config_calls == 6 && last_pm_config.max_freq_mhz == 80 && last_pm_config.light_sleep_enable);
+    assert(pm_config_calls == 7 && last_pm_config.min_freq_mhz == 40 &&
+           last_pm_config.max_freq_mhz == 80 && last_pm_config.light_sleep_enable);
     bool standby = board_online_standby();
     assert(standby);
     board_note_activity();
+    querying_account = true;
     update_cpu_policy();
-    assert(pm_config_calls == 7 && last_pm_config.max_freq_mhz == 160 && !last_pm_config.light_sleep_enable);
+    assert(pm_config_calls == 8 && last_pm_config.min_freq_mhz == 160 &&
+           last_pm_config.max_freq_mhz == 160 && !last_pm_config.light_sleep_enable);
+    querying_account = false;
 }
 
 static void test_gpio_light_sleep(void)
@@ -362,12 +425,56 @@ static uint32_t lv_tick_get(void)
 {
     return fake_tick;
 }
+static bool moving_card, spinning_card, scan_available, scan_indicator;
 static bool aqm_ui_home_moving(void)
 {
-    return false;
+    return moving_card;
 }
-static void collect(void)
+static bool aqm_ui_home_animating(void)
 {
+    return spinning_card;
+}
+static bool st7305_idle_available(void)
+{
+    return scan_available;
+}
+static void aqm_ui_set_idle_scan(bool idle)
+{
+    scan_indicator = idle;
+}
+/* INSERT_IDLE_SCAN */
+static void check_idle_scan(bool standby, bool expected)
+{
+    bool requested = ui_lcd_idle_requested(standby);
+    assert(requested == expected && scan_indicator == expected);
+}
+static void test_idle_scan(void)
+{
+    scan_available = true;
+    check_idle_scan(false, false);
+    check_idle_scan(true, true);
+    querying_account = true;
+    check_idle_scan(true, true);
+    spinning_card = true;
+    check_idle_scan(true, false);
+    spinning_card = false;
+    querying_account = false;
+    moving_card = true;
+    check_idle_scan(true, false);
+    moving_card = false;
+    updating_firmware = true;
+    check_idle_scan(true, false);
+    updating_firmware = false;
+    guard_depth++;
+    check_idle_scan(true, false);
+    guard_depth--;
+    check_idle_scan(true, true);
+    scan_available = false;
+    check_idle_scan(true, false);
+}
+static void collect(uint32_t home_timeout_ms)
+{
+    assert(home_timeout_ms == 0);
     s_data.online_standby = board_online_standby();
 }
 static void aqm_ui_update(const ui_data_t *data)
@@ -400,6 +507,95 @@ static void fresh_vbus(int mv)
 {
     s_vbus = (board_voltage_t){
         .valid = true, .input_mv = mv, .sampled_us = fake_now, .error = ESP_OK};
+}
+
+/* Exercise the real ADC producer until it blocks for the next deadline. */
+static void run_adc(int mv, TickType_t expected_wait)
+{
+    next_vbus = (board_voltage_t){
+        .valid = true, .input_mv = mv, .sampled_us = fake_now, .error = ESP_OK};
+    if (setjmp(adc_blocked) == 0)
+    {
+        voltage_task(NULL);
+    }
+    assert(next_wait == expected_wait);
+}
+
+static void test_cable_and_battery_wakes(void)
+{
+    pending_samples = 0;
+    fake_now = STANDBY_IDLE_US + 1;
+    s_last_activity_us = 0;
+    s_battery_attempt_us = fake_now;
+    s_battery_sampling = false;
+    s_battery_requested = false;
+    run_adc(0, 1000);
+    fake_now += 999000;
+    board_voltage_t display = board_vbus_voltage();
+    assert(display.valid && display.input_mv == 0);
+    bool present;
+    bool fresh = board_vbus_read_present(&present);
+    assert(!fresh && !present);
+    run_adc(5000, 5);
+    fresh = board_vbus_read_present(&present);
+    assert(fresh && present);
+    board_set_usb_probe_parked(true);
+    run_adc(5000, 50);
+    fake_now += 60001;
+    present = board_vbus_present();
+    display = board_vbus_voltage();
+    assert(!present && !display.valid);
+    board_set_usb_probe_parked(false);
+    assert(pending_samples == 1);
+    run_adc(5000, 5);
+    run_adc(4500, 2);
+    run_adc(800, 2);
+    run_adc(0, 1000);
+    board_note_activity();
+    board_note_activity();
+    assert(pending_samples == 1);
+    s_battery_attempt_us = fake_now;
+    run_adc(0, 1000);
+    fake_now += 751000;
+    run_adc(0, 249);
+    fake_now += STANDBY_IDLE_US;
+    board_set_keys_held(true);
+    assert(pending_samples == 1);
+    board_set_keys_held(false);
+    pending_samples = 0;
+    fake_now += STANDBY_IDLE_US;
+    s_battery_attempt_us = fake_now - BATTERY_STANDBY_PERIOD_US + 250000;
+    run_adc(0, 250);
+
+    /* A LAN OTA starts while the next no-cable check is still far away. */
+    int64_t requested = board_battery_request_sample();
+    assert(pending_samples == 1 && s_battery_requested);
+    run_adc(0, 2);
+    assert(s_battery_sampling && !s_battery_requested && rail);
+    fake_now += BATTERY_SETTLE_US;
+    next_battery = (board_voltage_t){.valid = true, .input_mv = 3800, .sampled_us = fake_now};
+    run_adc(0, 1000);
+    board_voltage_t battery = board_battery_voltage();
+    assert(!rail && battery.valid && battery.sampled_us >= requested);
+    s_battery_paused = true;
+    board_battery_resume();
+    assert(pending_samples == 1 && s_battery_requested && !s_battery_paused);
+
+    /* Never reuse an absent reading across a restart confirmation. */
+    fake_now += 1000;
+    next_vbus.input_mv = 5000;
+    bool absent = board_vbus_absent();
+    assert(!absent);
+    next_vbus.input_mv = 0;
+    fake_now += 990000;
+    absent = board_vbus_absent();
+    assert(absent);
+    stalled = true;
+    fake_now++;
+    int64_t started = fake_now;
+    absent = board_vbus_absent();
+    assert(!absent && fake_now - started == 20000);
+    stalled = false;
 }
 int main(void)
 {
@@ -489,14 +685,16 @@ int main(void)
     bool absent = board_vbus_absent();
     assert(absent);
     interval = voltage_interval_ms_locked(fake_now, false);
-    assert(interval == IDLE_VBUS_PERIOD_MS);
+    assert(interval == 1000);
     interval = voltage_interval_ms_locked(fake_now, true);
     assert(interval == 2);
     fake_now += VBUS_FRESH_US + 1;
     fresh = board_vbus_read_present(&present);
+    stalled = true;
     absent = board_vbus_absent();
     assert(!fresh && !absent);
-    fake_now += IDLE_VBUS_PERIOD_MS * 1000;
+    stalled = false;
+    fake_now += ABSENT_VBUS_PERIOD_MS * 1000;
     standby = board_online_standby();
     assert(standby);
     interval = voltage_interval_ms_locked(fake_now, false);
@@ -536,6 +734,19 @@ int main(void)
     fake_tick = 3000;
     run_ui_period(true);
     assert(update_count == 6 && !delivered_standby);
+    test_idle_scan();
+    fake_now += STANDBY_IDLE_US;
+    spinning_card = true;
+    fake_tick += 499;
+    run_ui_period(false);
+    assert(update_count == 6);
+    fake_tick++;
+    run_ui_period(false);
+    assert(update_count == 7 && delivered_standby);
+    spinning_card = false;
+    fake_tick += 500;
+    run_ui_period(false);
+    assert(update_count == 7);
     board_set_battery_callback(battery_notified);
     s_battery_sampling = true;
     next_battery = (board_voltage_t){.valid = true, .input_mv = 3900, .sampled_us = fake_now};
@@ -555,7 +766,9 @@ int main(void)
     assert(battery.valid && battery.input_mv == 3850 && battery_notifications == 2);
     test_cpu_policy();
     test_gpio_light_sleep();
+    test_cable_and_battery_wakes();
     puts("PASS: 5 s standby boundary, activity reset, held key, divider pulse, "
-         "amplifier arbitration, USB-neutral idle policy, 10ms VBUS freshness, timed UI sampling and DFS boosts");
+         "amplifier arbitration, 1s absent/50ms parked VBUS, 10ms freshness, ADC wakes, "
+         "timed UI sampling and three CPU policies");
     return 0;
 }

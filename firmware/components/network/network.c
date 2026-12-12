@@ -45,7 +45,7 @@ static char s_token[33];
 static QueueHandle_t s_commands;
 static SemaphoreHandle_t s_sleep_ack;
 static SemaphoreHandle_t s_query_power_ack;
-static bool s_query_power_active, s_query_power_done;
+static bool s_query_power_active, s_query_power_done, s_query_waiting;
 static uint32_t s_query_power_generation;
 static esp_err_t s_query_power_result;
 static bool s_initialized, s_wifi_started, s_suspended, s_suspending;
@@ -233,12 +233,52 @@ void network_power_policy_changed(void)
     wake_worker();
 }
 
+bool network_query_wait_begin(void)
+{
+    bool standby = board_online_standby();
+    bool updating = ota_service_busy();
+    board_voltage_t supply = board_vbus_voltage();
+    if (!standby || updating || !supply.valid || supply.error != ESP_OK ||
+        supply.input_mv >= CONFIG_BOARD_VBUS_ABSENT_MV)
+    {
+        return false;
+    }
+    portENTER_CRITICAL(&s_lock);
+    bool allowed = s_query_power_active && s_query_power_done && s_query_power_result == ESP_OK &&
+                   s_state.state == NET_CONNECTED && !s_state.portal_active && !s_state.scan_busy;
+    if (allowed)
+    {
+        s_query_waiting = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (allowed)
+    {
+        /* CMD_WAKE carries no state. The network task always reads the current
+         * request, even after a short response or a newer query has started. */
+        wake_worker();
+    }
+    return allowed;
+}
+
+void network_query_wait_end(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool notify = s_query_waiting;
+    s_query_waiting = false;
+    portEXIT_CRITICAL(&s_lock);
+    if (notify)
+    {
+        wake_worker();
+    }
+}
+
 void network_query_power_release(void)
 {
     if (s_query_power_ack)
     {
         portENTER_CRITICAL(&s_lock);
         s_query_power_active = false;
+        s_query_waiting = false;
         portEXIT_CRITICAL(&s_lock);
         wake_worker();
     }
@@ -257,6 +297,7 @@ esp_err_t network_query_power_acquire(void)
     uint32_t generation = ++s_query_power_generation;
     s_query_power_active = true;
     s_query_power_done = false;
+    s_query_waiting = false;
     portEXIT_CRITICAL(&s_lock);
     wake_worker();
     for (;;)
@@ -784,6 +825,7 @@ static void update_station_power(const network_status_t *status, int64_t now)
     static int64_t retry_at;
     portENTER_CRITICAL(&s_lock);
     bool query_active = s_query_power_active;
+    bool waiting = s_query_waiting;
     bool confirm = query_active && !s_query_power_done;
     uint32_t generation = s_query_power_generation;
     portEXIT_CRITICAL(&s_lock);
@@ -794,7 +836,7 @@ static void update_station_power(const network_status_t *status, int64_t now)
     bool standby = board_online_standby();
     bool updating = ota_service_busy();
     bool idle_station = standby && status->has_ip && !status->portal_active &&
-                        !status->scan_busy && !s_attempting && !updating && !query_active;
+                        !status->scan_busy && !s_attempting && !updating && (!query_active || waiting);
     wifi_ps_type_t wanted = idle_station ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE;
     esp_err_t result = ESP_OK;
     if (s_wifi_started && (!s_power_mode_known || wanted != s_power_mode))
@@ -840,7 +882,10 @@ static TickType_t network_wait_ticks(void)
     bool idle = standby && !status.portal_active && !status.scan_busy &&
                 !s_attempting && !s_pending_save;
     bool updating = ota_service_busy();
-    bool settled = idle && !updating && status.state == NET_CONNECTED && status.has_ip &&
+    portENTER_CRITICAL(&s_lock);
+    bool query_needs_radio = s_query_power_active && !s_query_waiting;
+    portEXIT_CRITICAL(&s_lock);
+    bool settled = idle && !updating && !query_needs_radio && status.state == NET_CONNECTED && status.has_ip &&
                    status.saved && s_wifi_started && s_power_mode_known &&
                    s_power_mode == WIFI_PS_MIN_MODEM && !s_load_pending &&
                    !s_reconnect_at && !s_close_at;

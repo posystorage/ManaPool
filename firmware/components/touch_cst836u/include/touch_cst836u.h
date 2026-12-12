@@ -9,6 +9,15 @@ typedef struct {
     int64_t updated_us;
 } touch_snapshot_t;
 esp_err_t touch_init(void);
+typedef struct
+{
+    bool identity_valid, gesture_ack, disabled;
+    uint16_t firmware, chip;
+    uint8_t module, project;
+    uint32_t entered, exits, first_points, failures;
+} touch_power_stats_t;
+void touch_set_idle(bool idle);
+touch_power_stats_t touch_power_stats(void);
 touch_snapshot_t touch_snapshot(void);
 /* Read one queued pointer state, or the latest snapshot if the queue is empty.
  * A rebuilt page can discard old pointer states without discarding live state. */

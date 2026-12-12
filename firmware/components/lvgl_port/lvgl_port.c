@@ -544,6 +544,7 @@ static void lvgl_task(void *arg)
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
   }
   bool previous_standby = false;
+  bool previous_idle_scan = false;
   power_idle_policy_t power_policy = {0};
   while (true)
   {
@@ -559,23 +560,28 @@ static void lvgl_task(void *arg)
       ui_prepare_input();
     }
     ui_tick(events);
+    bool idle_scan = ui_lcd_idle_requested(standby);
+    bool scan_changed = idle_scan != previous_idle_scan;
+    previous_idle_scan = idle_scan;
     bool animating = aqm_ui_home_animating();
-    bool active = !standby || animating;
     uint32_t delay_ms = 30000;
-    if (active || events != 0)
+    if (!standby || animating || events != 0 || scan_changed)
     {
       delay_ms = lv_timer_handler();
     }
-    draw_pending_frame();
     bool current_standby = board_online_standby();
     if (current_standby != standby)
     {
       standby = current_standby;
       ui_events_post(UI_EVENT_DATA);
     }
-    active = !standby || animating;
     bool background_work = power_control_update_idle(&power_policy, standby);
-    if (active)
+    draw_pending_frame();
+    /* The worker waits for submitted frames, but cannot see an icon still
+     * waiting for a previous frame, a bitmap composite or a submit retry. */
+    bool paint_queued = !s_repaint_requested && !s_bitmap_pending && s_dirty_count == 0;
+    st7305_set_standby(idle_scan && standby && paint_queued);
+    if (!standby)
     {
       if (delay_ms < 5)
       {
@@ -588,7 +594,9 @@ static void lvgl_task(void *arg)
     }
     else
     {
-      delay_ms = background_work ? 500 : 30000;
+      /* A paced frame, including a duplicate, notifies on completion. Touch
+       * also notifies directly. Leave a bounded watchdog for a lost update. */
+      delay_ms = background_work || animating ? 500 : 30000;
       if (s_dirty_count)
       {
         int64_t now = esp_timer_get_time();

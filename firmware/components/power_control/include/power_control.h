@@ -19,6 +19,11 @@ typedef enum
 } power_control_stage_t;
 /* Coordinates the peripheral barriers before entering deep-sleep shutdown. */
 esp_err_t power_control_request_shutdown(void);
+/* Before networking, then on battery changes in the UI task. */
+bool power_control_low_candidate(void);
+void power_control_boot_check(void);
+void power_control_check_battery(void);
+bool power_control_low_warning(void);
 bool power_control_busy(void);
 power_control_stage_t power_control_last_stage(void);
 

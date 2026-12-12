@@ -26,7 +26,7 @@ scheduler = "\n".join(extract(name) for name in (
     "static void execute_query_job(",
     "static TickType_t query_wait_ticks(", "static const char *pending_query_wait(",
     "static bool expire_pending_queries(", "static int select_automatic_query(", "static void worker(",
-    "void query_set_home_priority(", "bool query_schedule_capture(",
+    "void query_set_home_priority(", "void query_set_low_battery(", "bool query_schedule_capture(",
     "cJSON *query_result(", "bool query_card_for_account(", "void query_card(", "void query_activated(",
     "void query_offline_activation_finish(", "void query_auth_replaced("))
 template = (root / "tests/query_scheduler_host.c.in").read_text(encoding="utf-8")

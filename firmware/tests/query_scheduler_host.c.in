@@ -53,7 +53,7 @@ static void priority_exit(int *lock)
 }
 static uint32_t s_jobs;
 static uint32_t s_network_generation;
-static bool s_paused, s_busy, network_ready;
+static bool s_paused, s_busy, network_ready, s_low_battery;
 static unsigned notifications, ui_events;
 static uint64_t monotonic_ms;
 static time_t wall_time;
@@ -645,6 +645,29 @@ int main(void)
     read = query_card_for_account(31, "old-owner", &card, 0);
     assert(!read && card.remaining_percent == 64);
     home_priority_cases();
+    void *cleared = memset(s_slots, 0, sizeof(s_slots));
+    (void)cleared;
+    s_slots[0].enabled = true;
+    queued = query_schedule_capture(0, false, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &job);
+    assert(queued);
+    query_set_low_battery(true);
+    queued = query_schedule_capture(1, true, false, QUERY_TRANSPORT_DIAGNOSTIC_NONE, 0, &job);
+    assert(!queued);
+    step();
+    assert(selected == -1 && !s_paused && s_slots[0].pending);
+    s_paused = true;
+    unsigned previous_notifications = notifications;
+    query_set_low_battery(false);
+    assert(s_paused && notifications == previous_notifications + 1);
+    s_paused = false;
+    step();
+    assert(selected == 0 && !selected_automatic);
+    query_set_low_battery(true);
+    step();
+    assert(selected == -1 && waiting_ticks == portMAX_DELAY);
+    query_set_low_battery(false);
+    step();
+    assert(selected == 0 && selected_automatic);
     puts("PASS: query deadlines, power guards, lock balance, stale cards and failure report invalidation");
     return 0;
 }

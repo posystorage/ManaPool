@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 typedef int esp_err_t;
+typedef unsigned TickType_t;
 #define ESP_OK 0
 #define ESP_ERR_INVALID_STATE 1
 #define ESP_FAIL 2
@@ -45,9 +46,14 @@ static void vTaskDelay(unsigned ticks)
     assert(ticks == 10);
     pauses++;
 }
+static TickType_t service_idle_scan(uint32_t delivered)
+{
+    assert(delivered == (response == ESP_ERR_INVALID_STATE ? 0U : fake_stats.requested));
+    return 125;
+}
 static unsigned ulTaskNotifyTake(int clear, unsigned timeout)
 {
-    assert(clear == pdTRUE && timeout == portMAX_DELAY);
+    assert(clear == pdTRUE && timeout == 125);
     longjmp(stopped, 1);
 }
 static void notify(uint32_t request, bool success)

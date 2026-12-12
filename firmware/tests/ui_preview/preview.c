@@ -363,6 +363,37 @@ static bool label_contains(lv_obj_t *parent, const char *needle)
     return false;
 }
 
+static void exercise_low_battery(void)
+{
+    unsigned previous = requests;
+    int saved_mv = data.battery_mv;
+    int saved_percent = data.battery_percent;
+    bool saved_estimate = data.battery_estimated;
+    data.battery_mv = 3190;
+    data.battery_percent = 0;
+    data.battery_estimated = true;
+    update_fixture();
+    aqm_ui_low_battery();
+    save("power-low-battery");
+    aqm_page_t page = aqm_ui_page();
+    lv_obj_t *screen = lv_screen_active();
+    bool title = label_contains(screen, "电量低");
+    bool guide = label_contains(screen, "即将自动关机，请接入 USB 充电");
+    bool empty = label_contains(screen, "0%");
+    lv_obj_t *confirm = aqm_ui_find_control("confirm");
+    lv_obj_t *cancel = aqm_ui_find_control("cancel");
+    assert(page == AQM_DIALOG && title && guide && empty && !confirm && !cancel);
+    aqm_ui_key(AQM_SELECT);
+    aqm_ui_process();
+    page = aqm_ui_page();
+    assert(page == AQM_DIALOG && requests == previous);
+    data.battery_mv = saved_mv;
+    data.battery_percent = saved_percent;
+    data.battery_estimated = saved_estimate;
+    update_fixture();
+    puts("PASS: low battery warning has charging guidance and no interactive controls");
+}
+
 static void exercise_storage_snapshot(void)
 {
     data.flash_size_bytes = 16U * 1024U * 1024U;
@@ -529,6 +560,21 @@ static void exercise_proxy_controls(void)
     puts("PASS: device proxy page, address preview, disabled and pending toggles");
 }
 
+static void check_home_footer(void)
+{
+    lv_obj_t *summary = aqm_ui_find_control("card_state");
+    assert(summary == NULL);
+    /* Check the former two text rows below the page divider. */
+    for (unsigned y = 262; y < 300; y++)
+    {
+        for (unsigned x = 5; x < 97; x++)
+        {
+            bool ink = pixel_at(x, y);
+            assert(!ink);
+        }
+    }
+}
+
 static void exercise_retained_oauth_cards(void)
 {
     static aqm_snapshot_t saved;
@@ -598,14 +644,14 @@ static void exercise_retained_oauth_cards(void)
     bool second_value = label_contains(second, "42%");
     assert(first_value && second_value);
     save("home-oauth-restored");
+    check_home_footer();
     static unsigned char restored_pixels[sizeof(pixels)];
     void *restored = memcpy(restored_pixels, pixels, sizeof(pixels));
     assert(restored == restored_pixels);
     const char *states[] = {"QUERY_RUNNING", "STALE / AUTH_REQUIRED", "STALE / QUOTA_INCOMPLETE",
-                            "STALE / DESKTOP_SNAPSHOT", "STALE / NETWORK_UNAVAILABLE"};
+                            "STALE / DESKTOP_SNAPSHOT", "STALE / NETWORK_UNAVAILABLE", "WAITING_SNAPSHOT"};
     const char *images[] = {"home-querying", "home-oauth-auth", "home-oauth-partial",
-                            "home-oauth-snapshot", "home-oauth-stale"};
-    const char *labels[] = {"", "需授权", "不完整", "快照", "待联网"};
+                            "home-oauth-snapshot", "home-oauth-stale", "home-oauth-waiting-snapshot"};
     static unsigned char auth_pixels[sizeof(pixels)];
     for (unsigned state = 0; state < sizeof(states) / sizeof(states[0]); state++)
     {
@@ -621,42 +667,40 @@ static void exercise_retained_oauth_cards(void)
         second_value = label_contains(second, "42%");
         assert(first_value && second_value);
         save(images[state]);
+        check_home_footer();
         int changed = memcmp(pixels, restored_pixels, sizeof(pixels));
         assert(changed != 0);
-        if (state > 0)
-        {
-            lv_obj_t *summary = aqm_ui_find_control("card_state");
-            bool present = label_contains(summary, labels[state]);
-            assert(present);
-        }
         if (state == 1)
         {
             void *copied = memcpy(auth_pixels, pixels, sizeof(pixels));
             assert(copied == auth_pixels);
-            click("card_state");
-            lv_obj_t *screen = lv_screen_active();
-            bool action = label_contains(screen, "在电脑重新授权");
-            assert(action);
-            click("cancel");
         }
         else if (state > 1)
         {
             changed = memcmp(pixels, auth_pixels, sizeof(pixels));
             assert(changed != 0);
         }
-        if (state == 3)
+        if (state == 3 || state == 5)
         {
             unsigned before = requests;
             click("card_a");
             lv_obj_t *screen = lv_screen_active();
-            bool action = label_contains(screen, "在电脑同步最新快照");
+            const char *guidance = state == 3 ? "在电脑同步最新快照" : "在电脑首次同步快照";
+            bool action = label_contains(screen, guidance);
             bool known = label_contains(screen, "01/15 08:00 UTC");
             bool unknown = label_contains(screen, "时间未知");
             assert(action && known && unknown && requests == before);
             click("cancel");
         }
+        else if (state == 1 || state == 4)
+        {
+            unsigned before = requests;
+            click("card_a");
+            aqm_page_t page = aqm_ui_page();
+            assert(page == AQM_HOME && requests == before + 1 && last_command == AQM_REFRESH);
+        }
     }
-    int logged = puts("PASS distinct cache, auth, partial, snapshot and network frames; values retained and guidance opens");
+    int logged = puts("PASS distinct card icons, blank lower left, retained values, retry and snapshot guidance");
     (void)logged;
     data = saved;
     memcpy(fixture_providers, saved_providers, sizeof(saved_providers));
@@ -675,6 +719,10 @@ static void exercise_online_standby(lv_display_t *display)
     memcpy(before, pixels + 12 * 50, sizeof(before));
     data.online_standby = true;
     update_fixture();
+    save("home-standby-unavailable");
+    int unchanged = memcmp(before, pixels + 12 * 50, sizeof(before));
+    assert(unchanged == 0);
+    aqm_ui_set_idle_scan(true);
     save("home-standby-on");
     int changed = memcmp(before, pixels + 12 * 50, sizeof(before));
 #if CONFIG_AQM_STANDBY_ICON
@@ -684,10 +732,12 @@ static void exercise_online_standby(lv_display_t *display)
 #endif
     unsigned invalidations = 0;
     lv_display_add_event_cb(display, count_invalidations, LV_EVENT_INVALIDATE_AREA, &invalidations);
+    aqm_ui_set_idle_scan(true);
     data.raw_x++;
     update_fixture();
     assert(invalidations == 0);
     lv_display_remove_event_cb_with_user_data(display, count_invalidations, &invalidations);
+    aqm_ui_set_idle_scan(false);
     data.online_standby = false;
     update_fixture();
     save("home-standby-exit");
@@ -764,7 +814,7 @@ static lv_area_t check_battery_group(unsigned label_width, bool charging)
 
 static void exercise_header_status(void)
 {
-    data.battery_mv = 3309;
+    data.battery_mv = 3249;
     data.usb_present = false;
     data.charging = false;
     data.desktop_usb = false;
@@ -1588,6 +1638,7 @@ int main(void)
  click("power");save("power");assert(!aqm_ui_find_control("sleep"));click("shutdown");assert(aqm_ui_page()==AQM_DIALOG);previous=requests;aqm_ui_key(AQM_SELECT);aqm_ui_process();assert(requests==previous&&aqm_ui_page()==AQM_POWER);
  click("shutdown");save("power-confirm");click("confirm");assert(last_command==AQM_SHUTDOWN);
  exercise_power_confirmation();
+ exercise_low_battery();
  aqm_ui_open(AQM_HOME);click("tab_settings");aqm_ui_key(AQM_RIGHT);aqm_ui_key(AQM_RIGHT);aqm_ui_key(AQM_RIGHT);aqm_ui_key(AQM_SELECT);aqm_ui_process();assert(aqm_ui_page()==AQM_AUDIO);
  aqm_ui_key(AQM_POWER_LONG);aqm_ui_process();aqm_ui_key(AQM_SELECT);aqm_ui_process();assert(aqm_ui_page()==AQM_AUDIO);
  data.power_busy=true;update_fixture();previous=requests;click("tone");assert(requests==previous);data.power_busy=false;update_fixture();

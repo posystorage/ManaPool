@@ -253,65 +253,93 @@ esp_err_t board_cpu_shutdown_guard_release(void)
 #endif
 }
 
-void board_cpu_set_standby(bool standby)
+typedef enum
+{
+    CPU_INTERACTIVE,
+    CPU_STANDBY,
+    CPU_QUERY_IDLE
+} cpu_policy_t;
+
+static void apply_cpu_policy(cpu_policy_t policy)
 {
 #if CONFIG_PM_ENABLE
     static bool configured;
-    static bool applied;
+    static cpu_policy_t applied, retry_policy;
     static int64_t retry_at;
+    bool idle = policy != CPU_INTERACTIVE;
     bool light_sleep = false;
 #if BOARD_AUTO_LIGHT_SLEEP
     bool light_ready = atomic_load_explicit(&s_enabled, memory_order_acquire);
 #else
     bool light_ready = true;
 #endif
-    if (configured && standby == applied && (!standby || light_ready))
+    if (configured && policy == applied && (!idle || light_ready))
     {
         return;
     }
     int64_t now = esp_timer_get_time();
-    if (standby && now < retry_at)
+    if (idle && policy == retry_policy && now < retry_at)
     {
         return;
     }
 #if BOARD_AUTO_LIGHT_SLEEP
-    if (standby)
+    if (idle)
     {
         esp_err_t preparation = prepare_automatic_sleep();
         light_sleep = preparation == ESP_OK;
         if (!light_sleep)
         {
+            retry_policy = policy;
             retry_at = now + 5000000;
             ESP_LOGW(TAG, "Light-sleep wake setup failed (%d)", preparation);
         }
     }
 #endif
     const int active_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
-    const int standby_max_mhz = active_mhz < 80 ? active_mhz : 80;
+    int maximum_mhz = active_mhz;
+    if (policy == CPU_STANDBY && maximum_mhz > 80)
+    {
+        maximum_mhz = 80;
+    }
+    else if (policy == CPU_QUERY_IDLE && maximum_mhz > 160)
+    {
+        maximum_mhz = 160;
+    }
     esp_pm_config_t config = {
-        .max_freq_mhz = standby ? standby_max_mhz : active_mhz,
-        .min_freq_mhz = standby ? 40 : active_mhz,
+        .max_freq_mhz = maximum_mhz,
+        .min_freq_mhz = idle ? 40 : active_mhz,
         .light_sleep_enable = light_sleep,
     };
     esp_err_t result = esp_pm_configure(&config);
     if (result == ESP_OK)
     {
         configured = true;
-        applied = standby;
+        applied = policy;
 #if BOARD_AUTO_LIGHT_SLEEP
         atomic_store_explicit(&s_enabled, light_sleep, memory_order_release);
 #endif
-        if (!standby || light_sleep)
+        if (!idle || light_sleep)
         {
             retry_at = 0;
         }
     }
     else
     {
+        retry_policy = policy;
         retry_at = now + 5000000;
         ESP_LOGW(TAG, "power policy update failed (%d)", result);
     }
 #else
-    (void)standby;
+    (void)policy;
 #endif
+}
+
+void board_cpu_set_standby(bool standby)
+{
+    apply_cpu_policy(standby ? CPU_STANDBY : CPU_INTERACTIVE);
+}
+
+void board_cpu_set_query_idle(void)
+{
+    apply_cpu_policy(CPU_QUERY_IDLE);
 }

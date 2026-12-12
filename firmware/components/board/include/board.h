@@ -38,6 +38,7 @@ bool board_vbus_read_state(bool *present, int64_t *valid_through_us);
 /* Runs in the ADC task after a VBUS presence/freshness change and outside its lock. */
 void board_set_vbus_callback(void (*callback)(void));
 bool board_vbus_present(void);
+/* Task context only. Request a new reading and wait at most 20 ticks for it. */
 bool board_vbus_absent(void);
 /* Supply BAT_SUB before starting playback; amplifier EN remains separate. */
 esp_err_t board_amp_power(bool enabled);

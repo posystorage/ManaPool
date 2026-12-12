@@ -10,6 +10,7 @@
 #include "board.h"
 #include "board_cpu.h"
 #include "display_st7305.h"
+#include "touch_cst836u.h"
 #include "esp_pm.h"
 #include "esp_wifi.h"
 #include "ui_events.h"
@@ -1909,6 +1910,42 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
     cJSON_AddBoolToObject(power, "charging", charger && usb_power);
     cJSON_AddNumberToObject(power, "battery_mv", battery.valid ? battery.input_mv : -1);
     cJSON_AddNumberToObject(power, "vbus_mv", vbus.valid ? vbus.input_mv : -1);
+    query_power_stats_t query = query_power_stats();
+    st7305_stats_t panel = st7305_stats();
+    touch_power_stats_t touch = touch_power_stats();
+    cJSON *waits = cJSON_AddNumberToObject(power, "query_waits", query.wait_count);
+    cJSON *wait_us = cJSON_AddNumberToObject(power, "query_wait_us", (double)query.wait_us);
+    cJSON *reuse = cJSON_AddNumberToObject(power, "https_reused", query.reuse_count);
+    cJSON *fallbacks = cJSON_AddNumberToObject(power, "query_fallbacks", query.fallback_count);
+    cJSON *hz = cJSON_AddNumberToObject(power, "lcd_hz", panel.scan_hz);
+    cJSON *changes = cJSON_AddNumberToObject(power, "lcd_switches", panel.rate_changes);
+    cJSON *faults = cJSON_AddNumberToObject(power, "lcd_faults", panel.rate_faults);
+    cJSON *guard = cJSON_AddNumberToObject(power, "te_guard_us", (double)panel.te_guard_us);
+    cJSON *ack = cJSON_AddBoolToObject(power, "touch_d0_ack", touch.gesture_ack);
+    cJSON *disabled = cJSON_AddBoolToObject(power, "touch_d0_disabled", touch.disabled);
+    cJSON *entered = cJSON_AddNumberToObject(power, "touch_d0_entries", touch.entered);
+    cJSON *exits = cJSON_AddNumberToObject(power, "touch_d0_exits", touch.exits);
+    cJSON *points = cJSON_AddNumberToObject(power, "touch_first_points", touch.first_points);
+    cJSON *errors = cJSON_AddNumberToObject(power, "touch_d0_errors", touch.failures);
+    if (!waits || !wait_us || !reuse || !fallbacks || !hz || !changes || !faults || !guard ||
+        !ack || !disabled || !entered || !exits || !points || !errors)
+    {
+        cJSON_Delete(result);
+        result = NULL;
+        error = "OUT_OF_MEMORY";
+        goto done;
+    }
+    if (touch.identity_valid)
+    {
+        char identity[24];
+        int size = snprintf(identity, sizeof(identity), "%04X-%04X-%02X-%02X", (unsigned)touch.chip,
+                            (unsigned)touch.firmware, (unsigned)touch.module, (unsigned)touch.project);
+        if (size > 0 && size < (int)sizeof(identity))
+        {
+            cJSON *chip = cJSON_AddStringToObject(power, "touch_identity", identity);
+            (void)chip;
+        }
+    }
 #if CONFIG_PM_ENABLE
     esp_pm_config_t cpu = {0};
     esp_err_t cpu_status = esp_pm_get_configuration(&cpu);

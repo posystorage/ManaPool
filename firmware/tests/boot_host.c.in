@@ -97,7 +97,21 @@ static esp_err_t management_security_init(void)
 static esp_err_t board_init(void){return ESP_OK;}
 static bool ui_consume_raw_boot_request(void){return false;}
 static bool board_button_pressed(int key){(void)key;return false;}
-static bool ota_service_pending_verify(void){return true;}
+static bool pending_verify, low_at_boot;
+static unsigned early_checks;
+static bool ota_service_pending_verify(void)
+{
+    return pending_verify;
+}
+static bool power_control_low_candidate(void)
+{
+    return low_at_boot;
+}
+static void power_control_boot_check(void)
+{
+    assert(storage_started && usb_calls == 1);
+    early_checks++;
+}
 static esp_err_t aqm_resources_init(void){return resource_ok?ESP_OK:ESP_FAIL;}
 static const char *aqm_resources_hash(void){return "test-resource";}
 static esp_err_t st7305_init(void){return ESP_OK;}
@@ -123,7 +137,11 @@ static esp_err_t device_storage_init(void)
     return ESP_OK;
 }
 static esp_err_t audio_init(void){return ESP_OK;}
-static esp_err_t network_init(void){return ESP_OK;}
+static esp_err_t network_init(void)
+{
+    assert(early_checks == (pending_verify ? 0u : 1u));
+    return ESP_OK;
+}
 static esp_err_t query_service_init(void){return ESP_OK;}
 static esp_err_t lan_service_init(void){return ESP_OK;}
 static esp_err_t lvgl_port_init(void){return ESP_OK;}
@@ -134,6 +152,9 @@ static void ui_post_input(int input){(void)input;}
 static esp_err_t input_init(void (*callback)(int),void *arg){(void)callback;(void)arg;return ESP_OK;}
 @APP_MAIN@
 static void reset(void){
+    pending_verify = true;
+    low_at_boot = false;
+    early_checks = 0;
     usb_result=ESP_OK;font_ok=resource_ok=storage_ok=ui_ok=true;
     security_started = storage_started = false;
     heap_size=30000;checks=usb_calls=0;now=1000;failed_checks=UINT32_MAX;
@@ -239,6 +260,10 @@ static void test_ota_quiesce(void)
     ota_resume();
 }
 int main(void){
+    reset();
+    pending_verify = false;
+    low_at_boot = true;
+    run(0);
     reset();run(0);
     reset();usb_result=ESP_FAIL;run(OTA_BOOT_MANAGEMENT);
     reset();font_ok=false;run(OTA_BOOT_FONTS);

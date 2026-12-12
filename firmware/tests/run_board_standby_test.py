@@ -17,13 +17,17 @@ def extract(signature):
 start = source.index("enum\n{\n    VBUS_FRESH_US")
 timing = source[start:source.index("\n};", start) + 3]
 functions = "\n".join(extract(name) for name in (
-    "static bool online_standby_locked(", "static uint32_t voltage_interval_ms_locked(",
+    "static bool online_standby_locked(", "static void wake_voltage_task(",
+    "static uint32_t voltage_interval_ms_locked(",
     "static esp_err_t update_battery_rail_locked(",
     "static bool battery_conversion_due_locked(", "static void read_battery(",
-    "board_voltage_t board_battery_voltage(", "void board_set_battery_callback(",
+    "static void voltage_task(", "board_voltage_t board_battery_voltage(",
+    "void board_set_battery_callback(", "int64_t board_battery_request_sample(",
+    "void board_battery_resume(", "void board_set_usb_probe_parked(",
     "void board_note_activity(", "void board_set_keys_held(",
     "bool board_online_standby(", "esp_err_t board_amp_power(", "void board_amp_enable(",
-    "static board_voltage_t vbus_sample_with_age(", "bool board_vbus_read_state(",
+    "static board_voltage_t vbus_sample_with_age(", "board_voltage_t board_vbus_voltage(",
+    "bool board_vbus_present(", "bool board_vbus_read_state(",
     "bool board_vbus_read_present(", "bool board_vbus_absent("))
 key = (root / "components/input/input.c").read_text(encoding="utf-8")
 touch = (root / "components/ui/ui.c").read_text(encoding="utf-8")
@@ -35,6 +39,8 @@ assert "s_data.online_standby = board_online_standby();" in ui_source
 start = ui_source.index("  uint32_t now = lv_tick_get();", ui_source.index("void ui_tick(unsigned events)"))
 end = ui_source.index("  if (s_power_pending", start)
 period = ui_source[start:end]
+idle_start = ui_source.index("bool ui_lcd_idle_requested(")
+idle_policy = ui_source[idle_start:ui_source.index("\n}", idle_start) + 2]
 cpu_source = (root / "components/board/board_cpu.c").read_text(encoding="utf-8")
 cpu_policy = "\n".join(line for line in cpu_source.splitlines() if not line.startswith("#include"))
 power_source = (root / "components/power_control/power_control.c").read_text(encoding="utf-8")
@@ -43,6 +49,7 @@ end = power_source.index("\n}\n", start) + 3
 host = (root / "tests/board_standby_host.c.in").read_text(encoding="utf-8")
 host = host.replace("/* INSERT_TIMING */", timing).replace("/* INSERT_FUNCTIONS */", functions)
 host = host.replace("/* INSERT_UI_PERIOD */", period).replace("/* INSERT_CPU_POLICY */", cpu_policy)
+host = host.replace("/* INSERT_IDLE_SCAN */", idle_policy)
 host = host.replace("/* INSERT_IDLE_POLICY */", power_source[start:end])
 (out / "board_standby.c").write_text(host, encoding="utf-8")
 vswhere = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
@@ -53,5 +60,8 @@ for line in raw.decode("utf-16le").splitlines():
         key, value = line.split("=", 1)
         env[key.upper()] = value
 compiler = Path(env["VCTOOLSINSTALLDIR"]) / "bin/Hostx64/x64/cl.exe"
-subprocess.run([str(compiler), "/nologo", "/std:c11", "/experimental:c11atomics", "/W4", "/WX", str(out / "board_standby.c"), "/Fe:" + str(out / "board_standby.exe"), "/Fo:" + str(out / "board_standby.obj")], cwd=out, env=env, check=True)
+subprocess.run([str(compiler), "/nologo", "/std:c11", "/experimental:c11atomics", "/W4", "/WX",
+                "/I" + str(root / "components/board/include"), str(out / "board_standby.c"),
+                "/Fe:" + str(out / "board_standby.exe"), "/Fo:" + str(out / "board_standby.obj")],
+               cwd=out, env=env, check=True)
 subprocess.run([str(out / "board_standby.exe")], cwd=out, env=env, check=True)

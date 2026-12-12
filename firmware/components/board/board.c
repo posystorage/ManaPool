@@ -22,6 +22,7 @@ typedef struct {
 static voltage_adc_t s_battery_adc, s_vbus_adc;
 /* One ADC1 owner; channels are sampled serially by voltage_task. */
 static adc_oneshot_unit_handle_t s_adc1;
+static TaskHandle_t s_voltage_task;
 static board_voltage_t s_battery = {.raw = -1, .pin_mv = -1, .input_mv = -1},
                        s_vbus = {.raw = -1, .pin_mv = -1, .input_mv = -1};
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -38,7 +39,8 @@ static int64_t s_last_activity_us, s_bat_rail_ready_us, s_battery_attempt_us;
 enum
 {
     VBUS_FRESH_US = 10000,
-    IDLE_VBUS_PERIOD_MS = 50,
+    ABSENT_VBUS_PERIOD_MS = 1000,
+    PARKED_VBUS_PERIOD_MS = 50,
     STANDBY_IDLE_US = 5000000,
     BATTERY_ACTIVE_PERIOD_US = 1000000,
     BATTERY_STANDBY_PERIOD_US = 30000000,
@@ -110,6 +112,17 @@ static bool online_standby_locked(int64_t now)
     return !s_keys_held && now - s_last_activity_us >= STANDBY_IDLE_US;
 }
 
+/* Always notify outside s_lock. A pending notification also covers the gap
+ * between selecting the next ADC deadline and blocking in voltage_task. */
+static void wake_voltage_task(void)
+{
+    if (s_voltage_task)
+    {
+        BaseType_t notified = xTaskNotifyGive(s_voltage_task);
+        (void)notified;
+    }
+}
+
 static uint32_t voltage_interval_ms_locked(int64_t now, bool settling)
 {
     /* Maintain fast follow-up in the hysteresis band or after conversion errors. */
@@ -120,13 +133,21 @@ static uint32_t voltage_interval_ms_locked(int64_t now, bool settling)
     {
         return 2;
     }
-    if (s_vbus.input_mv < CONFIG_BOARD_VBUS_ABSENT_MV)
+    if (!s_vbus_present && s_vbus.input_mv < CONFIG_BOARD_VBUS_ABSENT_MV)
     {
-        return idle ? IDLE_VBUS_PERIOD_MS : 5;
+        /* An unrelated wake must not push the next battery check back by a
+         * full cable probe period. The divider still gets its own settling time. */
+        int64_t period_us = idle ? BATTERY_STANDBY_PERIOD_US : BATTERY_ACTIVE_PERIOD_US;
+        int64_t remaining_us = s_battery_attempt_us + period_us - now;
+        if (!s_battery_paused && !s_battery_sampling && remaining_us < ABSENT_VBUS_PERIOD_MS * 1000)
+        {
+            return remaining_us > 0 ? (uint32_t)((remaining_us + 999) / 1000) : 1;
+        }
+        return ABSENT_VBUS_PERIOD_MS;
     }
     if (s_vbus.input_mv >= CONFIG_BOARD_VBUS_ON_MV && s_vbus_present)
     {
-        return idle && s_usb_probe_parked ? IDLE_VBUS_PERIOD_MS : 5;
+        return idle && s_usb_probe_parked ? PARKED_VBUS_PERIOD_MS : 5;
     }
     return 2;
 }
@@ -241,7 +262,9 @@ static void voltage_task(void *arg)
         {
             read_battery();
         }
-        vTaskDelay(pdMS_TO_TICKS(interval_ms));
+        TickType_t wait = pdMS_TO_TICKS(interval_ms);
+        uint32_t notifications = ulTaskNotifyTake(pdTRUE, wait ? wait : 1);
+        (void)notifications;
     }
 }
 static gpio_num_t button_pin(board_button_t key) {
@@ -269,19 +292,26 @@ void board_note_activity(void)
 {
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_lock);
+    bool was_idle = online_standby_locked(now);
     if (now > s_last_activity_us)
     {
         s_last_activity_us = now;
     }
     portEXIT_CRITICAL(&s_lock);
+    if (was_idle)
+    {
+        wake_voltage_task();
+    }
 }
 
 void board_set_keys_held(bool held)
 {
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_lock);
+    bool wake = false;
     if (held != s_keys_held)
     {
+        wake = online_standby_locked(now);
         s_keys_held = held;
         if (now > s_last_activity_us)
         {
@@ -289,6 +319,10 @@ void board_set_keys_held(bool held)
         }
     }
     portEXIT_CRITICAL(&s_lock);
+    if (wake)
+    {
+        wake_voltage_task();
+    }
 }
 
 bool board_battery_rail_enabled(void)
@@ -335,11 +369,18 @@ void board_amp_enable(bool enabled)
     portEXIT_CRITICAL(&s_lock);
 }
 
-static board_voltage_t vbus_sample_with_age(int64_t maximum_age_us)
+static board_voltage_t vbus_sample_with_age(bool for_display)
 {
     portENTER_CRITICAL(&s_lock);
     board_voltage_t v = s_vbus;
     portEXIT_CRITICAL(&s_lock);
+    int64_t maximum_age_us = VBUS_FRESH_US;
+    if (for_display)
+    {
+        uint32_t period_ms = v.input_mv < CONFIG_BOARD_VBUS_ABSENT_MV ?
+            ABSENT_VBUS_PERIOD_MS : PARKED_VBUS_PERIOD_MS;
+        maximum_age_us += period_ms * 1000;
+    }
     int64_t now = esp_timer_get_time();
     if (now - v.sampled_us > maximum_age_us)
     {
@@ -351,7 +392,7 @@ static board_voltage_t vbus_sample_with_age(int64_t maximum_age_us)
 board_voltage_t board_vbus_voltage(void)
 {
     /* The display can retain the last sample through one standby scan. */
-    board_voltage_t sample = vbus_sample_with_age(IDLE_VBUS_PERIOD_MS * 1000 + VBUS_FRESH_US);
+    board_voltage_t sample = vbus_sample_with_age(true);
     return sample;
 }
 board_voltage_t board_battery_voltage(void)
@@ -375,6 +416,7 @@ int64_t board_battery_request_sample(void)
     int64_t now = esp_timer_get_time();
     s_battery_requested = true;
     portEXIT_CRITICAL(&s_lock);
+    wake_voltage_task();
     return now;
 }
 
@@ -404,6 +446,7 @@ void board_battery_resume(void)
     s_battery_paused = false;
     s_battery_requested = true;
     portEXIT_CRITICAL(&s_lock);
+    wake_voltage_task();
 }
 
 void board_set_vbus_callback(void (*callback)(void))
@@ -416,8 +459,13 @@ void board_set_vbus_callback(void (*callback)(void))
 void board_set_usb_probe_parked(bool parked)
 {
     portENTER_CRITICAL(&s_lock);
+    bool resuming = s_usb_probe_parked && !parked;
     s_usb_probe_parked = parked;
     portEXIT_CRITICAL(&s_lock);
+    if (resuming)
+    {
+        wake_voltage_task();
+    }
 }
 
 bool board_vbus_read_state(bool *present, int64_t *valid_through_us)
@@ -444,15 +492,30 @@ bool board_vbus_present(void)
     bool present = s_vbus_present;
     bool valid = s_vbus.valid;
     int64_t stamp = s_vbus.sampled_us;
-    int64_t age_limit = s_usb_probe_parked ? IDLE_VBUS_PERIOD_MS * 1000 + VBUS_FRESH_US : VBUS_FRESH_US;
+    int64_t age_limit = s_usb_probe_parked ? PARKED_VBUS_PERIOD_MS * 1000 + VBUS_FRESH_US : VBUS_FRESH_US;
     portEXIT_CRITICAL(&s_lock);
     int64_t now = esp_timer_get_time();
     return present && valid && now - stamp <= age_limit;
 }
 bool board_vbus_absent(void)
 {
-    board_voltage_t v = vbus_sample_with_age(VBUS_FRESH_US);
-    return v.valid && v.input_mv < CONFIG_BOARD_VBUS_ABSENT_MV;
+    /* A cable can be inserted between the last idle probe and confirmation
+     * of a bare-panel restart. Require a conversion started after this request. */
+    int64_t requested = esp_timer_get_time();
+    wake_voltage_task();
+    for (unsigned attempt = 0; attempt <= 20; attempt++)
+    {
+        board_voltage_t v = vbus_sample_with_age(false);
+        if (v.valid && v.sampled_us >= requested)
+        {
+            return v.error == ESP_OK && v.input_mv < CONFIG_BOARD_VBUS_ABSENT_MV;
+        }
+        if (attempt < 20)
+        {
+            vTaskDelay(1);
+        }
+    }
+    return false;
 }
 esp_err_t board_init(void)
 {
@@ -532,7 +595,7 @@ esp_err_t board_init(void)
     {
         s_battery_sampling = false;
     }
-    BaseType_t created = xTaskCreate(voltage_task, "voltage", 3072, NULL, 12, NULL);
+    BaseType_t created = xTaskCreate(voltage_task, "voltage", 3072, NULL, 12, &s_voltage_task);
     if (created != pdPASS)
     {
         return ESP_ERR_NO_MEM;

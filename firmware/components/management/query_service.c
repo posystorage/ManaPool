@@ -43,6 +43,7 @@ typedef struct
   bool boot_refresh_pending, snapshot_only;
   bool activating_offline, credential_transition;
   bool power_failed_candidate;
+  bool retry_full_power;
   query_transport_diagnostic_t transport_diagnostic;
   unsigned max_http_requests;
   uint32_t job, verified, auth_verified, active_revision, auth_revision, power_failed_job;
@@ -77,7 +78,9 @@ static query_storage_t *s_storage;
 static _Atomic uint32_t s_cache_generation[AQM_ACCOUNT_MAX];
 static SemaphoreHandle_t s_mutex;
 static SemaphoreHandle_t s_wake;
-static bool s_paused, s_busy;
+static bool s_paused, s_busy, s_low_battery;
+static portMUX_TYPE s_stats_lock = portMUX_INITIALIZER_UNLOCKED;
+static query_power_stats_t s_power_stats;
 static uint32_t s_jobs;
 static uint32_t s_network_generation;
 static unsigned s_next_account;
@@ -121,6 +124,17 @@ typedef struct
   query_heap_t heap_failure;
 } http_diagnostic_t;
 #endif
+/* Owned by one aqm_run invocation. An idle handle has no request headers,
+ * never held a POST body and cannot outlive its callback context. */
+typedef struct
+{
+  esp_http_client_handle_t handle;
+  char host[254];
+  uint8_t headers_digest[32];
+  uint32_t auth;
+  int tx_capacity;
+} query_connection_t;
+
 typedef struct {
   unsigned id;
   uint32_t auth;
@@ -137,6 +151,10 @@ typedef struct {
   query_transport_diagnostic_t transport_diagnostic;
   unsigned max_http_requests;
   unsigned http_attempts;
+  bool optimize, may_wait, waiting, conservative;
+  int64_t wait_start;
+  query_power_stats_t power;
+  query_connection_t connection;
 #ifdef ESP_PLATFORM
   device_proxy_config_t proxy;
   bool http_connected;
@@ -487,9 +505,68 @@ static const char *text(const cJSON *o, const char *k) {
   const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
   return cJSON_IsString(v) ? v->valuestring : "";
 }
+static void finish_response_wait(context_t *c)
+{
+  if (!c->waiting)
+  {
+    return;
+  }
+  network_query_wait_end();
+#if CONFIG_PM_ENABLE
+  esp_err_t locked = esp_pm_lock_acquire(s_query_power);
+  if (locked != ESP_OK)
+  {
+    /* The existing handle is valid for the lifetime of the worker. Keep
+     * requesting full radio power and retry the guard on the next event. */
+    c->conservative = true;
+    ESP_LOGE(TAG, "Could not restore query guard (%d)", locked);
+    return;
+  }
+#endif
+  c->waiting = false;
+  int64_t now = esp_timer_get_time();
+  c->power.wait_us += (uint64_t)(now - c->wait_start);
+}
+
+static void begin_response_wait(context_t *c)
+{
+  if (!c->may_wait || c->waiting || c->conservative)
+  {
+    return;
+  }
+  c->may_wait = false;
+  bool granted = network_query_wait_begin();
+  if (!granted)
+  {
+    return;
+  }
+#if CONFIG_PM_ENABLE
+  esp_err_t released = esp_pm_lock_release(s_query_power);
+  if (released != ESP_OK)
+  {
+    network_query_wait_end();
+    c->conservative = true;
+    return;
+  }
+#endif
+  c->waiting = true;
+  c->wait_start = esp_timer_get_time();
+  c->power.wait_count++;
+}
+
 static esp_err_t event(esp_http_client_event_t *e)
 {
   context_t *c = e->user_data;
+  /* perform() may block in the transport read before returning EAGAIN.
+   * This event starts the wait only for a GET without a request body. */
+  if (e->event_id == HTTP_EVENT_HEADERS_SENT)
+  {
+    begin_response_wait(c);
+  }
+  else if (c->waiting)
+  {
+    finish_response_wait(c);
+  }
 #ifdef ESP_PLATFORM
   if (e->event_id == HTTP_EVENT_ON_CONNECTED)
   {
@@ -583,26 +660,148 @@ static int request_tx_buffer_size(const char *url, const cJSON *headers)
   return needed > 2048 ? (int)needed : 2048;
 }
 
-static int platform_io(void *p, const char *request, char *out, size_t cap) {
+static void discard_connection(context_t *context)
+{
+  query_connection_t *saved = &context->connection;
+  if (saved->handle)
+  {
+    esp_err_t cleaned = esp_http_client_cleanup(saved->handle);
+    (void)cleaned;
+    saved->handle = NULL;
+  }
+}
+
+static bool connection_identity(const char *url, const cJSON *headers, query_connection_t *next)
+{
+  /* The shared runtime already enforces HTTPS and the exact host allowlist.
+   * Reuse is stricter: no explicit port, user info or query-string credentials. */
+  int scheme = strncmp(url, "https://", 8);
+  const char *query = strchr(url, '?');
+  if (scheme != 0 || query)
+  {
+    return false;
+  }
+  const char *host = url + 8;
+  size_t length = strcspn(host, "/:@#");
+  if (length == 0 || length >= sizeof(next->host) || host[length] != '/')
+  {
+    return false;
+  }
+  char *serialized = cJSON_PrintUnformatted(headers);
+  if (!serialized)
+  {
+    return false;
+  }
+  size_t bytes = strlen(serialized);
+  bool hashed = management_hash(serialized, bytes, next->headers_digest);
+  /* The digest covers ALL fields, including provider-specific auth headers. */
+  volatile char *sensitive = serialized;
+  for (size_t i = 0; i < bytes; ++i)
+  {
+    sensitive[i] = 0;
+  }
+  cJSON_free(serialized);
+  if (!hashed)
+  {
+    return false;
+  }
+  char *copied = memcpy(next->host, host, length);
+  copied[length] = 0;
+  return true;
+}
+
+static bool prepare_connection(query_connection_t *saved, const query_connection_t *next,
+                               const esp_http_client_config_t *cfg)
+{
+  if (!saved->handle || saved->auth != next->auth || saved->tx_capacity < cfg->buffer_size_tx)
+  {
+    return false;
+  }
+  int host_match = strcmp(saved->host, next->host);
+  int headers_match = memcmp(saved->headers_digest, next->headers_digest, sizeof(next->headers_digest));
+  if (host_match || headers_match)
+  {
+    return false;
+  }
+  esp_http_client_handle_t client = saved->handle;
+  esp_err_t result = esp_http_client_set_url(client, cfg->url);
+  if (result == ESP_OK)
+  {
+    result = esp_http_client_set_timeout_ms(client, cfg->timeout_ms);
+  }
+  if (result == ESP_OK)
+  {
+    result = esp_http_client_set_header(client, "User-Agent", cfg->user_agent);
+  }
+  if (result == ESP_OK)
+  {
+    result = esp_http_client_set_header(client, "Host", next->host);
+  }
+  if (result == ESP_OK)
+  {
+    result = esp_http_client_prepare(client);
+  }
+  return result == ESP_OK;
+}
+
+static bool save_connection(context_t *c, query_connection_t *next, esp_http_client_handle_t client)
+{
+  if (c->headers_status < 200 || c->headers_status >= 300 || c->conservative)
+  {
+    return false;
+  }
+  esp_http_state_t state = esp_http_client_get_state(client);
+  bool complete = esp_http_client_is_complete_data_received(client);
+  bool persistent = esp_http_client_is_persistent_connection(client);
+  if (state != HTTP_STATE_CONNECTED || !complete || !persistent)
+  {
+    return false;
+  }
+  esp_err_t cleared = esp_http_client_delete_all_headers(client);
+  if (cleared != ESP_OK)
+  {
+    return false;
+  }
+  next->handle = client;
+  c->connection = *next;
+  return true;
+}
+
+static int platform_io(void *p, const char *request, char *out, size_t cap)
+{
   context_t *c = p;
   if (cap)
+  {
     out[0] = 0;
-  cJSON *q = aqm_json_parse(request, strlen(request));
+  }
+  size_t request_size = strlen(request);
+  cJSON *q = aqm_json_parse(request, request_size);
   if (!q)
+  {
+    discard_connection(c);
     return 1;
-  if (!strcmp(text(q, "kind"), "credentials")) {
-    bool ok = management_commit(c->id, 1, c->auth,
-                                cJSON_GetObjectItemCaseSensitive(q, "value"));
-    if (ok) {
+  }
+  const char *kind = text(q, "kind");
+  int credentials = strcmp(kind, "credentials");
+  if (credentials == 0)
+  {
+    discard_connection(c);
+    cJSON *value = cJSON_GetObjectItemCaseSensitive(q, "value");
+    bool ok = management_commit(c->id, 1, c->auth, value);
+    if (ok)
+    {
       c->auth++;
-      snprintf(out, cap, "{\"ok\":true}");
+      int written = snprintf(out, cap, "{\"ok\":true}");
+      (void)written;
     }
     cJSON_Delete(q);
     return ok ? 0 : 1;
   }
   if (c->max_http_requests && c->http_attempts >= c->max_http_requests)
   {
-    snprintf(out, cap, "{\"error\":\"HTTP_COUNT_LIMIT\"}");
+    discard_connection(c);
+    int written = snprintf(out, cap, "{\"error\":\"HTTP_COUNT_LIMIT\"}");
+    (void)written;
     cJSON_Delete(q);
     return 1;
   }
@@ -611,6 +810,11 @@ static int platform_io(void *p, const char *request, char *out, size_t cap) {
   c->io_error = NULL;
   char *body = NULL;
   esp_http_client_handle_t h = NULL;
+  query_connection_t next = {.auth = c->auth};
+  bool reusable = false;
+  bool reused = false;
+  uint32_t initial_wait_count = c->power.wait_count;
+  c->may_wait = false;
 #ifdef ESP_PLATFORM
   esp_transport_handle_t proxy_transport = NULL;
 #endif
@@ -642,7 +846,14 @@ static int platform_io(void *p, const char *request, char *out, size_t cap) {
     goto cleanup;
   const char *url = text(q, "url");
   const cJSON *headers = cJSON_GetObjectItemCaseSensitive(q, "headers");
+  const char *method = text(q, "method");
+  int get = strcmp(method, "GET");
+  int post = strcmp(method, "POST");
+  const cJSON *b = cJSON_GetObjectItemCaseSensitive(q, "body");
+  bool null_body = cJSON_IsNull(b);
+  bool direct_get = c->optimize && !c->conservative && get == 0 && (!b || null_body);
   int tx_buffer_size = request_tx_buffer_size(url, headers);
+  next.tx_capacity = tx_buffer_size;
 #ifdef ESP_PLATFORM
   c->http_connected = false;
   c->http_headers_sent = false;
@@ -650,6 +861,7 @@ static int platform_io(void *p, const char *request, char *out, size_t cap) {
   c->http_started_at = started_at;
 #endif
   esp_http_client_config_t cfg = {.url = url,
+                                  .user_agent = "ESP32 HTTP Client/1.0",
                                   .crt_bundle_attach = esp_crt_bundle_attach,
                                   .timeout_ms = timeout,
                                   .is_async = c->transport_diagnostic != QUERY_TRANSPORT_DIAGNOSTIC_BLOCKING,
@@ -662,6 +874,7 @@ static int platform_io(void *p, const char *request, char *out, size_t cap) {
 #ifdef ESP_PLATFORM
   if (c->proxy.enabled)
   {
+    direct_get = false;
     proxy_transport = query_proxy_transport_create(&c->proxy, c->deadline, cfg.is_async);
     if (!proxy_transport)
     {
@@ -673,7 +886,28 @@ static int platform_io(void *p, const char *request, char *out, size_t cap) {
     cfg.transport = proxy_transport;
   }
 #endif
-  h = esp_http_client_init(&cfg);
+  if (direct_get)
+  {
+    reusable = connection_identity(url, headers, &next);
+    if (reusable)
+    {
+      reused = prepare_connection(&c->connection, &next, &cfg);
+    }
+  }
+  if (reused)
+  {
+    h = c->connection.handle;
+    c->connection.handle = NULL;
+#ifdef ESP_PLATFORM
+    c->http_connected = true;
+#endif
+  }
+  else
+  {
+    /* No request bytes have been sent. Never replay an attempted operation. */
+    discard_connection(c);
+    h = esp_http_client_init(&cfg);
+  }
 #ifdef ESP_PLATFORM
   if (!h)
   {
@@ -681,10 +915,14 @@ static int platform_io(void *p, const char *request, char *out, size_t cap) {
     record_http_failure(c, NULL, proxy_transport, url, ESP_FAIL, NULL, finished_at);
   }
 #endif
-  if (h) {
-    esp_http_client_set_method(h, !strcmp(text(q, "method"), "POST")
-                                      ? HTTP_METHOD_POST
-                                      : HTTP_METHOD_GET);
+  if (h)
+  {
+    esp_err_t selected = esp_http_client_set_method(h, post == 0 ? HTTP_METHOD_POST : HTTP_METHOD_GET);
+    if (selected != ESP_OK)
+    {
+      c->io_error = "HTTP_TRANSPORT";
+      goto cleanup;
+    }
     const cJSON *field = NULL;
     cJSON_ArrayForEach(field, headers)
     {
@@ -695,34 +933,79 @@ static int platform_io(void *p, const char *request, char *out, size_t cap) {
         goto cleanup;
       }
     }
-    cJSON *b = cJSON_GetObjectItemCaseSensitive(q, "body");
-    if (b && !cJSON_IsNull(b)) {
-      body = cJSON_IsString(b) ? strdup(b->valuestring)
-                               : cJSON_PrintUnformatted(b);
-      if (!body) {
+    if (b && !null_body)
+    {
+      bool string_body = cJSON_IsString(b);
+      if (string_body)
+      {
+        body = strdup(b->valuestring);
+      }
+      else
+      {
+        body = cJSON_PrintUnformatted(b);
+      }
+      if (!body)
+      {
         if (c->selector)
+        {
           c->io_error = "HTTP_SELECT_MEMORY";
+        }
         goto cleanup;
       }
-      if (body) {
-        if (!cJSON_IsString(b))
-          esp_http_client_set_header(h, "Content-Type", "application/json");
-        esp_http_client_set_post_field(h, body, strlen(body));
+      if (!string_body)
+      {
+        esp_err_t typed = esp_http_client_set_header(h, "Content-Type", "application/json");
+        if (typed != ESP_OK)
+        {
+          c->io_error = "HTTP_TRANSPORT";
+          goto cleanup;
+        }
+      }
+      size_t body_size = strlen(body);
+      esp_err_t attached = esp_http_client_set_post_field(h, body, (int)body_size);
+      if (attached != ESP_OK)
+      {
+        c->io_error = "HTTP_TRANSPORT";
+        goto cleanup;
       }
     }
 #ifdef ESP_PLATFORM
     query_heap_t heap_before = query_heap_snapshot();
 #endif
     esp_err_t e;
+    c->may_wait = direct_get;
+    if (reused)
+    {
+      c->power.reuse_count++;
+    }
     c->http_attempts++;
-    do {
+    while (true)
+    {
       e = esp_http_client_perform(h);
-      if (e == ESP_ERR_HTTP_EAGAIN && !c->overflow &&
-          esp_timer_get_time() < c->deadline)
-        vTaskDelay(pdMS_TO_TICKS(10));
-      else
+      if (reused && e == ESP_ERR_HTTP_EAGAIN)
+      {
+        esp_http_state_t state = esp_http_client_get_state(h);
+        if (state == HTTP_STATE_INIT)
+        {
+          /* An asynchronous write can return EAGAIN after closing the
+           * transport. Re-entering perform() would start a new request. */
+          e = ESP_ERR_HTTP_CONNECTION_CLOSED;
+        }
+      }
+      if (e != ESP_ERR_HTTP_EAGAIN || c->overflow)
+      {
         break;
-    } while (true);
+      }
+      int64_t now = esp_timer_get_time();
+      if (now >= c->deadline)
+      {
+        break;
+      }
+      TickType_t delay = pdMS_TO_TICKS(10);
+      vTaskDelay(delay);
+    }
+    finish_response_wait(c);
+    c->may_wait = false;
     int status = esp_http_client_get_status_code(h);
     bool unauthorized = c->headers_status == 401 && status == 401;
     /* IDF returns ESP_FAIL after the parsed 401 when auth retries are disabled. */
@@ -853,8 +1136,28 @@ static int platform_io(void *p, const char *request, char *out, size_t cap) {
     }
   }
 cleanup:
+  finish_response_wait(c);
+  if (ret && (reused || initial_wait_count != c->power.wait_count))
+  {
+    c->conservative = true;
+  }
+  if (h && reusable && ret == 0)
+  {
+    bool saved = save_connection(c, &next, h);
+    if (saved)
+    {
+      h = NULL;
+    }
+  }
   if (h)
-    esp_http_client_cleanup(h);
+  {
+    esp_err_t cleaned = esp_http_client_cleanup(h);
+    (void)cleaned;
+  }
+  if (ret)
+  {
+    discard_connection(c);
+  }
 #ifdef ESP_PLATFORM
   if (proxy_transport)
   {
@@ -1463,6 +1766,16 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
   }
   context_t c = {.id = id, .auth = auth, .transport_diagnostic = transport_diagnostic,
                  .max_http_requests = max_http_requests};
+  if (automatic && !candidate && !capture && transport_diagnostic == QUERY_TRANSPORT_DIAGNOSTIC_NONE)
+  {
+    BaseType_t locked = xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (locked == pdTRUE)
+    {
+      c.optimize = !s_slots[id].retry_full_power && !s_slots[id].failures;
+      BaseType_t unlocked = xSemaphoreGive(s_mutex);
+      (void)unlocked;
+    }
+  }
 #ifdef ESP_PLATFORM
   if (!error)
   {
@@ -1499,6 +1812,7 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
     if (creds && hosts && out)
     {
       int result = aqm_run(script, creds, hosts, started, platform_io, clock_ms, &c, out, 32000);
+      discard_connection(&c);
       if (result == 0)
       {
         size_t length = strlen(out);
@@ -1526,6 +1840,13 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
   report_http_failure(report, &c);
   device_proxy_clear_snapshot(&c.proxy);
 #endif
+  if (c.power.wait_count && !c.conservative)
+  {
+    /* Only local report generation and durable storage remain. Keep the CPU
+     * guard through commit, and let the network worker park the radio now. */
+    bool parked = network_query_wait_begin();
+    (void)parked;
+  }
   cJSON_AddNumberToObject(report, "job", job);
   cJSON_AddBoolToObject(report, "candidate", candidate);
   cJSON_AddNumberToObject(report, "bundle_revision", rev);
@@ -1636,6 +1957,22 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
     cJSON_DeleteItemFromObjectCaseSensitive(report, "data");
   }
   const char *code = text(report, "error");
+  if (automatic && !candidate && !prerequisite_error)
+  {
+    bool tried = c.power.wait_count != 0 || c.power.reuse_count != 0;
+    bool fallback = c.conservative || (tried && !ok);
+    s->retry_full_power = fallback;
+    if (fallback)
+    {
+      c.power.fallback_count++;
+    }
+    portENTER_CRITICAL(&s_stats_lock);
+    s_power_stats.wait_count += c.power.wait_count;
+    s_power_stats.wait_us += c.power.wait_us;
+    s_power_stats.reuse_count += c.power.reuse_count;
+    s_power_stats.fallback_count += c.power.fallback_count;
+    portEXIT_CRITICAL(&s_stats_lock);
+  }
   if (!candidate)
   {
     s->cache_query_attempted = true;
@@ -1653,7 +1990,6 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
   else if (ok)
   {
     s->active_revision = rev;
-    s->failures = 0;
     s->auth_blocked = false;
     s->config_missing = false;
     bool has_quota = management_cache_has_quota(data);
@@ -1716,6 +2052,11 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
       snprintf(s->card.data.caption, sizeof(s->card.data.caption), "%s%s",
                s->card.data.valid ? "STALE / " : "", status);
     }
+  }
+  /* A valid Lua result can still fail quota validation or cache persistence. */
+  if (!candidate && ok)
+  {
+    s->failures = 0;
   }
   if (!candidate && !ok)
   {
@@ -1865,6 +2206,10 @@ static const char *pending_query_wait(const slot_t *slot, const char *prerequisi
   if (s_paused)
   {
     return "QUERY_PAUSED";
+  }
+  if (s_low_battery)
+  {
+    return "LOW_BATTERY";
   }
   if (slot->activating_offline || slot->credential_transition)
   {
@@ -2075,7 +2420,7 @@ static void worker(void *p)
       }
     }
     /* A network request could occupy this worker beyond the short storage retry. */
-    if (!s_paused && cache_account < 0 && !cache_short_retry)
+    if (!s_paused && !s_low_battery && cache_account < 0 && !cache_short_retry)
     {
       for (unsigned offset = 0; offset < limit; offset++)
       {
@@ -2309,7 +2654,8 @@ bool query_schedule_capture(unsigned id, bool candidate, bool capture,
                       s->transport_diagnostic == diagnostic &&
                       s->max_http_requests == max_http_requests;
   bool ok =
-      (s->enabled || candidate) && !s->snapshot_only && !s_paused && !s->activating_offline && !s->credential_transition &&
+      (s->enabled || candidate) && !s->snapshot_only && !s_paused && !s_low_battery &&
+      !s->activating_offline && !s->credential_transition &&
       (join_active || (!s->running && (!s->pending || same_pending)));
   bool queued = false;
   if (ok)
@@ -2487,6 +2833,36 @@ bool query_candidate_passed(unsigned id, uint32_t rev, uint32_t auth)
   xSemaphoreGive(s_mutex);
   return ok;
 }
+void query_set_low_battery(bool blocked)
+{
+  if (!s_mutex)
+  {
+    s_low_battery = blocked;
+    return;
+  }
+  BaseType_t locked = xSemaphoreTake(s_mutex, portMAX_DELAY);
+  if (locked != pdTRUE)
+  {
+    return;
+  }
+  bool changed = s_low_battery != blocked;
+  s_low_battery = blocked;
+  BaseType_t unlocked = xSemaphoreGive(s_mutex);
+  (void)unlocked;
+  if (changed)
+  {
+    wake_query_worker();
+  }
+}
+
+query_power_stats_t query_power_stats(void)
+{
+  portENTER_CRITICAL(&s_stats_lock);
+  query_power_stats_t result = s_power_stats;
+  portEXIT_CRITICAL(&s_stats_lock);
+  return result;
+}
+
 bool query_service_busy(void)
 {
   if (!s_mutex)

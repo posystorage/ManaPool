@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "aqm_ui.h"
 #include "audio.h"
+#include "battery_estimate.h"
 #include "board.h"
 #include "board_cpu.h"
 #include "card_capture.h"
@@ -620,13 +621,23 @@ static void command(aqm_command_t cmd, unsigned provider, void *context) {
     }
     break;
   }
-  case AQM_RAW_TEST: {
+  case AQM_RAW_TEST:
+  {
+    bool absent = board_vbus_absent();
     usb_status_t u = usb_device_status();
-    if (u.connected || !board_vbus_absent() ||
-        audio_status().mode != AUDIO_IDLE)
+    audio_status_t audio = audio_status();
+    if (u.connected || !absent || audio.mode != AUDIO_IDLE)
+    {
       aqm_ui_message("暂不能重启", "请拔掉 USB，并停止音频。");
-    else {
-      if(!ota_service_power_acquire()){aqm_ui_message("固件升级中","请结束升级后再重启。");break;}
+    }
+    else
+    {
+      bool acquired = ota_service_power_acquire();
+      if (!acquired)
+      {
+        aqm_ui_message("固件升级中", "请结束升级后再重启。");
+        break;
+      }
       s_raw_boot = RAW_BOOT_MAGIC;
       s_raw_boot_inv = ~RAW_BOOT_MAGIC;
       esp_restart();
@@ -711,13 +722,29 @@ static void battery_updated(void)
 
 static bool refresh_battery(void)
 {
+  static battery_estimate_t estimate;
   board_voltage_t battery = board_battery_voltage();
-  if (!battery.valid || battery.input_mv == s_data.battery_mv)
+  if (!battery.valid || !battery.calibrated || battery.error != ESP_OK)
   {
     return false;
   }
+  if (!s_data.battery_estimated)
+  {
+    estimate = (battery_estimate_t){0};
+  }
+  else if (battery.sampled_us <= estimate.sampled_us)
+  {
+    return false;
+  }
+  bool external = board_vbus_present();
+  bool querying = query_service_busy();
+  battery_estimate_update(&estimate, battery.input_mv, battery.sampled_us, external, querying);
+  bool changed = !s_data.battery_estimated || s_data.battery_mv != battery.input_mv ||
+                 s_data.battery_percent != estimate.percent;
   s_data.battery_mv = battery.input_mv;
-  return true;
+  s_data.battery_percent = estimate.percent;
+  s_data.battery_estimated = true;
+  return changed;
 }
 
 void ui_prepare_input(void)
@@ -832,9 +859,60 @@ void ui_task_ready(void)
   atomic_store(&s_ui_live,true);
 }
 
+bool ui_lcd_idle_requested(bool standby)
+{
+  bool idle = false;
+  if (standby)
+  {
+    bool moving = aqm_ui_home_moving();
+    bool animating = aqm_ui_home_animating();
+    bool shutdown = power_control_busy();
+    bool updating = ota_service_busy();
+    bool available = st7305_idle_available();
+    idle = available && !moving && !animating && !shutdown && !updating;
+  }
+  aqm_ui_set_idle_scan(idle);
+  return idle;
+}
+
 void ui_tick(unsigned events) {
   static bool data_requested;
   static bool battery_requested;
+  static bool initial_sample = true;
+  static bool warning_visible;
+  bool idle = board_online_standby();
+  if (initial_sample || (events & (UI_EVENT_DATA | UI_EVENT_BATTERY)) != 0)
+  {
+    if (!s_settings_pending && !s_power_pending)
+    {
+      initial_sample = false;
+      power_control_check_battery();
+    }
+  }
+  bool power_busy = power_control_busy();
+  touch_set_idle(idle && !power_busy);
+  bool warning = power_control_low_warning();
+  if (warning)
+  {
+    if (!warning_visible)
+    {
+      warning_visible = true;
+      aqm_ui_low_battery();
+    }
+    return;
+  }
+  if (warning_visible)
+  {
+    warning_visible = false;
+    BaseType_t cleared = xQueueReset(s_keys);
+    (void)cleared;
+    s_wait_release = true;
+    s_data.power_busy = false;
+    aqm_ui_update(&s_data);
+    aqm_ui_open(AQM_HOME);
+    data_requested = true;
+    battery_requested = true;
+  }
   if ((events & UI_EVENT_DATA) != 0)
   {
     data_requested = true;
@@ -924,7 +1002,10 @@ void ui_tick(unsigned events) {
   bool storage_visible = current_page == AQM_STORAGE;
   bool entered_storage = storage_visible && !storage_was_visible;
   storage_was_visible = storage_visible;
-  uint32_t interval = standby && !updating && !querying ? 30000U : 500U;
+  /* A nonblocking card read can miss the final worker notification. Keep
+   * checking a visible spinner until the completed report replaces it. */
+  bool animating = aqm_ui_home_animating();
+  uint32_t interval = standby && !updating && !querying && !animating ? 30000U : 500U;
   bool battery_changed = false;
   if (battery_requested && !moving)
   {

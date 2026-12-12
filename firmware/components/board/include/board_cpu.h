@@ -15,6 +15,8 @@ typedef struct
 
 /* Called from the UI task, after input processing. */
 void board_cpu_set_standby(bool standby);
+/* Keep CPU headroom for background queries. The query worker owns the sleep lock. */
+void board_cpu_set_query_idle(void);
 board_light_sleep_stats_t board_cpu_light_sleep_stats(void);
 /* Called from the key worker, including after a latched GPIO wake pulse. */
 bool board_cpu_take_gpio_wake(void);

@@ -8,6 +8,15 @@ typedef enum
   QUERY_TRANSPORT_DIAGNOSTIC_BLOCKING
 } query_transport_diagnostic_t;
 esp_err_t query_service_init(void);
+/* Stops admission only. In-flight work and the shutdown barrier retain ownership. */
+void query_set_low_battery(bool blocked);
+typedef struct
+{
+  uint32_t wait_count, reuse_count, fallback_count;
+  uint64_t wait_us;
+} query_power_stats_t;
+/* Time eligible for sleep, not CPU sleep residency. */
+query_power_stats_t query_power_stats(void);
 /* Rank automatic queries by the displayed card order and zero-based home page. */
 void query_set_home_priority(const unsigned *slots, unsigned count, unsigned page);
 bool query_schedule(unsigned account,bool candidate,uint32_t *job);

@@ -180,6 +180,33 @@ static time_t query_fixture_time(time_t *out)
     }
     return now;
 }
+#define CONFIG_PM_ENABLE 1
+#define ESP_PM_NO_LIGHT_SLEEP 1
+#define ESP_LOGE(...) ((void)0)
+typedef int esp_pm_lock_handle_t;
+static bool fixture_query_guard;
+
+static esp_err_t esp_pm_lock_create(int type, int argument, const char *name, esp_pm_lock_handle_t *out)
+{
+    assert(type == ESP_PM_NO_LIGHT_SLEEP && !argument && name);
+    *out = 1;
+    return ESP_OK;
+}
+
+static esp_err_t esp_pm_lock_acquire(esp_pm_lock_handle_t handle)
+{
+    assert(handle && !fixture_query_guard);
+    fixture_query_guard = true;
+    return ESP_OK;
+}
+
+static esp_err_t esp_pm_lock_release(esp_pm_lock_handle_t handle)
+{
+    assert(handle && fixture_query_guard);
+    fixture_query_guard = false;
+    return ESP_OK;
+}
+
 #define esp_http_client_init fixture_http_init
 #define esp_http_client_perform fixture_http_perform
 #define esp_http_client_get_status_code fixture_http_status
@@ -194,6 +221,8 @@ static time_t query_fixture_time(time_t *out)
 #define xSemaphoreTake fixture_query_take
 #endif
 #include "../../components/management/query_service.c"
+#undef CONFIG_PM_ENABLE
+#undef ESP_LOGE
 #ifdef AQM_COLD_HOME_FRAME_TEST
 #undef xSemaphoreTake
 #undef esp_timer_get_time
@@ -250,6 +279,10 @@ static struct
     bool empty_json_body;
     bool complete_headers;
     bool expire_after_headers;
+    bool observe_power, permitted, low_power, expect_wait;
+    bool incomplete, persistent, disconnected, prepare_failure;
+    unsigned clients, closed, cleared, prepared;
+    bool host_header, agent_header, auth_header;
     int status;
     esp_err_t result;
     esp_http_client_config_t config;
@@ -262,6 +295,10 @@ static esp_http_client_handle_t fixture_http_init(const esp_http_client_config_t
         return NULL;
     }
     http_fixture.config = *config;
+    http_fixture.clients++;
+    http_fixture.host_header = true;
+    http_fixture.agent_header = true;
+    http_fixture.auth_header = false;
     return &http_fixture;
 }
 
@@ -278,6 +315,7 @@ static int fixture_http_status(esp_http_client_handle_t handle)
 static int fixture_http_cleanup(esp_http_client_handle_t handle)
 {
     assert(handle == &http_fixture);
+    http_fixture.closed++;
     context_t *query = http_fixture.config.user_data;
     if (query->selector)
     {
@@ -304,6 +342,20 @@ static int fixture_http_perform(esp_http_client_handle_t handle)
 {
     assert(handle == &http_fixture);
     unsigned step = http_fixture.requests++;
+    if (http_fixture.observe_power)
+    {
+        assert(fixture_query_guard && !http_fixture.low_power);
+        assert(http_fixture.host_header && http_fixture.agent_header && http_fixture.auth_header);
+        assert(http_fixture.config.disable_auto_redirect && http_fixture.config.max_authorization_retries == -1);
+        esp_http_client_event_t sent = {
+            .event_id = HTTP_EVENT_HEADERS_SENT,
+            .user_data = http_fixture.config.user_data,
+            .client = handle,
+        };
+        esp_err_t sent_result = http_fixture.config.event_handler(&sent);
+        assert(sent_result == ESP_OK);
+        assert(http_fixture.low_power == http_fixture.expect_wait && fixture_query_guard != http_fixture.expect_wait);
+    }
     if (http_fixture.responses[0])
     {
         assert(step < AQM_MAX_HTTP_REQUESTS && http_fixture.responses[step]);
@@ -346,6 +398,10 @@ static int fixture_http_perform(esp_http_client_handle_t handle)
             };
             esp_err_t reported = http_fixture.config.event_handler(&headers);
             assert(reported == ESP_OK);
+            if (http_fixture.observe_power)
+            {
+                assert(fixture_query_guard && !http_fixture.low_power);
+            }
             if (http_fixture.status == 401)
             {
                 const char incomplete_body[] = "{\"error\":";
@@ -443,6 +499,16 @@ esp_err_t network_query_power_acquire(void)
 }
 void network_query_power_release(void)
 {
+    http_fixture.low_power = false;
+}
+bool network_query_wait_begin(void)
+{
+    http_fixture.low_power = http_fixture.permitted;
+    return http_fixture.low_power;
+}
+void network_query_wait_end(void)
+{
+    http_fixture.low_power = false;
 }
 void network_set_query_ready_callback(void (*callback)(void)){(void)callback;}
 bool network_offline_activation_available(void)
@@ -1464,6 +1530,22 @@ static void account_cache_across_oauth_handoff(void)
     puts("PASS v2 cold boot offline without RTC, Lua OAuth rotation, failed write then freeze/flush/reclaim, authorization failure and account recreation isolation");
 }
 
+static void assert_automatic_backoff(unsigned id, const char *error)
+{
+    static const unsigned retries[] = {10, 30, 60, 120, 240, 300, 300};
+    for (unsigned i = 0; i < sizeof(retries) / sizeof(retries[0]); ++i)
+    {
+        run_automatic_query(id);
+        cJSON *result = query_result(id);
+        const char *actual = management_json_string(result, "error");
+        int mismatch = strcmp(actual, error);
+        cJSON_Delete(result);
+        assert(mismatch == 0);
+        uint64_t now = clock_ms(NULL);
+        assert(s_slots[id].due == now + retries[i] * 1000);
+    }
+}
+
 static void partial_and_percent_only_quota(void)
 {
     cJSON_Delete(command_ok("{\"op\":\"credential.copy_static\",\"id\":\"quota_oauth\","
@@ -1506,15 +1588,17 @@ static void partial_and_percent_only_quota(void)
     run_automatic_query(id);
     assert(s_slots[id].card.data.remaining_percent == 37 && s_slots[id].cache_preserved);
     simulated_wall_time = 1800000004;
-    run_automatic_query(id);
-    result = query_result(id);
-    assert(!strcmp(management_json_string(result, "error"), "QUOTA_UNAVAILABLE"));
-    cJSON_Delete(result);
+    assert_automatic_backoff(id, "QUOTA_UNAVAILABLE");
     simulate_reboot();
     assert(s_slots[id].card.data.valid && s_slots[id].card.data.remaining_percent == 37);
     assert(s_slots[id].card.metrics[0].remaining_percent == 28);
     simulated_wall_time = 1800000005;
+    fail_checkpoint_projection = true;
+    assert_automatic_backoff(id, "CACHE_NOT_SAVED");
+    fail_checkpoint_projection = false;
     run_automatic_query(id);
+    uint64_t now = clock_ms(NULL);
+    assert(s_slots[id].failures == 0 && s_slots[id].due == now + 60000);
     assert(s_slots[id].cache_saved && s_slots[id].card.data.remaining_percent < 0);
     assert(!strcmp(s_slots[id].card.metrics[0].tag, "other"));
 
@@ -2704,6 +2788,7 @@ static void verify_boot_priority(void)
 }
 
 #include "snapshot_and_providers.inc"
+#include "query_power.inc"
 
 int main(int argc, char **argv)
 {
@@ -2815,5 +2900,6 @@ int main(int argc, char **argv)
     organization_usage_query();
     snapshot_roundtrip();
     extended_provider_replay();
+    query_power_cases();
     return 0;
 }

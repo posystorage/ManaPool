@@ -74,6 +74,8 @@ typedef struct {
     bool boot_from_deep_sleep, boot_from_power_key, light_sleep_enabled, light_sleep_usb_blocked;
     uint32_t light_sleep_count, light_sleep_seconds;
     int battery_mv, vbus_mv, audio_mode;
+    int battery_percent;
+    bool battery_estimated;
     uint32_t audio_samples, audio_peak, audio_errors, touch_errors, touch_resets, display_frames, te_timeouts;
     uint32_t bus_touch, bus_aux, bus_max_us;
     uint16_t raw_x, raw_y;
@@ -111,10 +113,12 @@ typedef bool (*aqm_home_bitmap_cb_t)(lv_obj_t *current, lv_obj_t *neighbor, unsi
 void aqm_ui_init(const aqm_snapshot_t *snapshot, aqm_command_cb_t callback, void *context);
 void aqm_ui_set_home_page_listener(aqm_home_page_cb_t callback);
 void aqm_ui_update(const aqm_snapshot_t *snapshot);
+void aqm_ui_set_idle_scan(bool enabled);
 void aqm_ui_process(void);
 void aqm_ui_key(aqm_key_t key);
 void aqm_ui_open(aqm_page_t page);
 void aqm_ui_message(const char *title, const char *message);
+void aqm_ui_low_battery(void);
 void aqm_ui_cancel_touch(void);
 aqm_page_t aqm_ui_page(void);
 uint32_t aqm_ui_generation(void);

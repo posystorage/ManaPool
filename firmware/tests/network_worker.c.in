@@ -83,6 +83,18 @@ static esp_err_t esp_sleep_enable_wifi_wakeup(void)
     return ESP_OK;
 }
 static bool on_battery_standby;
+#define CONFIG_BOARD_VBUS_ABSENT_MV 800
+typedef struct
+{
+    bool valid;
+    int input_mv;
+    esp_err_t error;
+} board_voltage_t;
+static board_voltage_t supply = {.valid = true};
+static board_voltage_t board_vbus_voltage(void)
+{
+    return supply;
+}
 static bool fail_power_change, skip_query_ack, stale_query_ack;
 static int radio_power_mode;
 static bool board_online_standby(void)
@@ -446,8 +458,43 @@ static int xQueueReceive(void *q,void *cmd,unsigned ticks){
     else if (phase == 5 && radio_power_mode == WIFI_PS_NONE)
     {
         assert(s_query_power_active);
+        supply.valid = false;
+        bool allowed = network_query_wait_begin();
+        assert(!allowed);
+        supply.valid = true;
+        supply.input_mv = 5000;
+        allowed = network_query_wait_begin();
+        assert(!allowed);
+        supply.input_mv = 0;
+        ota_in_progress = true;
+        allowed = network_query_wait_begin();
+        assert(!allowed);
+        ota_in_progress = false;
+        allowed = network_query_wait_begin();
+        assert(allowed && s_query_waiting && wake_queued);
+        network_query_wait_end();
+        network_status_t current = read_status();
+        update_station_power(&current, fake_us);
+        assert(!s_query_waiting && radio_power_mode == WIFI_PS_NONE);
+        allowed = network_query_wait_begin();
+        assert(allowed);
+        update_station_power(&current, fake_us);
+        assert(s_query_power_active && radio_power_mode == WIFI_PS_MIN_MODEM);
+        on_battery_standby = false;
+        update_station_power(&current, fake_us);
+        assert(radio_power_mode == WIFI_PS_NONE);
+        on_battery_standby = true;
+        update_station_power(&current, fake_us);
+        assert(radio_power_mode == WIFI_PS_MIN_MODEM);
+        network_query_wait_end();
+        update_station_power(&current, fake_us);
+        assert(radio_power_mode == WIFI_PS_NONE);
+        allowed = network_query_wait_begin();
+        assert(allowed);
         network_query_power_release();
-        assert(!s_query_power_active);
+        assert(!s_query_power_active && !s_query_waiting);
+        allowed = network_query_wait_begin();
+        assert(!allowed);
         ++phase;
     }
     else if (phase == 6 && radio_power_mode == WIFI_PS_MIN_MODEM)

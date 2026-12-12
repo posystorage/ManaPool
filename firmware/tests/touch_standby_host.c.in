@@ -3,40 +3,100 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 
 typedef int esp_err_t;
 typedef int BaseType_t;
 typedef int SemaphoreHandle_t;
 typedef int bus_device_t;
+typedef unsigned TickType_t;
+typedef int portMUX_TYPE;
 
 enum { ESP_OK = 0, ESP_ERR_INVALID_STATE = 259, ESP_ERR_TIMEOUT = 263, ESP_ERR_INVALID_RESPONSE = 264 };
-enum { BOARD_TOUCH_INT_GPIO = 17, pdFALSE = 0, pdTRUE = 1 };
+enum { BOARD_TOUCH_INT_GPIO = 17, UI_EVENT_INPUT = 1, pdFALSE = 0, pdTRUE = 1 };
 
+#define CONFIG_TOUCH_RAW_X_MAX 399
+#define CONFIG_TOUCH_RAW_Y_MAX 299
+#define IRAM_ATTR
+#define portYIELD_FROM_ISR() ((void)0)
+#define portMAX_DELAY UINT32_MAX
+#define portMUX_INITIALIZER_UNLOCKED 0
 #define pdMS_TO_TICKS(ms) (ms)
 #define portENTER_CRITICAL(lock) ((void)(lock))
 #define portEXIT_CRITICAL(lock) ((void)(lock))
 
-static const char *TAG = "cst836u";
-static int s_lock;
-static bool s_started, s_pause, s_recover;
-static const bus_device_t s_device = 1;
-static const SemaphoreHandle_t s_irq = 1, s_pause_ack = 2;
+/* INSERT_TOUCH_STATE */
 
-static struct
+static void *controller;
+typedef struct
 {
     struct
     {
         uint8_t command;
         uint8_t argument;
         size_t read_len;
-    } transfers[32];
+        unsigned ms;
+    } transfers[64];
     size_t count;
-    bool online;
+    void *worker;
+    unsigned ms, wait;
+    uint32_t sequence, serviced;
+    bool pending, idle;
+    bool blank_once;
+    uint8_t contacts;
+    uint16_t chip;
     bool irq_enabled;
     bool allow_ack;
     bool paused_acknowledged;
+    esp_err_t identity_result, init_result, report_result, enter_result, exit_result;
     esp_err_t sleep_result;
-} host;
+} host_t;
+static host_t host;
+
+static int64_t esp_timer_get_time(void)
+{
+    return (int64_t)host.ms * 1000;
+}
+
+static void ui_events_post(unsigned events)
+{
+    assert(events == UI_EVENT_INPUT);
+}
+
+static bool board_online_standby(void)
+{
+    return host.idle;
+}
+
+static void board_note_activity(void)
+{
+    host.idle = false;
+}
+
+static int gpio_get_level(int gpio)
+{
+    assert(gpio == BOARD_TOUCH_INT_GPIO);
+    return 1;
+}
+
+static void i2c_bus_touch_irq_from_isr(void)
+{
+    host.sequence++;
+}
+
+static uint32_t i2c_bus_touch_irq_sequence(void)
+{
+    return host.sequence;
+}
+
+static void i2c_bus_touch_serviced(uint32_t sequence, bool down, bool initializing)
+{
+    assert(sequence <= host.sequence);
+    host.serviced = sequence;
+    (void)down;
+    (void)initializing;
+}
 
 static esp_err_t i2c_bus_transfer(bus_device_t device, const uint8_t *tx, size_t tx_len,
                                   uint8_t *rx, size_t rx_len, uint32_t deadline_ms)
@@ -46,6 +106,7 @@ static esp_err_t i2c_bus_transfer(bus_device_t device, const uint8_t *tx, size_t
     assert(host.count < sizeof(host.transfers) / sizeof(host.transfers[0]));
     size_t index = host.count++;
     host.transfers[index].read_len = rx_len;
+    host.transfers[index].ms = host.ms;
     if (tx == NULL)
     {
         assert(tx_len == 0 && rx != NULL && rx_len == 2);
@@ -53,9 +114,38 @@ static esp_err_t i2c_bus_transfer(bus_device_t device, const uint8_t *tx, size_t
         rx[1] = 0;
         return ESP_OK;
     }
-    assert(tx_len == 2 && rx == NULL && rx_len == 0);
+    assert(tx_len == 1 || tx_len == 2);
     host.transfers[index].command = tx[0];
+    if (tx_len == 1)
+    {
+        assert(rx != NULL);
+        if (tx[0] == 0xA6)
+        {
+            assert(rx_len == 6);
+            rx[0] = 0x34;
+            rx[1] = 0x12;
+            rx[2] = 0x56;
+            rx[3] = 0x78;
+            rx[4] = (uint8_t)host.chip;
+            rx[5] = (uint8_t)(host.chip >> 8);
+            return host.identity_result;
+        }
+        assert(tx[0] == 0x02 && rx_len == 5);
+        rx[0] = host.blank_once ? 0 : host.contacts;
+        host.blank_once = false;
+        rx[1] = 0x81;
+        rx[2] = 9;
+        rx[3] = 0;
+        rx[4] = 86;
+        return host.report_result;
+    }
+    assert(rx == NULL && rx_len == 0);
     host.transfers[index].argument = tx[1];
+    if (tx[0] == 0xD0)
+    {
+        assert(tx[1] <= 1 && !host.paused_acknowledged);
+        return tx[1] ? host.enter_result : host.exit_result;
+    }
     if (tx[0] == 0xA5)
     {
         assert(tx[1] == 0x03);
@@ -63,7 +153,7 @@ static esp_err_t i2c_bus_transfer(bus_device_t device, const uint8_t *tx, size_t
         return host.sleep_result;
     }
     assert(tx[0] == 0xAD || tx[0] == 0xAC);
-    return ESP_OK;
+    return host.init_result;
 }
 
 static esp_err_t gpio_intr_disable(int gpio)
@@ -77,47 +167,74 @@ static esp_err_t gpio_intr_enable(int gpio)
 {
     assert(gpio == BOARD_TOUCH_INT_GPIO);
     host.irq_enabled = true;
+    host.paused_acknowledged = false;
     return ESP_OK;
-}
-
-static BaseType_t xSemaphoreTake(SemaphoreHandle_t semaphore, unsigned ticks)
-{
-    assert(semaphore == s_pause_ack);
-    host.paused_acknowledged = ticks != 0 && host.allow_ack && s_pause;
-    return host.paused_acknowledged ? pdTRUE : pdFALSE;
 }
 
 static BaseType_t xSemaphoreGive(SemaphoreHandle_t semaphore)
 {
-    assert(semaphore == s_irq);
+    if (semaphore == s_pause_ack)
+    {
+        assert(s_pause && s_state.paused && !host.irq_enabled);
+        host.paused_acknowledged = true;
+    }
+    else
+    {
+        assert(semaphore == s_irq);
+        host.pending = true;
+    }
     return pdTRUE;
 }
 
-static bool pause_requested(void)
+static void xSemaphoreGiveFromISR(SemaphoreHandle_t semaphore, BaseType_t *woken)
 {
-    return s_pause;
+    BaseType_t result = xSemaphoreGive(semaphore);
+    *woken = result;
 }
 
-typedef struct
+/* The worker and the test run cooperatively on one host thread. Only a
+ * blocking input wait yields to the test. Panel delays use virtual time. */
+static BaseType_t xSemaphoreTake(SemaphoreHandle_t semaphore, unsigned ticks)
 {
-    bool online;
-} touch_snapshot_t;
-
-static touch_snapshot_t touch_snapshot(void)
-{
-    touch_snapshot_t state = {.online = host.online};
-    return state;
+    if (semaphore == s_pause_ack)
+    {
+        if (ticks == 0)
+        {
+            host.paused_acknowledged = false;
+            return pdFALSE;
+        }
+        assert(s_pause);
+        if (host.worker)
+        {
+            SwitchToFiber(host.worker);
+        }
+        else
+        {
+            host.paused_acknowledged = host.allow_ack;
+        }
+        return host.paused_acknowledged ? pdTRUE : pdFALSE;
+    }
+    assert(semaphore == s_irq);
+    if (!host.pending && (ticks == portMAX_DELAY || ticks == 25))
+    {
+        assert(host.worker);
+        host.wait = ticks;
+        SwitchToFiber(controller);
+        assert(host.pending || ticks != portMAX_DELAY);
+    }
+    if (host.pending)
+    {
+        host.pending = false;
+        return pdTRUE;
+    }
+    host.ms += ticks;
+    return pdFALSE;
 }
 
 static void vTaskDelay(unsigned ticks)
 {
     assert(ticks > 0);
-}
-
-static esp_err_t delay_interruptible(uint32_t ms)
-{
-    assert(ms > 0);
-    return ESP_OK;
+    host.ms += ticks;
 }
 
 static const char *esp_err_to_name(esp_err_t result)
@@ -137,12 +254,25 @@ static void log_message(const char *tag, const char *format, ...)
 
 static void reset_host(void)
 {
-    host.count = 0;
-    host.online = true;
+    if (host.worker)
+    {
+        DeleteFiber(host.worker);
+    }
+    host = (host_t){0};
+    host.chip = 0x13;
     host.irq_enabled = true;
     host.allow_ack = true;
-    host.paused_acknowledged = false;
-    host.sleep_result = ESP_OK;
+    s_device = 1;
+    s_irq = 1;
+    s_pause_ack = 2;
+    s_state = (touch_snapshot_t){.online = true};
+    s_input_head = 0;
+    s_input_count = 0;
+    s_input_overrun = false;
+    s_idle = false;
+    s_mode_changed = false;
+    s_d0_uncertain = false;
+    s_power = (touch_power_stats_t){0};
     s_started = true;
     s_pause = false;
     s_recover = false;
@@ -154,6 +284,240 @@ static void assert_write(size_t index, uint8_t command, uint8_t argument)
     assert(host.transfers[index].command == command);
     assert(host.transfers[index].argument == argument);
     assert(host.transfers[index].read_len == 0);
+}
+
+static void assert_read(size_t index, uint8_t reg, size_t length)
+{
+    assert(index < host.count);
+    assert(host.transfers[index].command == reg);
+    assert(host.transfers[index].read_len == length);
+}
+
+static VOID WINAPI run_worker(void *arg)
+{
+    task(arg);
+    assert(false);
+}
+
+static void start_worker(void)
+{
+    s_state.online = false;
+    host.worker = CreateFiber(0, run_worker, NULL);
+    assert(host.worker != NULL);
+    SwitchToFiber(host.worker);
+    assert(host.count == 18 && host.wait == portMAX_DELAY);
+    assert_read(16, 0xA6, 6);
+    assert_read(17, 0x02, 5);
+    bool more = false;
+    touch_snapshot_t state = touch_read_input(true, &more);
+    assert(state.online && !state.pressed && !state.cancelled && !more);
+    host.count = 0;
+}
+
+static void request_idle(bool idle)
+{
+    host.idle = idle;
+    touch_set_idle(idle);
+    assert(host.pending);
+    SwitchToFiber(host.worker);
+}
+
+static void start_in_gesture(void)
+{
+    reset_host();
+    start_worker();
+    request_idle(true);
+    assert(host.count == 1 && host.wait == portMAX_DELAY);
+    assert_write(0, 0xD0, 1);
+    touch_power_stats_t stats = touch_power_stats();
+    assert(stats.identity_valid && stats.chip == 0x13 && stats.firmware == 0x1234);
+    assert(stats.module == 0x56 && stats.project == 0x78);
+    assert(stats.gesture_ack && stats.entered == 1 && !stats.disabled);
+    touch_set_idle(true);
+    assert(!host.pending);
+}
+
+static void send_irq(uint8_t contacts)
+{
+    assert(host.irq_enabled);
+    host.contacts = contacts;
+    touch_isr(NULL);
+    SwitchToFiber(host.worker);
+    assert(host.sequence == host.serviced);
+}
+
+static void test_first_point(bool delayed)
+{
+    start_in_gesture();
+    host.blank_once = delayed;
+    send_irq(1);
+    assert(host.count == (delayed ? 4U : 3U) && host.wait == 25);
+    assert_read(1, 0x02, 5);
+    assert_write(2, 0xD0, 0);
+    if (delayed)
+    {
+        assert_read(3, 0x02, 5);
+        assert(host.transfers[3].ms == host.transfers[2].ms + 15);
+    }
+    touch_power_stats_t stats = touch_power_stats();
+    assert(stats.first_points == 1 && stats.exits == 1 && !stats.gesture_ack);
+    assert(!stats.disabled && !host.idle);
+    send_irq(0);
+    assert(host.wait == portMAX_DELAY);
+    bool more = false;
+    touch_snapshot_t point = touch_read_input(false, &more);
+    assert(more && point.pressed && point.x == 265 && point.y == 86);
+    point = touch_read_input(false, &more);
+    assert(!more && !point.pressed && !point.cancelled);
+}
+
+static void test_replayed_irq(void)
+{
+    start_in_gesture();
+    send_irq(0);
+    assert(host.wait == portMAX_DELAY && host.count == 4);
+    assert_read(1, 0x02, 5);
+    assert_write(2, 0xD0, 0);
+    assert_read(3, 0x02, 5);
+    touch_power_stats_t stats = touch_power_stats();
+    assert(stats.first_points == 0 && stats.exits == 1 && !stats.disabled);
+    assert(s_input_count == 0);
+}
+
+static void test_simultaneous_idle_and_irq(void)
+{
+    reset_host();
+    start_worker();
+    touch_isr(NULL);
+    request_idle(true);
+    assert(host.count == 2 && host.wait == portMAX_DELAY);
+    assert_read(0, 0x02, 5);
+    assert_write(1, 0xD0, 1);
+    request_idle(false);
+    assert(host.count == 3 && host.wait == portMAX_DELAY);
+    assert_write(2, 0xD0, 0);
+}
+
+static void test_wake_and_press_together(void)
+{
+    start_in_gesture();
+    host.contacts = 1;
+    touch_isr(NULL);
+    request_idle(false);
+    assert_read(1, 0x02, 5);
+    assert_write(2, 0xD0, 0);
+    touch_snapshot_t point = touch_snapshot();
+    assert(point.pressed && !point.cancelled);
+    send_irq(0);
+    assert(host.count == 4 && host.wait == portMAX_DELAY);
+    assert_read(3, 0x02, 5);
+}
+
+static void test_missing_identity(esp_err_t result, uint16_t chip)
+{
+    reset_host();
+    host.identity_result = result;
+    host.chip = chip;
+    start_worker();
+    request_idle(true);
+    touch_power_stats_t stats = touch_power_stats();
+    assert(!stats.identity_valid && stats.disabled && host.count == 0);
+    send_irq(1);
+    touch_snapshot_t state = touch_snapshot();
+    assert(state.pressed && state.online);
+}
+
+static void assert_disabled_until_restart(void)
+{
+    size_t previous = host.count;
+    request_idle(false);
+    request_idle(true);
+    touch_power_stats_t stats = touch_power_stats();
+    assert(stats.disabled && !stats.gesture_ack && host.count == previous);
+    send_irq(1);
+    touch_snapshot_t point = touch_snapshot();
+    assert(point.pressed && !point.cancelled);
+}
+
+static void test_enter_failure(void)
+{
+    reset_host();
+    start_worker();
+    host.enter_result = ESP_ERR_TIMEOUT;
+    request_idle(true);
+    assert(host.count == 2 && host.wait == portMAX_DELAY);
+    assert_write(0, 0xD0, 1);
+    assert_write(1, 0xD0, 0);
+    assert(!s_d0_uncertain);
+    assert_disabled_until_restart();
+}
+
+static void test_first_report_failure(esp_err_t result)
+{
+    start_in_gesture();
+    host.report_result = result;
+    send_irq(3);
+    assert_write(2, 0xD0, 0);
+    touch_power_stats_t stats = touch_power_stats();
+    assert(stats.failures == 1 && stats.first_points == 0 && stats.disabled);
+    touch_snapshot_t point = touch_snapshot();
+    assert(!point.pressed && point.cancelled);
+    host.report_result = ESP_OK;
+    send_irq(0);
+    assert_disabled_until_restart();
+}
+
+static void test_manual_recovery(void)
+{
+    start_in_gesture();
+    touch_request_recovery();
+    SwitchToFiber(host.worker);
+    assert_write(1, 0xD0, 0);
+    assert_write(2, 0xAD, 0);
+    assert(host.count == 20);
+    assert_disabled_until_restart();
+}
+
+static void test_gesture_shutdown(esp_err_t exit_result)
+{
+    start_in_gesture();
+    host.exit_result = exit_result;
+    esp_err_t result = touch_pause();
+    assert(result == ESP_OK && s_state.paused && host.paused_acknowledged);
+    assert_write(1, 0xD0, 0);
+    result = touch_enter_deep_sleep();
+    assert(result == ESP_OK && host.count == 3);
+    assert_write(2, 0xA5, 3);
+    if (exit_result == ESP_OK)
+    {
+        /* Model the shared panel reset after a downstream shutdown failure. */
+        result = touch_resume();
+        assert(result == ESP_OK);
+        SwitchToFiber(host.worker);
+        assert_write(3, 0xAD, 0);
+        assert_read(20, 0x02, 5);
+        assert(host.count == 21 && host.irq_enabled && !s_state.paused && s_state.online);
+        send_irq(1);
+        assert(s_state.pressed);
+    }
+}
+
+static void test_uncertain_offline_shutdown(void)
+{
+    start_in_gesture();
+    host.exit_result = ESP_ERR_TIMEOUT;
+    host.init_result = ESP_ERR_INVALID_RESPONSE;
+    request_idle(false);
+    assert_write(1, 0xD0, 0);
+    assert(!s_state.online && s_d0_uncertain && host.wait == portMAX_DELAY);
+    size_t before_pause = host.count;
+    esp_err_t result = touch_pause();
+    assert(result == ESP_OK && host.count == before_pause + 1);
+    assert_write(before_pause, 0xD0, 0);
+    host.sleep_result = ESP_ERR_INVALID_RESPONSE;
+    result = touch_enter_deep_sleep();
+    assert_write(before_pause + 1, 0xA5, 3);
+    assert(result == ESP_ERR_INVALID_RESPONSE);
 }
 
 static void test_resume_after_shutdown_rejected(void)
@@ -189,7 +553,7 @@ static void test_pause_ack_timeout(void)
 static void test_offline_panel(esp_err_t bus_result, esp_err_t expected)
 {
     reset_host();
-    host.online = false;
+    s_state.online = false;
     host.sleep_result = bus_result;
     esp_err_t result = touch_pause();
     assert(result == ESP_OK && s_pause && !host.irq_enabled && host.count == 0);
@@ -238,6 +602,23 @@ static void test_cold_init(void)
 
 int main(void)
 {
+    controller = ConvertThreadToFiber(NULL);
+    assert(controller != NULL);
+    test_first_point(false);
+    test_first_point(true);
+    test_replayed_irq();
+    test_simultaneous_idle_and_irq();
+    test_wake_and_press_together();
+    test_missing_identity(ESP_ERR_TIMEOUT, 0x13);
+    test_missing_identity(ESP_OK, 0);
+    test_missing_identity(ESP_OK, UINT16_MAX);
+    test_enter_failure();
+    test_first_report_failure(ESP_ERR_TIMEOUT);
+    test_first_report_failure(ESP_OK);
+    test_manual_recovery();
+    test_gesture_shutdown(ESP_OK);
+    test_gesture_shutdown(ESP_ERR_TIMEOUT);
+    test_uncertain_offline_shutdown();
     test_resume_after_shutdown_rejected();
     test_pause_ack_timeout();
     test_offline_panel(ESP_OK, ESP_OK);
@@ -247,6 +628,9 @@ int main(void)
     test_online_panel_failure(ESP_ERR_TIMEOUT);
     test_not_started();
     test_cold_init();
-    puts("PASS: CST836U A5 03 after pause, online and offline I2C outcomes, reset recovery and boot initialization");
+    BOOL restored = ConvertFiberToThread();
+    assert(restored);
+    int written = puts("PASS: CST836U worker, D0 first reports, IRQ ordering, failure fallback, A5 shutdown and recovery");
+    assert(written >= 0);
     return 0;
 }

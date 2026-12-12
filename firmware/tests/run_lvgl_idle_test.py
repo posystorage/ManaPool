@@ -1,4 +1,4 @@
-"""Test the actual display worker with deterministic host-side fault injection."""
+"""Exercise the LVGL loop, status icon eligibility and CPU standby policy."""
 import os
 from pathlib import Path
 import subprocess
@@ -18,6 +18,10 @@ power = (root / "components/power_control/power_control.c").read_text(encoding="
 policy_start = power.index("bool power_control_update_idle(")
 policy_end = power.index("\n}\n", policy_start) + 3
 host = host.replace("/* INSERT_POLICY */", power[policy_start:policy_end])
+ui = (root / "components/ui/ui.c").read_text(encoding="utf-8")
+idle_start = ui.index("bool ui_lcd_idle_requested(")
+idle_end = ui.index("\n}\n", idle_start) + 3
+host = host.replace("/* INSERT_LCD_POLICY */", ui[idle_start:idle_end])
 (out / "lvgl_idle.c").write_text(host.replace("/* INSERT_TASK */", source[start:end]), encoding="utf-8")
 vswhere = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
 vs = subprocess.check_output([str(vswhere), "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"], text=True, env=env).strip()

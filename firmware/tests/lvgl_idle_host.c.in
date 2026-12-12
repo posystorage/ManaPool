@@ -22,10 +22,14 @@ typedef struct
 static _Atomic(TaskHandle_t) s_lvgl_task;
 static _Atomic(bool) s_display_running = true;
 static unsigned s_dirty_count;
+static bool s_repaint_requested, s_bitmap_pending;
 static int64_t s_retry_publish_at;
 static bool fake_standby = true, fake_busy, fake_query, fake_animation, flip_ota;
+static bool fake_fault, inject_fault, fake_moving, fake_shutdown, icon;
 static unsigned calls, handlers, updates, input_ready, wait_count, wake_events, posted;
 static unsigned waits[2], network_notifications;
+static unsigned query_idle_calls, activity_calls, draws, icon_updates;
+static bool last_standby;
 static jmp_buf finished;
 static esp_err_t ui_init(void)
 {
@@ -83,6 +87,10 @@ static void ui_tick(unsigned events)
     (void)events;
     updates++;
 }
+static bool power_control_busy(void)
+{
+    return fake_shutdown;
+}
 static bool ota_service_busy(void)
 {
     return fake_busy;
@@ -99,17 +107,57 @@ static bool aqm_ui_home_animating(void)
 {
     return fake_animation;
 }
+static bool aqm_ui_home_moving(void)
+{
+    return fake_moving;
+}
+static bool st7305_idle_available(void)
+{
+    return !fake_fault;
+}
+static void aqm_ui_set_idle_scan(bool idle)
+{
+    assert(updates == icon_updates + 1 && draws == icon_updates);
+    icon_updates++;
+    icon = idle;
+}
+/* INSERT_LCD_POLICY */
+static void st7305_set_standby(bool standby)
+{
+    assert(draws == updates);
+    if (s_repaint_requested || s_bitmap_pending || s_dirty_count)
+    {
+        assert(!standby);
+    }
+    else
+    {
+        assert(standby == (icon && fake_standby));
+    }
+    activity_calls++;
+    last_standby = standby;
+}
 static uint32_t lv_timer_handler(void)
 {
+    assert(icon_updates == updates);
     handlers++;
     return 16;
 }
 static void draw_pending_frame(void)
 {
+    draws++;
+    if (draws == 2)
+    {
+        s_repaint_requested = false;
+        s_bitmap_pending = false;
+    }
 }
 static void board_cpu_set_standby(bool standby)
 {
     (void)standby;
+}
+static void board_cpu_set_query_idle(void)
+{
+    query_idle_calls++;
 }
 typedef struct
 {
@@ -128,6 +176,11 @@ static unsigned ulTaskNotifyTake(int clear, TickType_t delay)
     {
         fake_busy = !fake_busy;
     }
+    if (wait_count == 1 && inject_fault)
+    {
+        assert(last_standby && icon);
+        fake_fault = true;
+    }
     if (wait_count == 2)
     {
         longjmp(finished, 1);
@@ -139,10 +192,15 @@ static void run_case(unsigned events, unsigned busy, bool animation,
                      unsigned expected_handlers, unsigned first_wait, unsigned second_wait)
 {
     calls = handlers = updates = input_ready = wait_count = posted = network_notifications = 0;
+    query_idle_calls = activity_calls = draws = icon_updates = 0;
     fake_standby = true;
     fake_busy = busy == 1 || busy == 4;
     fake_query = busy == 2;
     flip_ota = busy == 3 || busy == 4;
+    fake_fault = false;
+    inject_fault = busy == 5;
+    fake_moving = busy == 6;
+    fake_shutdown = busy == 7;
     fake_animation = animation;
     wake_events = events;
     lvgl_startup_t startup = {1, -1};
@@ -156,7 +214,12 @@ static void run_case(unsigned events, unsigned busy, bool animation,
     assert(input_ready == ((events & UI_EVENT_INPUT) ? 1U : 0U));
     assert(posted == ((events & UI_EVENT_INPUT) ? UI_EVENT_DATA : 0U));
     unsigned expected_network = 1U + (((events & UI_EVENT_INPUT) || flip_ota) ? 1U : 0U);
-    assert(network_notifications == expected_network);
+    assert(network_notifications == (fake_shutdown ? 0U : expected_network));
+    unsigned query_calls = fake_query ? 1U + (fake_standby ? 1U : 0U) : 0U;
+    assert(query_idle_calls == query_calls);
+    assert(activity_calls == 2);
+    assert(last_standby == (fake_standby && !fake_busy && !fake_animation &&
+                            !fake_moving && !fake_fault && !fake_shutdown && !s_dirty_count));
 }
 int main(void)
 {
@@ -167,8 +230,24 @@ int main(void)
     run_case(0, 2, false, 1, 500, 500);
     run_case(UI_EVENT_DATA, 3, false, 2, 30000, 500);
     run_case(UI_EVENT_DATA, 4, false, 2, 500, 30000);
-    run_case(0, false, true, 2, 10, 10);
-    puts("PASS: static standby skips LVGL handler, events wake it, and "
-         "activity retains short pacing");
+    /* A rate fault arrives with a frame notification and no UI event. */
+    run_case(0, 5, false, 2, 30000, 30000);
+    run_case(0, 6, false, 1, 30000, 30000);
+    run_case(0, 7, false, 1, 500, 500);
+    run_case(0, false, true, 2, 500, 500);
+    run_case(0, 2, true, 2, 500, 500);
+    run_case(UI_EVENT_INPUT, 2, true, 2, 500, 10);
+    /* An old frame still owns the panel. Wait for its completion before
+     * the new icon can be submitted. Never start LPM between the two. */
+    s_repaint_requested = true;
+    run_case(0, 0, false, 1, 30000, 30000);
+    s_bitmap_pending = true;
+    run_case(0, 0, false, 1, 30000, 30000);
+    s_dirty_count = 1;
+    s_retry_publish_at = 75000;
+    run_case(0, 0, false, 1, 75, 75);
+    run_case(0, 2, true, 2, 75, 75);
+    int written = puts("PASS: standby icon precedes LCD request, hidden queries stay idle, visible animation and fault redraw");
+    assert(written >= 0);
     return 0;
 }

@@ -7,6 +7,7 @@
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_pm.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -330,6 +331,257 @@ static esp_err_t write_panel_window(const panel_window_t *window, const uint8_t 
     return result;
 }
 
+/* All panel changes use s_refresh_mutex. UI callers only publish intent
+ * under s_stats_lock and never wait for an in-flight SPI transfer. */
+static bool s_idle_requested;
+static bool s_rate_faulted;
+static bool s_lpm_possible;
+static bool s_check_hpm_te;
+static int64_t s_reenter_after;
+static const uint8_t s_c1[] = {0x69, 0x69, 0x69, 0x69};
+static const uint8_t s_c2[] = {0x19, 0x19, 0x19, 0x19};
+static const uint8_t s_c4[] = {0x4B, 0x4B, 0x4B, 0x4B};
+static const uint8_t s_c5[] = {0x19, 0x19, 0x19, 0x19};
+/* Legacy oscillator profile is fixed at nominal 25.5 Hz. */
+enum { BASE_HZ = CONFIG_ST7305_OSC_FIRST_BYTE == 0xA6 ? 16 : 26 };
+/* Only after a changed background frame wakes an idle panel, coalesce
+ * updates within two HPM scans. Initial standby has no software delay. */
+enum { UPDATE_BURST_US = 2 * 1000000 / BASE_HZ };
+static unsigned s_scan_hz = BASE_HZ;
+
+bool st7305_idle_available(void)
+{
+#if CONFIG_ST7305_IDLE_LPM
+    portENTER_CRITICAL(&s_stats_lock);
+    bool available = BASE_HZ == 16 && s_stats.rate_faults == 0;
+    portEXIT_CRITICAL(&s_stats_lock);
+    return available;
+#else
+    return false;
+#endif
+}
+
+void st7305_set_standby(bool standby)
+{
+    if (standby)
+    {
+        standby = st7305_idle_available();
+    }
+    portENTER_CRITICAL(&s_stats_lock);
+    bool changed = standby != s_idle_requested;
+    s_idle_requested = standby;
+    portEXIT_CRITICAL(&s_stats_lock);
+    if (changed && s_refresh_task)
+    {
+        BaseType_t notified = xTaskNotifyGive(s_refresh_task);
+        (void)notified;
+    }
+}
+
+static void record_scan_hz(unsigned hz, bool fault)
+{
+    portENTER_CRITICAL(&s_stats_lock);
+    if (s_scan_hz != hz)
+    {
+        s_stats.rate_changes++;
+    }
+    s_scan_hz = hz;
+    s_stats.scan_hz = hz;
+    if (fault)
+    {
+        s_stats.rate_faults++;
+    }
+    portEXIT_CRITICAL(&s_stats_lock);
+}
+
+static esp_err_t restore_panel_voltages(void)
+{
+    /* Both scan modes use the captured voltage groups. Do not
+     * import bias settings from panels with a different glass stack. */
+    static const uint8_t select = 0;
+    esp_err_t result = write_cmd_data(0xC1, s_c1, sizeof(s_c1));
+    if (result == ESP_OK)
+    {
+        result = write_cmd_data(0xC2, s_c2, sizeof(s_c2));
+    }
+    if (result == ESP_OK)
+    {
+        result = write_cmd_data(0xC4, s_c4, sizeof(s_c4));
+    }
+    if (result == ESP_OK)
+    {
+        result = write_cmd_data(0xC5, s_c5, sizeof(s_c5));
+    }
+    if (result == ESP_OK)
+    {
+        result = write_cmd_data(0xC9, &select, 1);
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return result;
+}
+
+static esp_err_t restore_hpm(void)
+{
+    /* ST7305 §7.11. Stay in HPM for RAM writes. Never hold the TE power
+     * lock or the framebuffer lock during the panel's settling delays. */
+    esp_err_t result = ESP_OK;
+    if (s_lpm_possible)
+    {
+        result = write_cmd(0x38);
+        vTaskDelay(pdMS_TO_TICKS(300));
+        if (result == ESP_OK)
+        {
+            result = restore_panel_voltages();
+        }
+        if (result != ESP_OK)
+        {
+            return result;
+        }
+        s_lpm_possible = false;
+        s_check_hpm_te = true;
+    }
+    return result;
+}
+
+static void recover_panel_rate(void)
+{
+    s_rate_faulted = true;
+    s_panel_valid = false;
+    esp_err_t result = restore_hpm();
+    record_scan_hz(result == ESP_OK ? BASE_HZ : 0, true);
+}
+
+static esp_err_t ensure_hpm(void)
+{
+    if (s_scan_hz == BASE_HZ)
+    {
+        return ESP_OK;
+    }
+    esp_err_t result = restore_hpm();
+    if (result != ESP_OK)
+    {
+        /* Disable LPM after a fault. Retry with the current full
+         * framebuffer, never pulse shared RST. */
+        recover_panel_rate();
+        return ESP_FAIL;
+    }
+    record_scan_hz(BASE_HZ, false);
+    return ESP_OK;
+}
+
+static esp_err_t enter_lpm(uint32_t delivered)
+{
+    /* D8=A6 E9 and B2=02 select 16 Hz in HPM and 1 Hz in LPM.
+     * Preserve these registers and all existing animation timing. */
+    esp_err_t result = restore_panel_voltages();
+    if (result == ESP_OK)
+    {
+        /* Input or a new frame may have arrived during voltage settling. */
+        portENTER_CRITICAL(&s_stats_lock);
+        bool idle = s_idle_requested && delivered == s_stats.requested;
+        portEXIT_CRITICAL(&s_stats_lock);
+        if (!idle)
+        {
+            return ESP_OK;
+        }
+        /* Even a failed SPI transaction may have reached the panel. */
+        s_lpm_possible = true;
+        result = write_cmd(0x39);
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (result != ESP_OK)
+    {
+        recover_panel_rate();
+        return ESP_FAIL;
+    }
+    record_scan_hz(1, false);
+    return ESP_OK;
+}
+
+static TickType_t service_idle_scan(uint32_t delivered)
+{
+    BaseType_t locked = xSemaphoreTake(s_refresh_mutex, portMAX_DELAY);
+    if (locked != pdTRUE)
+    {
+        return portMAX_DELAY;
+    }
+    portENTER_CRITICAL(&s_stats_lock);
+    bool standby = s_idle_requested;
+    bool pending = delivered != s_stats.requested;
+    portEXIT_CRITICAL(&s_stats_lock);
+    TickType_t wait = portMAX_DELAY;
+    esp_err_t result = ESP_OK;
+    if (!standby)
+    {
+        s_reenter_after = 0;
+    }
+    if (!s_paused && !pending && !s_rate_faulted)
+    {
+        if (!standby)
+        {
+            result = ensure_hpm();
+        }
+        else if (s_panel_valid && s_scan_hz != 1)
+        {
+            wait = remaining_ticks(s_reenter_after);
+            if (wait == 0)
+            {
+                s_reenter_after = 0;
+                wait = portMAX_DELAY;
+                result = enter_lpm(delivered);
+            }
+        }
+    }
+    BaseType_t released = xSemaphoreGive(s_refresh_mutex);
+    (void)released;
+    if (result != ESP_OK)
+    {
+        st7305_request_refresh();
+    }
+    return wait;
+}
+
+#if CONFIG_PM_ENABLE
+static esp_pm_lock_handle_t s_te_guard;
+#endif
+
+static esp_err_t start_te_guard(void)
+{
+#if CONFIG_PM_ENABLE
+    /* GPIO6 is not a light-sleep wake source. Keep it out of the board's
+     * key and touch wake replay path. Only actual transfers need the lock. */
+    if (!s_te_guard)
+    {
+        esp_err_t created = esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "lcd_te", &s_te_guard);
+        if (created != ESP_OK)
+        {
+            return created;
+        }
+    }
+    esp_err_t result = esp_pm_lock_acquire(s_te_guard);
+    return result;
+#else
+    return ESP_OK;
+#endif
+}
+
+static void stop_te_guard(int64_t start)
+{
+#if CONFIG_PM_ENABLE
+    esp_err_t result = esp_pm_lock_release(s_te_guard);
+    if (result != ESP_OK)
+    {
+        ESP_LOGW(TAG, "TE power lock release failed: %d", (int)result);
+    }
+    int64_t end = esp_timer_get_time();
+    portENTER_CRITICAL(&s_stats_lock);
+    s_stats.te_guard_us += (uint64_t)(end - start);
+    portEXIT_CRITICAL(&s_stats_lock);
+#else
+    (void)start;
+#endif
+}
+
 static esp_err_t display_reset(void)
 {
     esp_err_t result = gpio_set_level(BOARD_PANEL_RESET_GPIO, 1);
@@ -390,10 +642,6 @@ static void init_cleanup(void) {
 static esp_err_t display_init_sequence(void) {
     static const uint8_t d6[] = {0x17, 0x02};
     static const uint8_t c0[] = {0x11, 0x04};
-    static const uint8_t c1[] = {0x69, 0x69, 0x69, 0x69};
-    static const uint8_t c2[] = {0x19, 0x19, 0x19, 0x19};
-    static const uint8_t c4[] = {0x4B, 0x4B, 0x4B, 0x4B};
-    static const uint8_t c5[] = {0x19, 0x19, 0x19, 0x19};
     static const uint8_t d8[] = {CONFIG_ST7305_OSC_FIRST_BYTE, 0xE9};
     static const uint8_t b3[] = {0xE5, 0xF6, 0x05, 0x46, 0x77, 0x77, 0x77, 0x77, 0x76, 0x45};
     static const uint8_t b4[] = {0x05, 0x46, 0x77, 0x77, 0x77, 0x77, 0x76, 0x45};
@@ -424,10 +672,10 @@ static esp_err_t display_init_sequence(void) {
     CMD_DATA(0xD6, d6);
     CMD_DATA(0xD1, one_01);
     CMD_DATA(0xC0, c0);
-    CMD_DATA(0xC1, c1);
-    CMD_DATA(0xC2, c2);
-    CMD_DATA(0xC4, c4);
-    CMD_DATA(0xC5, c5);
+    CMD_DATA(0xC1, s_c1);
+    CMD_DATA(0xC2, s_c2);
+    CMD_DATA(0xC4, s_c4);
+    CMD_DATA(0xC5, s_c5);
     CMD_DATA(0xD8, d8);
     CMD_DATA(0xB2, b2);
     CMD_DATA(0xB3, b3);
@@ -451,6 +699,10 @@ static esp_err_t display_init_sequence(void) {
     static const uint8_t d0[] = {0xFF};
     CMD_DATA(0xD0, d0);
     CMD(0x38);
+    s_lpm_possible = false;
+    s_check_hpm_te = false;
+    s_reenter_after = 0;
+    record_scan_hz(BASE_HZ, false);
 #undef CMD
 #undef CMD_DATA
     s_compact = true;
@@ -654,8 +906,12 @@ esp_err_t st7305_blank_for_restart(void)
     esp_err_t result = ESP_OK;
     if (!s_sleeping)
     {
-        memset(s_tx_fb, 0xFF, ST7305_FRAMEBUFFER_SIZE);
-        result = write_panel_window(&full_window, s_tx_fb, ST7305_FRAMEBUFFER_SIZE);
+        result = ensure_hpm();
+        if (result == ESP_OK)
+        {
+            memset(s_tx_fb, 0xFF, ST7305_FRAMEBUFFER_SIZE);
+            result = write_panel_window(&full_window, s_tx_fb, ST7305_FRAMEBUFFER_SIZE);
+        }
         s_panel_valid = false;
     }
     xSemaphoreGive(s_refresh_mutex);
@@ -824,7 +1080,7 @@ static bool take_fresh_te(int64_t deadline, uint32_t armed_us, uint32_t *edge_us
         }
         s_used_te = edge;
         uint32_t now = (uint32_t)esp_timer_get_time();
-        if (now - timestamp < ST7305_TE_START_BUDGET_US)
+        if ((int32_t)(timestamp - armed_us) >= 0 && now - timestamp < ST7305_TE_START_BUDGET_US)
         {
             *edge_us = timestamp;
             *edge_number = edge;
@@ -860,7 +1116,10 @@ static esp_err_t refresh_panel(uint32_t te_timeout_ms, bool allow_fallback, uint
     }
     esp_err_t ret = ESP_OK;
     bool sent = false, skipped = false;
+    bool resumed_idle = false;
     bool timed_out = false, te_armed = false;
+    bool guarded = false;
+    int64_t te_start = 0;
     uint32_t wait_us = 0, send_us = 0, request = 0;
     st7305_frame_sample_t sample = {0};
     panel_window_t windows[WINDOW_BAND_COUNT] = {0};
@@ -920,6 +1179,18 @@ static esp_err_t refresh_panel(uint32_t te_timeout_ms, bool allow_fallback, uint
         skipped = true;
         goto done;
     }
+    if (s_scan_hz != BASE_HZ)
+    {
+        resumed_idle = s_scan_hz == 1;
+        ret = ensure_hpm();
+        if (ret != ESP_OK)
+        {
+            goto done;
+        }
+        /* The hardware mode change may outlast the entire TE wait budget. */
+        int64_t settled = esp_timer_get_time();
+        deadline = settled + (int64_t)te_timeout_ms * 1000;
+    }
     if (!s_compact)
     {
         const uint8_t format = 0x11;
@@ -937,7 +1208,14 @@ static esp_err_t refresh_panel(uint32_t te_timeout_ms, bool allow_fallback, uint
         s_stats.stale_te++;
         portEXIT_CRITICAL(&s_stats_lock);
     }
-    int64_t te_start = esp_timer_get_time();
+    ret = start_te_guard();
+    if (ret != ESP_OK)
+    {
+        ret = ESP_FAIL;
+        goto done;
+    }
+    guarded = true;
+    te_start = esp_timer_get_time();
     ret = gpio_intr_enable(BOARD_LCD_TE_GPIO);
     if (ret != ESP_OK)
     {
@@ -951,7 +1229,7 @@ static esp_err_t refresh_panel(uint32_t te_timeout_ms, bool allow_fallback, uint
         if (!ready)
         {
             timed_out = true;
-            if (!allow_fallback)
+            if (!allow_fallback || s_check_hpm_te)
             {
                 ret = ESP_ERR_TIMEOUT;
                 goto done;
@@ -967,6 +1245,7 @@ static esp_err_t refresh_panel(uint32_t te_timeout_ms, bool allow_fallback, uint
         sample.te_to_spi_us = (uint32_t)now - edge_us;
         if (sample.te_to_spi_us < ST7305_TE_START_BUDGET_US)
         {
+            s_check_hpm_te = false;
             wait_us = (uint32_t)(now - te_start);
             break;
         }
@@ -1023,7 +1302,25 @@ done:
             ESP_LOGW(TAG, "TE interrupt mask failed: %d", (int)masked);
         }
     }
+    if (guarded)
+    {
+        stop_te_guard(te_start);
+        /* A missed TE at boot or during ordinary HPM is a frame timeout.
+         * Only a failed check following 0x38 implicates the mode switch. */
+        if (s_check_hpm_te && (timed_out || !te_armed))
+        {
+            /* An ACK-less SPI write may not have restored HPM. Retry the
+             * exit sequence once, then use the original HPM fallback. */
+            s_lpm_possible = true;
+            recover_panel_rate();
+            s_check_hpm_te = false;
+        }
+    }
     end = esp_timer_get_time();
+    if (sent && (resumed_idle || s_reenter_after != 0))
+    {
+        s_reenter_after = end + UPDATE_BURST_US;
+    }
     portENTER_CRITICAL(&s_stats_lock);
     if (sent)
     {
@@ -1124,7 +1421,9 @@ static void refresh_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
         }
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        TickType_t wait = service_idle_scan(delivered);
+        uint32_t notified = ulTaskNotifyTake(pdTRUE, wait);
+        (void)notified;
     }
 }
 esp_err_t st7305_start_refresh_task(void) {
@@ -1172,7 +1471,11 @@ esp_err_t st7305_set_sleep(bool asleep)
     s_sleeping = asleep;
     s_panel_valid = false;
     s_compact = false;
-    esp_err_t ret = write_cmd(asleep ? 0x28 : 0x11);
+    esp_err_t ret = ensure_hpm();
+    if (ret == ESP_OK)
+    {
+        ret = write_cmd(asleep ? 0x28 : 0x11);
+    }
     if (ret == ESP_OK && asleep)
     {
         ret = write_cmd(0x10);

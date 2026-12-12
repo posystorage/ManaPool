@@ -1,5 +1,6 @@
 #include "aqm_ui.h"
 #include "aqm_card.h"
+#include "battery_estimate.h"
 #include "card_layout.h"
 #include <stddef.h>
 #include <stdio.h>
@@ -60,7 +61,6 @@ typedef enum {
     NEXT,
     CARD_A,
     CARD_B,
-    CARD_STATE,
     BACK,
     OPEN_DISPLAY,
     OPEN_INFO,
@@ -142,8 +142,10 @@ static struct {
     aqm_command_t confirm_command;
     char dialog_title[48], dialog_text[256];
     bool confirm;
+    bool low_battery_dialog;
+    bool idle_scan;
     uint32_t generation;
-    lv_obj_t *dynamic, *wifi_setting, *card_state, *card_summary[2];
+    lv_obj_t *dynamic, *wifi_setting;
     lv_obj_t *proxy_state, *proxy_address, *proxy_toggle, *proxy_toggle_label;
     lv_obj_t *storage_flash, *storage_cfg, *storage_sd, *storage_sd_capacity, *storage_slot;
     lv_obj_t *storage_button, *storage_button_label;
@@ -581,22 +583,15 @@ static unsigned wifi_strength(void)
     int rssi = v.snapshot[0].wifi_rssi;
     return rssi >= -60 ? 3 : rssi >= -72 ? 2 : 1;
 }
-static int estimate_battery(int mv)
+static int estimate_battery(const aqm_snapshot_t *data)
 {
-    /* Approximate state of charge from terminal voltage. It varies with load and charging. */
-    if (mv < 2800 || mv > 4500)
+    if (data->battery_estimated)
     {
-        return -1;
+        return data->battery_percent;
     }
-    if (mv <= 3300)
-    {
-        return 0;
-    }
-    if (mv >= 4200)
-    {
-        return 100;
-    }
-    return ((mv - 3300) * 100 + 450) / 900;
+    /* Static previews carry a raw voltage without sample timing. */
+    int percent = battery_percent_from_mv(data->battery_mv, -1);
+    return percent;
 }
 static void refresh_status_icons(void)
 {
@@ -613,8 +608,8 @@ static void refresh_status_icons(void)
     bool power_busy = data->power_busy && !data->ota_busy;
     visible(v.power_status, power_busy);
 
-    int percent = estimate_battery(data->battery_mv);
-    char label[8];
+    int percent = estimate_battery(data);
+    char label[16];
     if (percent < 0)
     {
         snprintf(label, sizeof(label), "--%%");
@@ -663,8 +658,8 @@ static void refresh_status_icons(void)
 #if CONFIG_AQM_STANDBY_ICON
     if (v.standby_icon)
     {
-        visible(v.standby_icon, data->online_standby);
-        if (data->online_standby)
+        visible(v.standby_icon, v.idle_scan);
+        if (v.idle_scan)
         {
             int standby_left = place_status_bitmap(v.standby_icon, standby_glyph, STANDBY_ICON_WIDTH, right);
             right = standby_left - STATUS_GROUP_GAP;
@@ -680,6 +675,19 @@ static void refresh_status_icons(void)
         lv_point_t size;
         lv_text_get_size(&size, "关机中", &ui_font_14, 0, 0, HOME_WIDTH, LV_TEXT_FLAG_NONE);
         lv_obj_set_x(v.power_status, right - size.x);
+    }
+}
+
+void aqm_ui_set_idle_scan(bool enabled)
+{
+    if (v.idle_scan == enabled)
+    {
+        return;
+    }
+    v.idle_scan = enabled;
+    if (v.standby_icon)
+    {
+        refresh_status_icons();
     }
 }
 
@@ -1231,7 +1239,7 @@ static const char *card_position(unsigned slot)
     return slot ? "右" : "左";
 }
 
-static void card_state_text(unsigned slot, bool detail, char *out, size_t size)
+static void card_state_text(unsigned slot, char *out, size_t size)
 {
     static const char *const names[] = {"", "缓存", "待联网", "需授权", "不完整", "快照", "待同步"};
     static const char *const actions[] = {
@@ -1252,40 +1260,10 @@ static void card_state_text(unsigned slot, bool detail, char *out, size_t size)
     const char *position = card_position(slot);
     char date[32];
     bool known = card_date_time(header->updated, 0, "", date, sizeof(date));
-    int length;
-    if (detail)
-    {
-        const char *stamp = known ? date : "时间未知";
-        const char *zone = known ? " UTC" : "";
-        length = snprintf(out, size, "%s · %s  %s%s\n%s", position, names[state], stamp, zone, actions[state]);
-    }
-    else
-    {
-        const char *stamp = known ? date + 6 : "--:--";
-        length = snprintf(out, size, "%s %s %s", position, names[state], stamp);
-    }
+    const char *stamp = known ? date : "时间未知";
+    const char *zone = known ? " UTC" : "";
+    int length = snprintf(out, size, "%s · %s  %s%s\n%s", position, names[state], stamp, zone, actions[state]);
     (void)length;
-}
-
-static void refresh_card_state(void)
-{
-    bool visible = false;
-    for (unsigned i = 0; i < 2; i++)
-    {
-        char line_text[64];
-        card_state_text(i, false, line_text, sizeof(line_text));
-        set_text(v.card_summary[i], line_text);
-        visible = visible || line_text[0];
-    }
-    bool hidden = lv_obj_has_flag(v.card_state, LV_OBJ_FLAG_HIDDEN);
-    if (visible && hidden)
-    {
-        lv_obj_remove_flag(v.card_state, LV_OBJ_FLAG_HIDDEN);
-    }
-    else if (!visible && !hidden)
-    {
-        lv_obj_add_flag(v.card_state, LV_OBJ_FLAG_HIDDEN);
-    }
 }
 
 static void show_card_state(void)
@@ -1293,8 +1271,8 @@ static void show_card_state(void)
     char first[112];
     char second[112];
     char message[240];
-    card_state_text(0, true, first, sizeof(first));
-    card_state_text(1, true, second, sizeof(second));
+    card_state_text(0, first, sizeof(first));
+    card_state_text(1, second, sizeof(second));
     if (first[0] || second[0])
     {
         const char *separator = first[0] && second[0] ? "\n" : "";
@@ -1337,7 +1315,6 @@ static void turn_home(int direction)
         unsigned pages = page_count();
         snprintf(counter, sizeof(counter), "%u / %u", v.home_page + 1, pages);
         set_text(v.dynamic, counter);
-        refresh_card_state();
     }
     else
     {
@@ -1360,13 +1337,6 @@ static void home(lv_obj_t *root)
     }
 
     line(root, 8, 259, 384);
-    lv_obj_t *state = control(root, "card_state", CARD_STATE, 5, 256, 92, 44, false, 0, 0);
-    lv_obj_set_style_bg_opa(state, LV_OPA_TRANSP, 0);
-    lv_obj_t *first = text(state, "", 2, 6, 90, &ui_font_12, false);
-    lv_obj_t *second = text(state, "", 2, 23, 90, &ui_font_12, false);
-    v.card_state = state;
-    v.card_summary[0] = first;
-    v.card_summary[1] = second;
     static const lv_point_precise_t previous[] = {{7, 2}, {2, 8}, {7, 14}};
     static const lv_point_precise_t next[] = {{2, 2}, {7, 8}, {2, 14}};
     lv_obj_t *left = control(root, "previous", PREV, 98, 256, 44, 44, false, 0, 0);
@@ -1727,6 +1697,14 @@ static void power_page(lv_obj_t *root)
 }
 static void dialog(lv_obj_t *root)
 {
+    if (v.low_battery_dialog)
+    {
+        lv_obj_t *title = text(root, "电量低", 16, 90, 368, &ui_font_40, false);
+        lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_t *info = text(root, "即将自动关机，请接入 USB 充电", 16, 168, 368, &ui_font_18, false);
+        lv_obj_set_style_text_align(info, LV_TEXT_ALIGN_CENTER, 0);
+        return;
+    }
     text(root, v.dialog_title, 24, 67, 352, &ui_font_24, false);
     line(root, 24, 107, 352);
     text(root, v.dialog_text, 24, 128, 352, &ui_font_18, false);
@@ -1770,7 +1748,6 @@ static void refresh_data(void) {
     else if (v.page == AQM_HOME)
     {
         refresh_home_cards();
-        refresh_card_state();
         unsigned pages = page_count();
         snprintf(s, sizeof(s), "%u / %u", v.home_page + 1, pages);
     } else if (v.page == AQM_WIFI) {
@@ -1802,7 +1779,7 @@ static void refresh_data(void) {
     }
     else if (v.page == AQM_POWER)
     {
-        int percent = estimate_battery(v.snapshot[0].battery_mv);
+        int percent = estimate_battery(v.snapshot);
         char battery[32], vbus[32], level[16];
         if (v.snapshot[0].battery_mv >= 0)
         {
@@ -1822,7 +1799,7 @@ static void refresh_data(void) {
         }
         if (percent >= 0)
         {
-            snprintf(level, sizeof(level), "%d%%", percent);
+            snprintf(level, sizeof(level), "~%d%%", percent);
         }
         else
         {
@@ -1973,6 +1950,7 @@ static void back(void) {
     build();
 }
 static void root_page(aqm_page_t page) {
+    v.low_battery_dialog = page == AQM_DIALOG && v.snapshot[0].power_busy;
     if (v.page == AQM_DIALOG)
     {
         v.confirm = false;
@@ -2002,6 +1980,14 @@ void aqm_ui_message(const char *title, const char *message) {
     snprintf(v.dialog_text, sizeof(v.dialog_text), "%s", message);
     v.confirm = false;
     push(AQM_DIALOG);
+}
+void aqm_ui_low_battery(void)
+{
+    v.pending = NONE;
+    v.confirm = false;
+    v.confirm_command = AQM_NO_COMMAND;
+    v.snapshot[0].power_busy = true;
+    root_page(AQM_DIALOG);
 }
 void aqm_ui_process(void) {
     action_t a = v.pending;
@@ -2037,9 +2023,6 @@ void aqm_ui_process(void) {
         }
         break;
     }
-    case CARD_STATE:
-        show_card_state();
-        break;
     case CARD_A:
     case CARD_B:
         if (v.home_settling || v.home_dragged)

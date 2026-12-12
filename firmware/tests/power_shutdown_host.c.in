@@ -452,6 +452,15 @@ static const char *esp_err_to_name(esp_err_t error)
     (void)error;
     return "fault";
 }
+static bool low_warning, cable;
+static bool power_control_low_warning(void)
+{
+    return low_warning;
+}
+static bool board_vbus_absent(void)
+{
+    return !cable;
+}
 /* INSERT_SHUTDOWN */
 static void run_case(char failure, const char *expected, power_control_stage_t expected_stage)
 {
@@ -465,7 +474,12 @@ static void run_case(char failure, const char *expected, power_control_stage_t e
     mic_release_fails = false;
     power_control_stage_t stage = POWER_STAGE_NONE;
     esp_err_t result = shutdown_peripherals(&stage);
-    assert(result == (failure == 'R' ? ESP_ERR_TIMEOUT : ESP_FAIL));
+    esp_err_t expected_result = failure == 'R' ? ESP_ERR_TIMEOUT : ESP_FAIL;
+    if (low_warning && cable)
+    {
+        expected_result = ESP_ERR_INVALID_STATE;
+    }
+    assert(result == expected_result);
     assert(stage == expected_stage);
     int comparison = strcmp(trace, expected);
     assert(comparison == 0);
@@ -482,6 +496,12 @@ int main(void)
     assert(release == ESP_OK && elapsed_ms == 185);
     run_case('R', "R", POWER_STAGE_INPUT);
     run_case('Q', "RQ", POWER_STAGE_QUERY);
+    low_warning = true;
+    cable = true;
+    run_case('B', "RQq", POWER_STAGE_NONE);
+    cable = false;
+    run_case('B', "RQNAHTPIDUSBsurithanq", POWER_STAGE_SLEEP);
+    low_warning = false;
     run_case('N', "RQNq", POWER_STAGE_NETWORK);
     run_case('A', "RQNAanq", POWER_STAGE_AUDIO);
     run_case('H', "RQNAHanq", POWER_STAGE_AUDIO);

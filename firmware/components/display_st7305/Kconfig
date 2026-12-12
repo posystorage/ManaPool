@@ -3,6 +3,13 @@ config ST7305_OSC_FIRST_BYTE
     hex "OSCSET first byte (A6: captured panel; 80: previous baseline)"
     range 0x80 0xA6
     default 0xA6
+config ST7305_IDLE_LPM
+    bool "Use 1 Hz panel scan on entry to static online standby"
+    default y
+    help
+        Switch after the standby frame completes. Animation and RAM writes
+        use HPM. Keep the existing A6 oscillator and panel voltages.
+        Disable to keep the panel in its original HPM scan mode at all times.
 config ST7305_SPI_CLOCK_HZ
     int "Panel SPI request Hz (80 MHz source, panel period >=30 ns)"
     range 1000000 33333333

@@ -39,7 +39,14 @@ typedef struct {
     uint32_t pack_us, max_pack_us, te_wait_us, send_us, total_us, max_total_us, actual_spi_khz;
     uint32_t te_edges, te_period_us, late_te, stale_te;
     uint32_t fallback_frames;
+    /* Commanded panel rate, rounded to integer Hz. Zero denotes unknown. */
+    uint32_t scan_hz, rate_changes, rate_faults;
+    uint64_t te_guard_us;
 } st7305_stats_t;
+/* True when this build and panel profile allow LPM and no fault has latched. */
+bool st7305_idle_available(void);
+/* Requests only. The LCD worker serializes transitions with completed frames. */
+void st7305_set_standby(bool standby);
 esp_err_t st7305_start_refresh_task(void);
 void st7305_stop_refresh_task(void);
 /* Runs on the LCD task after a submitted frame is sent or deduplicated. */

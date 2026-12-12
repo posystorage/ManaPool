@@ -2,6 +2,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "board.h"
+#include "power_control.h"
 #include "device_storage.h"
 #include "input.h"
 #include "i2c_bus.h"
@@ -137,7 +138,9 @@ void app_main(void)
     ESP_ERROR_CHECK(entropy);
     ESP_ERROR_CHECK(board_init());
     bool raw_requested = ui_consume_raw_boot_request() || board_button_pressed(BOARD_BUTTON_RIGHT);
-    bool raw = raw_requested && !ota_service_pending_verify();
+    bool pending_verify = ota_service_pending_verify();
+    bool low = power_control_low_candidate();
+    bool raw = raw_requested && !pending_verify && !low;
     esp_err_t resource_result = aqm_resources_init();
     if (resource_result != ESP_OK)
     {
@@ -192,6 +195,11 @@ void app_main(void)
     ret = audio_init();
     if (ret != ESP_OK)
         ESP_LOGW(TAG, "audio: %s", esp_err_to_name(ret));
+    /* Never put a new OTA image to sleep before its local health verdict. */
+    if (!pending_verify)
+    {
+        power_control_boot_check();
+    }
     ret = network_init();
     if (ret != ESP_OK)
         ESP_LOGW(TAG, "network: %s", esp_err_to_name(ret));

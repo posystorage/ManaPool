@@ -31,6 +31,11 @@ static void xSemaphoreGive(int m){locks--;}
 static int display_reset(void){reset_calls++;return ++step==fail_at?ESP_FAIL:ESP_OK;}
 static int display_init_sequence(void){init_calls++;return ++step==fail_at?ESP_FAIL:ESP_OK;}
 static int write_cmd(uint8_t c){return ++step==fail_at?ESP_FAIL:ESP_OK;}
+static esp_err_t ensure_hpm(void)
+{
+    assert(s_paused && locks == 1);
+    return ESP_OK;
+}
 static bool expect_blank;
 static int write_panel_ram(const uint8_t *data, size_t count)
 {

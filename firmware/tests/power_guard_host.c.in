@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <setjmp.h>
 #include <stdio.h>
+#include <stdint.h>
 typedef int esp_err_t;
 typedef int BaseType_t;
 typedef int power_control_stage_t;
@@ -16,6 +17,85 @@ typedef int power_control_stage_t;
 #define portENTER_CRITICAL(lock) ((void)0)
 #define portEXIT_CRITICAL(lock) ((void)0)
 static bool s_busy, ota_locked, guard_locked, fail_guard, fail_task;
+static bool s_low_warning, cable_present, blocked, plug_during_notice, no_sample, bounce, boot_case;
+static int64_t clock_us, requested_at, notice_at;
+static int input_mv;
+static unsigned samples, shutdowns, rendered, blocked_count;
+static void *pending_arg;
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define RTC_DATA_ATTR
+#define ST7305_PIXEL_WHITE 1
+#define ST7305_PIXEL_BLACK 0
+#define ESP_LOGW(...) ((void)0)
+#define pdMS_TO_TICKS(value) (value)
+typedef struct
+{
+    bool valid, calibrated;
+    int input_mv, error;
+    int64_t sampled_us;
+} board_voltage_t;
+static int64_t esp_timer_get_time(void)
+{
+    return clock_us;
+}
+static void vTaskDelay(unsigned ticks)
+{
+    clock_us += ticks * 1000;
+    if (s_low_warning && plug_during_notice && clock_us - notice_at >= 700000)
+    {
+        cable_present = true;
+    }
+}
+static bool board_vbus_present(void)
+{
+    return cable_present;
+}
+static bool board_vbus_absent(void)
+{
+    return !cable_present;
+}
+static int64_t board_battery_request_sample(void)
+{
+    samples++;
+    requested_at = clock_us;
+    return clock_us;
+}
+static board_voltage_t board_battery_voltage(void)
+{
+    bool ready = !no_sample && clock_us - requested_at >= 40000;
+    board_voltage_t sample = {.valid = true, .calibrated = true,
+        .input_mv = bounce && samples == 2 ? 3500 : input_mv,
+        .sampled_us = ready ? clock_us : requested_at - 1};
+    return sample;
+}
+static void query_set_low_battery(bool value)
+{
+    assert(blocked != value && !boot_case);
+    blocked = value;
+    if (value)
+    {
+        blocked_count++;
+    }
+}
+static void board_note_activity(void)
+{
+    notice_at = clock_us;
+}
+static void st7305_clear(int color)
+{
+    assert(color == 1);
+}
+static void st7305_set_pixel(int x, int y, int color)
+{
+    assert(x >= 0 && x < 400 && y >= 0 && y < 300 && !color);
+}
+static esp_err_t st7305_refresh(unsigned timeout)
+{
+    assert(timeout > 0);
+    rendered++;
+    return ESP_OK;
+}
 static power_control_stage_t s_stage;
 static unsigned events;
 static void (*pending_task)(void *);
@@ -47,6 +127,15 @@ static esp_err_t board_cpu_shutdown_guard_release(void)
 static esp_err_t shutdown_peripherals(power_control_stage_t *stage)
 {
     assert(ota_locked && guard_locked);
+    shutdowns++;
+    if (s_low_warning)
+    {
+        assert((boot_case || blocked) && !cable_present && clock_us - notice_at >= 3000000);
+        if (boot_case)
+        {
+            cable_present = true;
+        }
+    }
     *stage = POWER_STAGE_SLEEP;
     return ESP_FAIL;
 }
@@ -57,10 +146,27 @@ static BaseType_t xTaskCreate(void (*fn)(void *), const char *name, unsigned sta
     (void)name; (void)stack; (void)arg; (void)prio; (void)handle;
     if (fail_task) { return 0; }
     pending_task = fn;
+    pending_arg = arg;
     return pdPASS;
 }
 /* INSERT_TASK */
-/* INSERT_REQUEST */
+static void discharge(int mv)
+{
+    clock_us += 6000000;
+    samples = 0;
+    input_mv = mv;
+    pending_task = NULL;
+    power_control_check_battery();
+    if (pending_task)
+    {
+        assert(pending_arg && guard_locked && s_busy);
+        if (setjmp(finished) == 0)
+        {
+            pending_task(pending_arg);
+        }
+    }
+    assert(!blocked && !ota_locked && !guard_locked && !s_busy && !s_low_warning);
+}
 int main(void)
 {
     fail_guard = true;
@@ -79,5 +185,43 @@ int main(void)
     assert(!s_busy && !ota_locked && !guard_locked && s_stage == POWER_STAGE_SLEEP);
     assert((events & UI_EVENT_DATA) != 0);
     puts("PASS: shutdown PM guard covers task lifetime and rolls back on every failed start");
+    shutdowns = 0;
+    discharge(3201);
+    assert(!pending_task);
+    no_sample = true;
+    discharge(3100);
+    no_sample = false;
+    bounce = true;
+    discharge(3190);
+    assert(!shutdowns && !blocked_count);
+    bounce = false;
+    plug_during_notice = true;
+    discharge(3200);
+    assert(cable_present && !shutdowns && blocked_count == 1 && s_low_latched);
+    plug_during_notice = false;
+    discharge(3100);
+    assert(!pending_task);
+    cable_present = false;
+    discharge(3299);
+    assert(shutdowns == 1 && samples == 4);
+    discharge(3300);
+    assert(!pending_task && !s_low_latched);
+    ota_locked = true;
+    input_mv = 3200;
+    clock_us += 6000000;
+    power_control_check_battery();
+    assert(!pending_task && !s_busy && ota_locked);
+    ota_locked = false;
+    discharge(3200);
+    assert(shutdowns == 2 && blocked_count == 3 && s_low_latched);
+    boot_case = true;
+    input_mv = 3260;
+    power_control_boot_check();
+    assert(cable_present && shutdowns == 3 && rendered == 1);
+    cable_present = false;
+    input_mv = 3300;
+    power_control_boot_check();
+    assert(shutdowns == 3 && rendered == 1 && !s_low_latched);
+    puts("PASS: 3200 mV cutoff, 3300 mV deep-sleep recovery, boot warning, USB cancel, stale ADC, OTA and bounce");
     return 0;
 }

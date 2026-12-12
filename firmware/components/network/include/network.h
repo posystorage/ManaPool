@@ -45,6 +45,10 @@ void network_set_query_ready_callback(void (*callback)(void));
 void network_power_policy_changed(void);
 /* Single query worker acquires before network I/O and releases at completion. */
 esp_err_t network_query_power_acquire(void);
+/* Nonblocking hints from the query worker. Only an idle battery-powered STA
+ * may enter modem sleep while an already sent request awaits its response. */
+bool network_query_wait_begin(void);
+void network_query_wait_end(void);
 void network_query_power_release(void);
 bool network_offline_activation_available(void);
 void network_log_dns(const char *context);

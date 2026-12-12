@@ -1,4 +1,5 @@
 #include "power_control.h"
+#include "battery_guard.h"
 #include "audio.h"
 #include "board.h"
 #include "board_cpu.h"
@@ -19,7 +20,16 @@
 static const char *TAG = "power";
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_busy;
+static bool s_low_warning;
 static power_control_stage_t s_stage;
+
+bool power_control_low_warning(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool visible = s_low_warning;
+    portEXIT_CRITICAL(&s_lock);
+    return visible;
+}
 
 bool power_control_busy(void)
 {
@@ -69,6 +79,12 @@ static esp_err_t wait_for_release(void)
 
 bool power_control_update_idle(power_idle_policy_t *policy, bool standby)
 {
+    bool shutting_down = power_control_busy();
+    if (shutting_down)
+    {
+        /* The shutdown guard owns wake-source setup until rollback. */
+        return true;
+    }
     bool updating = ota_service_busy();
     if (!policy->known || standby != policy->standby || updating != policy->updating)
     {
@@ -77,7 +93,14 @@ bool power_control_update_idle(power_idle_policy_t *policy, bool standby)
     }
     bool querying = query_service_busy();
     bool busy = updating || querying;
-    board_cpu_set_standby(standby && !busy);
+    if (standby && querying && !updating)
+    {
+        board_cpu_set_query_idle();
+    }
+    else
+    {
+        board_cpu_set_standby(standby && !busy);
+    }
     return busy;
 }
 
@@ -100,6 +123,18 @@ static esp_err_t shutdown_peripherals(power_control_stage_t *failed_stage)
         *failed_stage = POWER_STAGE_QUERY;
         result = query_quiesce();
         query_paused = result == ESP_OK;
+    }
+    /* A slow in-flight request can outlast the warning. Honour a cable
+     * inserted during the storage barrier before powering peripherals down. */
+    bool low = power_control_low_warning();
+    if (result == ESP_OK && low)
+    {
+        bool unplugged = board_vbus_absent();
+        if (!unplugged)
+        {
+            *failed_stage = POWER_STAGE_NONE;
+            result = ESP_ERR_INVALID_STATE;
+        }
     }
     if (result == ESP_OK)
     {
@@ -253,27 +288,93 @@ static esp_err_t shutdown_peripherals(power_control_stage_t *failed_stage)
     return result;
 }
 
-static void task(void *arg)
+static void low_shutdown(bool boot, power_control_stage_t *stage)
 {
-    (void)arg;
-    power_control_stage_t stage = POWER_STAGE_NONE;
-    esp_err_t result = shutdown_peripherals(&stage);
+    bool confirmed = battery_guard_confirm();
+    if (!confirmed)
+    {
+        return;
+    }
+    if (!boot)
+    {
+        query_set_low_battery(true);
+    }
+    board_note_activity();
+    portENTER_CRITICAL(&s_lock);
+    s_low_warning = true;
+    portEXIT_CRITICAL(&s_lock);
+    if (boot)
+    {
+        battery_guard_boot_message();
+    }
+    else
+    {
+        ui_events_post(UI_EVENT_DATA);
+    }
+    int64_t now = esp_timer_get_time();
+    int64_t deadline = now + 3000000;
+    bool external = false;
+    while (now < deadline)
+    {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        external = board_vbus_present();
+        if (external)
+        {
+            break;
+        }
+        now = esp_timer_get_time();
+    }
+    if (!external)
+    {
+        bool low = battery_guard_still_low();
+        if (low)
+        {
+            esp_err_t result = shutdown_peripherals(stage);
+            (void)result;
+        }
+    }
+    portENTER_CRITICAL(&s_lock);
+    s_low_warning = false;
+    portEXIT_CRITICAL(&s_lock);
+    if (!boot)
+    {
+        query_set_low_battery(false);
+    }
+    battery_guard_recover();
+}
+
+static void finish_shutdown(power_control_stage_t stage)
+{
     esp_err_t guard_result = board_cpu_shutdown_guard_release();
     if (guard_result != ESP_OK)
     {
         stage = POWER_STAGE_SLEEP;
     }
-    (void)result;
     ota_service_power_release();
     portENTER_CRITICAL(&s_lock);
     s_stage = stage;
     s_busy = false;
     portEXIT_CRITICAL(&s_lock);
     ui_events_post(UI_EVENT_DATA);
+}
+
+static void task(void *arg)
+{
+    power_control_stage_t stage = POWER_STAGE_NONE;
+    if (arg)
+    {
+        low_shutdown(false, &stage);
+    }
+    else
+    {
+        esp_err_t result = shutdown_peripherals(&stage);
+        (void)result;
+    }
+    finish_shutdown(stage);
     vTaskDelete(NULL);
 }
 
-esp_err_t power_control_request_shutdown(void)
+static esp_err_t reserve_power(void)
 {
     bool acquired = ota_service_power_acquire();
     if (!acquired)
@@ -300,7 +401,18 @@ esp_err_t power_control_request_shutdown(void)
         ota_service_power_release();
         return guard_result;
     }
-    BaseType_t created = xTaskCreate(task, "power", 4096, NULL, 6, NULL);
+    return ESP_OK;
+}
+
+static esp_err_t start_shutdown(bool automatic)
+{
+    esp_err_t reserved = reserve_power();
+    if (reserved != ESP_OK)
+    {
+        return reserved;
+    }
+    void *arg = automatic ? &s_low_warning : NULL;
+    BaseType_t created = xTaskCreate(task, "power", 4096, arg, 6, NULL);
     if (created != pdPASS)
     {
         portENTER_CRITICAL(&s_lock);
@@ -315,4 +427,61 @@ esp_err_t power_control_request_shutdown(void)
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+esp_err_t power_control_request_shutdown(void)
+{
+    esp_err_t result = start_shutdown(false);
+    return result;
+}
+
+void power_control_boot_check(void)
+{
+    /* A held wake key may make deep sleep impossible. Wait for key release
+     * or external power instead of starting the radio on a depleted cell. */
+    for (;;)
+    {
+        battery_guard_recover();
+        bool low = power_control_low_candidate();
+        if (!low)
+        {
+            return;
+        }
+        bool unplugged = board_vbus_absent();
+        if (!unplugged)
+        {
+            return;
+        }
+        esp_err_t reserved = reserve_power();
+        if (reserved != ESP_OK)
+        {
+            return;
+        }
+        power_control_stage_t stage = POWER_STAGE_NONE;
+        low_shutdown(true, &stage);
+        finish_shutdown(stage);
+        if (stage == POWER_STAGE_NONE)
+        {
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+void power_control_check_battery(void)
+{
+    static int64_t retry_at;
+    bool busy = power_control_busy();
+    if (busy)
+    {
+        return;
+    }
+    battery_guard_recover();
+    bool low = power_control_low_candidate();
+    int64_t now = esp_timer_get_time();
+    if (low && now >= retry_at)
+    {
+        esp_err_t result = start_shutdown(true);
+        retry_at = now + (result == ESP_OK ? 5000000 : 1000000);
+    }
 }

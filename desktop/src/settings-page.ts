@@ -27,7 +27,6 @@ export function mountSettingsPage(h: {
     </div></div>
     <p id="settings-device-query"></p><button id="settings-device-edit">打开账号刷新设置</button>
   </section>
-  <section class="studio-box"><h2>设备显示与连接管理</h2><p>在设备管理中连接和配对设备、安排主页位置与账号顺序。</p><button data-settings-open="devices">打开设备管理</button></section>
   <section class="studio-box proxy-settings" data-proxy-desktop></section>
   <section class="studio-box proxy-settings" data-proxy-device></section>
   <section class="studio-box"><h2>诊断与数据</h2><p>设置导出仅包含桌面刷新偏好与账号 ID，不含认证、查询脚本、连接地址或配对密钥。</p><button id="settings-export">导出刷新设置</button><button data-settings-open="logs">查看运行记录与脱敏诊断</button></section>`;
@@ -97,7 +96,7 @@ export function mountSettingsPage(h: {
   el('account-refresh-reset').onclick = () => { if (selected && confirm('仅将所选账号的桌面覆盖改为跟随全局，保存后生效。继续？')) { el<HTMLSelectElement>('account-refresh-mode').value = 'follow'; markOwn(); } };
   el<HTMLSelectElement>('settings-account').onchange = () => { selected = el<HTMLSelectElement>('settings-account').value; showOwn(); };
   el('settings-device-edit').onclick = () => { h.select(selected); if (h.current() !== selected) { el('account-refresh-status').textContent = '当前操作进行中，请稍后切换账号'; return; } navigate('accounts', 'settings'); el('account-refresh-mode').focus(); };
-  root.querySelectorAll<HTMLElement>('[data-settings-open]').forEach(b => b.onclick = () => navigate(b.dataset.settingsOpen!));
+  root.querySelector<HTMLButtonElement>('[data-settings-open="logs"]')!.onclick = () => navigate('logs');
   el('settings-export').onclick = () => { const url = URL.createObjectURL(new Blob([JSON.stringify(exportRefreshPreferences(h.settings()), null, 2)], { type: 'application/json' })); const a = document.createElement('a'); a.href = url; a.download = 'aqm-refresh-settings.json'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); };
   function update() {
     const selector = el<HTMLSelectElement>('settings-account'); const ids = h.accounts();

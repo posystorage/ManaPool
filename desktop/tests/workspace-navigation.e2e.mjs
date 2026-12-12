@@ -42,6 +42,18 @@ async function launch(accounts, devices) {
         account_display_privacy: true, display_settings: true },
     };
     window.navigationFixture = { calls: [] };
+    // Background checks can read the home arrangement between two pushes.
+    // Scope the account-only assertion to the actual operation.
+    let accountPushStart;
+    document.addEventListener("aqm-push-accounts", () => {
+      accountPushStart = window.navigationFixture.calls.length;
+    });
+    document.addEventListener("aqm-sync-report", ({ detail }) => {
+      if (detail.direction === "push" && accountPushStart !== undefined) {
+        window.navigationFixture.accountPushOps = window.navigationFixture.calls.slice(accountPushStart);
+        accountPushStart = undefined;
+      }
+    });
     window.__TAURI_INTERNALS__ = {
       async invoke(command, args = {}) {
         window.navigationFixture.calls.push({ command, op: args.request?.op });
@@ -169,9 +181,11 @@ try {
   await page.locator("#push-accounts").click();
   await page.waitForFunction(() => document.querySelector("#message").textContent.includes("下发完成"));
   await expectRoute("accounts");
-  const accountPushOps = await page.evaluate(start => window.navigationFixture.calls.slice(start), callIndex);
+  const accountPushOps = await page.evaluate(() => window.navigationFixture.accountPushOps);
   assert(accountPushOps.some(c => c.op === "account.list"));
   assert(!accountPushOps.some(c => c.op?.startsWith("display.")));
+  assert(!await page.evaluate(start => window.navigationFixture.calls.slice(start).some(
+    c => c.op?.startsWith("display.") && c.op !== "display.get"), callIndex));
   const accountSearch = page.locator("#account-search");
   await accountSearch.fill("Codex oauth");
   assert.equal(await page.locator("#accounts [data-account]").count(), 1);
@@ -213,6 +227,10 @@ try {
   await page.locator('[data-page="settings"]').click();
   await expectRoute("settings");
   await checkWidth("settings");
+  const settings = page.locator('[data-page-view="settings"]');
+  assert.equal(await settings.locator('[data-settings-open="devices"]').count(), 0);
+  assert.doesNotMatch(await settings.innerText(), /设备显示与连接管理|打开设备管理/);
+  assert.equal(await settings.locator("[data-proxy-device]").count(), 1);
   await page.locator('[data-settings-open="logs"]').click();
   await expectRoute("logs");
   assert.equal(await page.locator("#diagnostics-account").inputValue(), "acc_navigation_fixture");
@@ -232,18 +250,49 @@ try {
   await page.locator('[data-device-tab="home"]').click();
   await waitForPlan("AQM-123456789ABC");
   const checks = page.locator("#device-sync-checks");
-  assert.notEqual(await checks.getAttribute("open"), null);
+  const summary = checks.locator(":scope > summary");
+  assert.equal(await checks.getAttribute("open"), null);
+  assert(await summary.isVisible());
+  assert(await preview.isHidden());
   assert.match(await syncPush.textContent(), /下发已选的 1 个账号/);
   assert.equal(await page.locator('[data-sync="pull"]').textContent(), "从设备读取");
+  await summary.click();
   assert(await preview.isVisible());
   assert(await checks.getByRole("button", { name: "重新检查" }).isVisible());
-  await checks.locator(":scope > summary").click();
+  await summary.click();
   const pull = page.locator('[data-sync="pull"]');
   await page.waitForFunction(() => !document.querySelector('[data-sync="pull"]').disabled);
+  // A failed direction must remain discoverable without opening the details.
+  await page.evaluate(() => {
+    for (const detail of [
+      { direction: "push", ready: false, summary: "预检失败：设备未响应", notice: "预检失败：设备未响应" },
+      { direction: "pull", ready: true, summary: "仍有可读取的账号", notice: "预检失败 1 项" },
+    ]) document.dispatchEvent(new CustomEvent("aqm-sync-preview", { detail }));
+  });
+  assert(await preview.isHidden());
+  assert(await syncPush.isDisabled());
+  assert(await pull.isEnabled());
+  assert.match(await summary.innerText(), /下发：预检失败：设备未响应/);
+  assert.match(await summary.innerText(), /读取：预检失败 1 项/);
+  await checkWidth("sync preview notices");
+  await page.screenshot({ path: join(results, "device-sync-notices.png") });
+  await summary.press("Enter");
+  await checks.getByRole("button", { name: "重新检查" }).click();
+  await waitForPlan("AQM-123456789ABC");
+  await page.waitForFunction(() => !document.querySelector('[data-sync="pull"]').disabled);
+  assert.equal(await summary.innerText(), "同步预检");
+  assert(await preview.isVisible());
+  await summary.click();
+  await page.locator("#device-query-sync").click();
+  assert(await preview.isVisible());
+  assert(await summary.evaluate(node => node === document.activeElement));
+  await summary.click();
   await pull.click();
   await page.locator("dialog[open]").getByRole("button", { name: "保留桌面配置" }).click();
-  await page.locator("#device-sync-result h3", { hasText: "AQM-123456789ABC" }).waitFor();
+  await page.locator("#device-sync-result h3", { hasText: "读取结果 · AQM-123456789ABC" }).waitFor();
   assert.match(await page.locator("#device-sync-result").innerText(), /保留桌面安排/);
+  assert(await page.locator("#show-sync-history").isVisible());
+  assert(await preview.isHidden());
   await page.locator('[data-device-tab="connection"]').click();
   await page.locator('#v-lan-list option[value="AQM-223456789ABC"]').waitFor({ state: "attached" });
   await page.locator("#v-connect").click();

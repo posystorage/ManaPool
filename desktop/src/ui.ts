@@ -6,12 +6,12 @@ import { sameWorkspacePage, workspaceHistory, pageNames, type WorkspaceRoute } f
 import { dashboardMetricRow, renderDashboard } from "./dashboard";
 import { antigravityQuotaGroups, buildDashboardCard, type DashboardMetric } from "./dashboard-model";
 import type { Account, Draft, Metric } from "./accounts";
-import { emitAppEvent } from "./app-events";
+import { emitAppEvent, type DeploymentPreview } from "./app-events";
 import { supportsDevice } from "./model";
 import { accessOnlyProvider, canRenew, defaultDeployment, deliveryFor, type Delivery } from "./model/providers";
 import { platformNames, loginKind } from "./platforms";
 import { mountAccountWizard, type AccountWizardHooks } from "./account-wizard-view";
-import { brandName, formatLocalDate } from "./overview";
+import { brandName, formatLocalDate, timestampSeconds } from "./overview";
 import type { CredentialStatus } from "./credential-ownership";
 import { readSyncHistory } from "./sync-history";
 import type { mountWorkbench } from "./workbench";
@@ -33,10 +33,10 @@ type ShellHooks = {
   connection: () => string;
   deviceLayoutsAvailable: () => boolean;
   connectionDeviceId: () => string;
+  deviceHasAccount: (id: string) => boolean;
   context?: () => OverviewContext;
   auth?: () => CredentialStatus | undefined;
   authForAccount?: (id: string) => CredentialStatus | undefined;
-  loadAccountAuth?: (id: string) => Promise<unknown>;
   reclaimUnavailableReason?: () => string | undefined;
   reclaim?: () => Promise<void>;
   templatePreview?: (id: string, canvas: HTMLCanvasElement) => Promise<void>;
@@ -60,21 +60,6 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
   ].filter(Boolean).join(" · ");
   const search = el<HTMLInputElement>("#account-search");
   search.addEventListener("input", updateLibrary);
-  let readingAuth = false;
-  async function readMissingAccountAuth() {
-    const load = h.loadAccountAuth;
-    if (!load || readingAuth || navigation.current.page !== "accounts") return;
-    readingAuth = true;
-    try {
-      for (const account of h.accounts()) {
-        if (navigation.current.page !== "accounts") break;
-        if (loginKind(account.provider) !== "key" && !h.authForAccount?.(account.id) &&
-            h.accounts().some(item => item.id === account.id)) await load(account.id).catch(() => {});
-      }
-    } finally {
-      readingAuth = false;
-    }
-  }
   function updateLibrary() {
     const accounts = h.accounts();
     const matches = renderAccountList(list, accounts, {
@@ -236,13 +221,7 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
   document.addEventListener("aqm-task", event => {
     h.message(event.detail.message);
   });
-  let remoteIds: Set<string> | undefined;
-  let remoteDeviceId = "";
-  document.addEventListener("aqm-device-accounts", event => {
-    remoteDeviceId = h.connectionDeviceId();
-    remoteIds = new Set(event.detail.ids);
-    update();
-  });
+  document.addEventListener("aqm-device-accounts", updateDeployment);
   const back = el<HTMLButtonElement>("#nav-back");
   const validRoute = (r: WorkspaceRoute) => r.page !== "account" || h.accounts().some(a => a.id === r.account);
   const accountTabs: Record<string, string> = { overview: "额度概览", settings: "资料与认证", design: "卡片布局" };
@@ -330,7 +309,6 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     breadcrumb();
     back.disabled = !navigation.canGoBack;
     if (r.page === "templates") updateTemplates();
-    if (r.page === "accounts") void readMissingAccountAuth();
     dashboard();
     emitAppEvent("aqm-route-changed", r);
     workspace.scrollTop = scrollPosition.get(scrollKey(r)) ?? 0;
@@ -371,6 +349,12 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
   connectForSync.onclick = () => visit({ page: "devices", tab: "connection" });
   el<HTMLButtonElement>("[data-sync-preview-retry]").onclick = () => emitAppEvent("aqm-sync-preview-retry");
   let otaActive = false;
+  let deploymentPreview: DeploymentPreview | undefined;
+  document.addEventListener("aqm-deployment-preview", ({ detail }) => {
+    deploymentPreview = detail;
+    updateSyncActions();
+    updateDeployment();
+  });
   const syncPreviews: Partial<Record<'push' | 'pull', { summary: string; ready: boolean }>> = {};
   document.addEventListener("aqm-sync-preview", event => {
     syncPreviews[event.detail.direction] = event.detail;
@@ -394,16 +378,17 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     const applyHome = el<HTMLButtonElement>("#apply-home");
     applyHome.disabled = !path || !id || otaActive;
     applyHome.title = applyHome.disabled ? otaActive ? "固件升级完成后可应用" : "请先连接目标设备" : `仅更新 ${id} 的主页安排`;
-    pushAccounts.disabled = !path || otaActive || !canPushAccounts || !syncPreviews.push?.ready;
+    pushAccounts.disabled = !path || !id || otaActive || !canPushAccounts || !deploymentPreview?.ready;
     pushAccounts.title = otaActive ? "固件升级完成后可下发" : !path ? "请先连接设备" :
-      !canPushAccounts ? "没有纳入设备同步的账号" : !syncPreviews.push?.ready ? syncPreviews.push?.summary || "正在检查同步范围…" :
+      !canPushAccounts ? "没有纳入设备同步的账号" : !deploymentPreview?.ready ? deploymentPreview?.summary || "正在检查同步范围…" :
       `将纳入设备同步的账号下发至 ${id}`;
     for (const button of syncActions) {
       const preview = syncPreviews[button.dataset.sync as "push" | "pull"];
       const pushing = button.dataset.sync === "push";
       if (pushing) button.textContent = `下发已选的 ${count} 个账号`;
-      button.disabled = !path || otaActive || !preview?.ready || (pushing && !canPushAccounts);
+      button.disabled = !path || !id || otaActive || !preview?.ready || (pushing && !canPushAccounts);
       button.title = !path ? "请先连接目标设备" : otaActive ? "固件升级完成后可同步" :
+        pushing && !canPushAccounts ? "没有纳入设备同步的账号" :
         button.disabled ? preview?.summary || "正在检查同步范围…" : `目标设备 · ${id}`;
     }
     el<HTMLButtonElement>("[data-sync-preview-retry]").hidden = !path || otaActive;
@@ -457,7 +442,7 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     if (auth.state === "missing") return { summary: "未配置认证", access: "尚未保存访问凭据", refresh: "尚未配置自动续期" };
     if (auth.has_api_key === true) return { summary: "API Key 已保存", access: "API Key 已保存", refresh: "API Key 无需自动续期" };
     const expiry = formatLocalDate(auth.expires_at);
-    const expired = typeof auth.expires_at === "number" && auth.expires_at <= Date.now() / 1000;
+    const expired = accessExpired(auth.expires_at);
     const access = auth.has_access_token === true ? expired ? "AT 已过期" : expiry ? `AT 有效至 ${expiry}` : "AT 已保存 · 有效期未知" : "未配置 AT";
     if (!canRenew(h.current().provider)) return { summary: access, access, refresh: "授权失效后需在桌面重新导入" };
     const refresh = auth.owner ? ({
@@ -528,9 +513,12 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     const refresh = el<HTMLButtonElement>("#overview-refresh");
     refresh.disabled = context.queryState === "loading";
     refresh.textContent = refresh.disabled ? "查询中…" : "在电脑查询";
-    const expires = h.auth?.()?.expires_at;
-    const expired = typeof expires === "number" && expires * (expires > 1e12 ? 1 : 1000) <= Date.now();
+    const expired = accessExpired(h.auth?.()?.expires_at);
     el("#overview-auth").hidden = !expired && h.auth?.()?.state !== "missing" && !/认证|令牌|授权|登录|AUTH_|HTTP_UNAUTHORIZED/.test(context.error ?? "");
+  }
+  function accessExpired(value: unknown) {
+    const expires = timestampSeconds(value);
+    return expires !== undefined && expires * 1000 <= Date.now();
   }
   function updateDeployment() {
     const account = h.current();
@@ -552,17 +540,22 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     deliveryMode.value = mode;
     deployment.checked = canDeploy && (account.deploy_enabled ?? defaultDeployment(provider));
     deployment.disabled = deliveryMode.disabled = !canDeploy || savingDeployment || otaActive;
-    pushCurrent.disabled = deployment.disabled || !deployment.checked || !h.connection() || !h.connectionDeviceId();
+    const eligible = deploymentPreview?.eligible.includes(account.id);
+    const issue = deploymentPreview && Object.hasOwn(deploymentPreview.errors, account.id)
+      ? deploymentPreview.errors[account.id] : deploymentPreview?.summary;
+    pushCurrent.disabled = deployment.disabled || !deployment.checked || !h.connection() || !h.connectionDeviceId() || !eligible;
+    pushCurrent.title = otaActive ? "固件升级完成后可下发" : !deployment.checked ? "请先纳入设备同步"
+      : !h.connectionDeviceId() ? "请先连接目标设备" : !eligible ? issue || "正在检查同步范围…" : "仅下发此账号";
     el("#device-interval-field").hidden = !deployment.checked || mode === "snapshot";
     const target = h.connectionDeviceId();
     const impact = mode === "snapshot" ? "只同步已查询的额度和卡片，设备不会独立查询。"
       : mode === "access" ? provider === "copilot" ? "复制 GitHub 根访问令牌，失效后需重新导入。" : "复制访问凭据，失效后需从电脑更新。"
       : canRenew(provider) ? "下发时可能向设备移交续期权，电脑保留只读查询能力。"
       : provider === "openai-usage" ? "将复制组织 Admin API Key，请核对目标设备。" : "将复制 API Key，设备可独立查询。";
-    const currentDevice = remoteDeviceId && remoteDeviceId === h.connectionDeviceId();
+    const precheck = target && !otaActive && !eligible ? (issue || "正在检查同步范围…") + " " : "";
     deploymentNote.textContent = !canDeploy ? "仅桌面" : deployment.checked
-      ? `${otaActive ? "固件升级中。" : target ? `目标设备 · ${target}。` : "请先连接目标设备。"}${impact}`
-      : currentDevice && remoteIds?.has(account.id)
+      ? `${otaActive ? "固件升级中。" : target ? `目标设备 · ${target}。` : "请先连接目标设备。"}${precheck}${impact}`
+      : target && h.deviceHasAccount(account.id)
       ? "上次读取时，当前设备仍有副本。批量同步会跳过此账号，可在资料与认证中从设备移除。"
       : "批量同步会跳过此账号。设备已有副本仍会保留，可在资料与认证中从设备移除。";
   }
@@ -579,7 +572,6 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     updateSyncActions();
     dashboard();
     updateLibrary();
-    void readMissingAccountAuth();
     updateDiagnostics();
     updateDeployment();
     renderOverviewPanel();
@@ -602,7 +594,7 @@ export function mountDesktopShell(root: HTMLElement, h: ShellHooks) {
     updateSyncActions();
     updateDeployment();
     updateLibrary();
-    homeArrangement.update();
+    if (h.ready?.() !== false) homeArrangement.update();
     updateReclaimButton();
   };
   document.addEventListener("aqm-config", updateConnection);

@@ -42,21 +42,23 @@ export function renderDeviceWorkspace() {
       </div>
       <div class="device-workspace-panel" data-device-panel="home" hidden>
         <section class="studio-box device-sync-section">
-          <h2>设备账号与同步</h2>
+          <div class="studio-between">
+            <h2>设备账号与同步</h2>
+            <button type="button" id="show-sync-history" hidden>查看同步详情</button>
+          </div>
           <div class="toolbar device-sync-actions">
             <p id="device-sync-target" class="device-arrangement-note">请先连接目标设备。</p>
             <button type="button" data-sync-connect>去连接设备</button>
-            <button type="button" data-sync="push" class="primary" aria-describedby="device-sync-target" disabled>下发已选账号</button>
-            <button type="button" data-sync="pull" aria-describedby="device-sync-target" disabled>从设备读取</button>
+            <button type="button" data-sync="push" class="primary" aria-describedby="device-sync-target sync-notice-push" disabled>下发已选账号</button>
+            <button type="button" data-sync="pull" aria-describedby="device-sync-target sync-notice-pull" disabled>从设备读取</button>
           </div>
-          <details id="device-sync-checks" open>
-            <summary>同步预检</summary>
+          <details id="device-sync-checks">
+            <summary>同步预检<span id="sync-notice-push" role="status"></span><span id="sync-notice-pull" role="status"></span></summary>
             <div id="device-sync-preview">
               <section data-preview="push"><h3>下发预检</h3><p role="status"></p><details hidden><summary>查看逐项范围</summary><ul></ul></details></section>
               <section data-preview="pull"><h3>读取预检</h3><p role="status"></p><details hidden><summary>查看逐项范围</summary><ul></ul></details></section>
             </div>
             <button type="button" data-sync-preview-retry>重新检查</button>
-            <button id="show-sync-history" hidden>查看同步详情</button>
           </details>
           <div id="device-sync-result" aria-live="polite"></div>
         </section>
@@ -105,6 +107,11 @@ export function mountDeviceWorkspace(root: HTMLElement) {
   if (!page) return;
   const tabs = page.querySelectorAll<HTMLButtonElement>("[data-device-tab]");
   const panels = page.querySelectorAll<HTMLElement>("[data-device-panel]");
+  document.addEventListener("aqm-sync-preview", ({ detail }) => {
+    const { direction, notice } = detail;
+    const label = direction === "push" ? "下发" : "读取";
+    page.querySelector<HTMLElement>(`#sync-notice-${direction}`)!.textContent = notice ? `${label}：${notice}` : "";
+  });
   const show = (tab: string | undefined) => {
     const selected = tab === "sync" ? "home" :
       tab === "home" || tab === "maintenance" ? tab : "connection";

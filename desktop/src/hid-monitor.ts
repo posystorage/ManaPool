@@ -7,6 +7,11 @@ export type DeviceHello = {
 };
 
 type Target = { path: string; generation: number; deviceId?: string; presenceDeviceId?: string };
+function supportsSession(hello: DeviceHello): boolean {
+  return hello.protocol === 3 && !!hello.device_id && hello.capabilities?.records === true &&
+    hello.capabilities.desktop_session === true;
+}
+
 type MonitorHooks = {
   target: () => Target;
   paused: () => boolean;
@@ -26,6 +31,7 @@ export class HidMonitor {
   private readonly hooks: MonitorHooks;
   private running = false;
   private nextLanDiscovery = 0;
+  private usbRetry = new Map<string, { serial: string; due: number }>();
   private health = { generation: -1, due: 0, failures: 0 };
   private missing = { generation: -1, count: 0 };
 
@@ -50,6 +56,9 @@ export class HidMonitor {
           devices = await h.discover();
           if (!current()) return;
           enumerated = true;
+          for (const [path, previous] of this.usbRetry) {
+            if (!devices.some(d => d.path === path && d.serial === previous.serial)) this.usbRetry.delete(path);
+          }
           h.devices(devices);
         } catch {
           // Enumeration failure is not evidence that a device was removed.
@@ -58,23 +67,31 @@ export class HidMonitor {
       if (!current()) return;
 
       if (!target.path) {
-        if (h.paused()) return;
-        if (h.autoConnect && !h.autoConnect()) return;
+        const available = () => current() && !h.target().path && !h.paused() && (h.autoConnect?.() ?? true);
+        if (!available()) return;
         for (const device of devices) {
-          let hello: DeviceHello;
+          const { path, serial } = device;
+          if (now < (this.usbRetry.get(path)?.due ?? 0)) continue;
           try {
-            hello = await h.hello(device.path);
+            const hello = await h.hello(path);
+            if (!available()) return;
+            if (!supportsSession(hello)) {
+              // Keep older boards selectable, but don't repeatedly try to claim
+              // a session they cannot provide. Recheck after a firmware change.
+              this.usbRetry.set(path, { serial, due: now + 10_000 });
+              continue;
+            }
+            await h.connect(path, hello);
+            this.usbRetry.delete(path);
+            return;
           } catch {
-            if (!current()) return;
-            continue;
+            if (!available()) return;
+            this.usbRetry.set(path, { serial, due: now + 2_000 });
           }
-          if (current() && !h.paused()) await h.connect(device.path, hello);
-          return;
         }
         if (h.discoverLan && now >= this.nextLanDiscovery) {
           this.nextLanDiscovery = now + 5_000;
           const candidates = await h.discoverLan();
-          const available = () => current() && !h.target().path && !h.paused() && (h.autoConnect?.() ?? true);
           if (!available()) return;
           const preferred = h.preferredLanId?.();
           const candidate = candidates.find(device => device.device_id === preferred)
@@ -82,7 +99,7 @@ export class HidMonitor {
           if (!candidate) return;
           const path = `lan://${candidate.device_id}@${candidate.host}`;
           const hello = await h.hello(path);
-          if (available() && hello.device_id === candidate.device_id) await h.connect(path, hello);
+          if (available() && hello.device_id === candidate.device_id && supportsSession(hello)) await h.connect(path, hello);
         }
         return;
       }

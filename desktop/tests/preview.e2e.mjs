@@ -8,6 +8,7 @@ try {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1' ? route.continue() : route.abort());
+  await page.clock.install({ time: new Date("2026-10-20T00:00:00Z") });
   await page.addInitScript(() => {
     const accounts = ["a", "b"].map((x) => ({
       id: "acc_" + x,
@@ -23,6 +24,11 @@ try {
       remark: "",
       enabled: true,
     });
+    accounts.push({ ...accounts[2], id: "acc_d", provider: "claude", account_name: "d@example.test" });
+    accounts.push({ ...accounts[2], id: "acc_e", provider: "grok", account_name: "e@example.test" });
+    const sessions = new Map();
+    const auth = window.auth = { polls: [], completed: [], cancellations: [], replies: [] };
+    document.addEventListener("aqm-auth-changed", event => auth.completed.push(event.detail?.account));
     window.__TAURI_INTERNALS__ = {
       invoke: async (command, args) => {
         if (command === "desktop_auto_refresh_allowed") return false;
@@ -31,10 +37,32 @@ try {
           return "test-results/diagnostic.json";
         }
         if (command === "account_list") return accounts;
+        if (command === "devices" || command === "lan_discover") return [];
+        if (command === "credential_status") return { state: "missing" };
+        if (command === "oauth_profiles") return [{ provider: "claude" }, { provider: "antigravity" }];
+        if (command === "oauth_start" || command === "provider_login_start") {
+          const session = "fixture-" + sessions.size;
+          sessions.set(session, args.account);
+          return { session, manual: args.account === "acc_d", expires_in: auth.ttl ?? 300 };
+        }
+        if (command === "oauth_cancel" || command === "provider_login_cancel") {
+          auth.cancellations.push(sessions.get(args.session));
+          return;
+        }
+        if (command === "oauth_finish" || command === "provider_login_status") {
+          const account = sessions.get(args.session);
+          auth.polls.push(account);
+          const reply = auth.replies.shift();
+          if (reply === "hold") return new Promise(resolve => {
+            auth.complete = () => resolve({ state: "complete", account });
+          });
+          if (reply === "invalid") throw Error("OAUTH_INVALID_CALLBACK");
+          if (reply === "expired") throw Error("PROVIDER_LOGIN_SESSION");
+          return { state: reply ?? "waiting", account, callback_received: !!args.callbackUrl };
+        }
         if (
           command === "templates_migrate_v3" ||
-          command === "templates_read" ||
-          command === "oauth_profiles"
+          command === "templates_read"
         )
           return [];
         if (command === "run_query")
@@ -167,6 +195,15 @@ try {
   // Persist the initiating account's terminal result even while another account
   // is visible; neither a failed report nor an IPC failure may leave it loading.
   const saved = id => page.evaluate(id => JSON.parse(localStorage.getItem('aqm.account-drafts'))[id], id);
+  await page.locator("#v-live").evaluate(el => el.click());
+  await page.waitForFunction(() => window.pendingQuery);
+  await select("b");
+  const beforeBusy = await saved("acc_b");
+  await page.locator("#v-live").evaluate(el => el.click());
+  await page.waitForFunction(() => document.querySelector("#message").textContent.includes("正在查询"));
+  assert.deepEqual(await saved("acc_b"), beforeBusy, "A rejected click must leave B's state untouched");
+  await page.evaluate(r => { window.pendingQuery(r); delete window.pendingQuery; }, result);
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("aqm.account-drafts")).acc_a.queryState === "success");
   for (const outcome of ['success', 'report-error', 'ipc-error']) {
     await select('a');
     await page.locator('#v-live').evaluate(el => el.click());
@@ -377,9 +414,123 @@ try {
       .textContent.includes("生成失败"),
   );
   assert.equal(await page.locator("#card.preview-ready").count(), 0);
+  await page.evaluate(() => { window.holdEditor = false; });
+  const settings = async id => {
+    await select(id);
+    await page.locator('[data-account-tab="settings"]').click();
+  };
+  const login = page.locator("#oauth-login"), restart = page.locator("#oauth-restart");
+  const cancel = page.locator("#oauth-cancel"), finish = page.locator("#oauth-finish");
+  await settings("c");
+  assert(await restart.isHidden());
+  await page.evaluate(() => { window.auth.replies.push("hold"); });
+  await login.click();
+  await page.waitForFunction(() => window.auth.complete);
+  await settings("d");
+  assert(await restart.isHidden());
+  await page.evaluate(() => window.auth.complete());
+  assert.deepEqual(await page.evaluate(() => window.auth.completed), ["acc_c"]);
+  assert(await login.isVisible());
+  await settings("c");
+  assert(await restart.isHidden());
+  assert.match(await page.locator("#oauth-state").textContent(), /授权成功/);
+
+  // Manual Claude callbacks must not race a background status check.
+  await settings("d");
+  await login.click();
+  await finish.waitFor();
+  await settings("c");
+  assert(await finish.isHidden());
+  await settings("d");
+  assert(await restart.isVisible() && await finish.isVisible());
+  await page.clock.fastForward(2000);
+  assert.deepEqual(await page.evaluate(() => window.auth.polls), ["acc_c"]);
+  await page.evaluate(() => window.auth.replies.push("invalid", "waiting", "complete"));
+  await page.locator("#v-callback").fill("fixture-invalid");
+  await finish.click();
+  await page.clock.fastForward(2000);
+  assert.deepEqual(await page.evaluate(() => window.auth.polls), ["acc_c", "acc_d"]);
+  await page.locator("#v-callback").fill("fixture-code#fixture-state");
+  await finish.click();
+  await finish.waitFor({ state: "hidden" });
+  assert.equal(await page.locator("#v-callback").inputValue(), "");
+  await page.clock.fastForward(2000);
+  await login.waitFor();
+  assert.deepEqual(await page.evaluate(() => window.auth.completed), ["acc_c", "acc_d"]);
+  assert(await restart.isHidden() && await cancel.isHidden());
+  await page.evaluate(() => { window.auth.ttl = 3; });
+  await login.click();
+  await finish.waitFor();
+  await page.clock.fastForward(4000);
+  await login.waitFor();
+  assert.match(await page.locator("#oauth-state").textContent(), /超时/);
+
+  // Cancellation, a late successful reply and a backend-expired session all stop polling.
+  await settings("e");
+  await page.evaluate(() => { window.auth.ttl = 300; window.auth.replies.push("hold", "expired"); });
+  await login.click();
+  await cancel.click();
+  await login.waitFor();
+  await page.evaluate(() => window.auth.complete());
+  await login.click();
+  await page.waitForFunction(() => document.querySelector("#oauth-state").textContent.includes("超时"));
+  await page.clock.fastForward(5000);
+  assert.deepEqual(await page.evaluate(() => window.auth.cancellations), ["acc_e"]);
+  assert.deepEqual(await page.evaluate(() => window.auth.polls), ["acc_c", "acc_d", "acc_d", "acc_d", "acc_e", "acc_e"]);
+  assert.deepEqual(await page.evaluate(() => window.auth.completed), ["acc_c", "acc_d"]);
+
+  // Isolate the workbench's own refresh notification from the sync module's listeners.
+  const writes = await page.evaluate(async () => {
+    const { mountWorkbench } = await import("/src/workbench.ts");
+    const fixture = document.querySelector("#app").cloneNode(true);
+    const get = id => fixture.querySelector("#" + id);
+    const metadata = { id: "fixture", provider: "deepseek", enabled: true, account_name: "test", remark: "" };
+    const layout = JSON.parse(localStorage.getItem("aqm.account-drafts")).acc_a.layout;
+    const events = [];
+    let fail = false, pending;
+    const retry = () => events.push("retry");
+    document.addEventListener("aqm-sync-preview-retry", retry);
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command !== "device_request") return invoke(command, args);
+      if (args.path !== "fixture-only") throw Error("unexpected device target");
+      if (args.request.op === "hello") return { ok: true, result: { protocol: 3, device_id: "test-board" } };
+      if (args.request.op === "record.get") return { ok: true, result: { revision: 0 } };
+      if (args.request.op !== "record.put") throw Error("unexpected operation");
+      events.push("candidate");
+      if (fail) throw Error("interrupted");
+      return { ok: true, result: { revision: 1 } };
+    };
+    try {
+      mountWorkbench(fixture, {
+        state: () => ({ account: metadata.id, metadata, provider: metadata.provider, layout,
+          deviceId: "test-board", path: "fixture-only", script: "return function() end" }),
+        queryOptions: () => ({}),
+        oauth: { panel: get("oauth-auth"), status: get("oauth-state"), login: get("oauth-login"),
+          finish: get("oauth-finish"), cancel: get("oauth-cancel"), restart: get("oauth-restart") },
+        syncAccount: async () => { events.push("account"); return 1; },
+        pushAccount: async () => { events.push("push"); if (fail) throw Error("interrupted"); },
+        work: run => pending = run().catch(error => events.push(error.message)),
+      });
+      for (fail of [false, true]) {
+        get("v-stage").click();
+        await pending;
+        get("v-activate").click();
+        await pending;
+      }
+      return events;
+    } finally {
+      window.__TAURI_INTERNALS__.invoke = invoke;
+      document.removeEventListener("aqm-sync-preview-retry", retry);
+    }
+  });
+  assert.deepEqual(writes, [
+    "account", "candidate", "retry", "push", "retry",
+    "account", "candidate", "retry", "interrupted", "push", "retry", "interrupted",
+  ]);
   assert.deepEqual(errors, []);
   console.log(
-    "PASS preview races, Antigravity initialization states and partial quota display",
+    "PASS preview races, quota display, account-bound OAuth, cancellation and diagnostic write notifications",
   );
 } finally {
   await browser.close();

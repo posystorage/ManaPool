@@ -17,9 +17,9 @@ try {
   await server.listen();
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
   browser = await chromium.launch({ channel: process.env.AQM_BROWSER ?? 'msedge', headless: true });
-  for (const mode of ['schema', 'storage', 'timeout', 'identity', 'ota', 'display-only']) {
+  for (const mode of ['schema', 'storage', 'timeout', 'identity', 'ota', 'display-only', 'conflict-change']) {
     for (const direction of ['push', 'pull']) {
-      if (mode === 'display-only' && direction === 'pull') continue;
+      if (['display-only', 'conflict-change'].includes(mode) && direction === 'pull') continue;
       const context = await browser.newContext();
       try {
         const page = await context.newPage();
@@ -39,6 +39,7 @@ try {
           if (direction === 'push') snapshots[0].metadata.remark = 'desktop change';
           const ops = [], reports = [], previews = [], merges = [];
           let target = 'fixture';
+          let displayRevision = 1;
           window.__TAURI_INTERNALS__ = { invoke: async (command, values) => {
             if (mode === 'display-only' && command !== 'device_request') throw Error('unexpected credential change');
             if (command === 'credential_transfer') return { owner: 'desktop', revision: 1, changed: false };
@@ -67,6 +68,7 @@ try {
                 if (mode !== 'display-only' || req.value.home_left !== 'one' || req.value.home_right !== 'two') throw Error('wrong arrangement');
                 result = {revision:1}; break;
               case 'display.get':
+                if (mode === 'conflict-change') return {ok:true, result:{revision:displayRevision,value:{order:['two','one'],home_left:null,home_right:null}}};
                 if (mode === 'display-only') return {ok:true, result:{revision:0,value:{order:[],home_left:null,home_right:null}}};
                 if (mode === 'identity') { target = 'changed'; throw Error('DEVICE_ID_MISMATCH'); }
                 if (mode === 'ota') { window.dispatchEvent(new CustomEvent('aqm-ota-active', { detail: true })); throw Error('STORAGE_READ_FAILED'); }
@@ -82,7 +84,10 @@ try {
           const sync = mountSync({ path: () => 'fixture-hid', target: () => ({ id: 'fixture', generation: 1 }),
             snapshots: () => snapshots, merge: async snapshot => { merges.push(snapshot.metadata.id); snapshots.push(snapshot); }, work: fn => fn(), message: () => {},
             display: () => ({ order: ['one', 'two'], home_left: 'one', home_right: 'two' }),
-            mergeDisplay: () => { throw Error('unexpected display write'); }, resolveConflict: async () => 'local' });
+            mergeDisplay: () => { throw Error('unexpected display write'); }, resolveConflict: async () => {
+              if (mode === 'conflict-change') ++displayRevision;
+              return 'local';
+            } });
           if (mode === 'schema' || mode === 'storage') await new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(Error('Sync preview did not finish')), 10000);
             const finish = ({ detail }) => {
@@ -95,10 +100,13 @@ try {
             document.dispatchEvent(new CustomEvent('aqm-route-changed', { detail: { page: 'devices', tab: 'home' } }));
           });
           let error;
-          try { await (mode === 'display-only' ? sync.applyHome() : direction === 'push' ? sync.pushAll() : sync.pullAll()); } catch (e) { error = String(e); }
+          try { await (['display-only', 'conflict-change'].includes(mode) ? sync.applyHome() : direction === 'push' ? sync.pushAll() : sync.pullAll()); } catch (e) { error = String(e); }
           return { ops, reports, previews, error, merges, metadata };
         }, { mode, direction });
-        if (mode === 'display-only') {
+        if (mode === 'conflict-change') {
+          assert.equal(result.ops.includes('display.put'), false);
+          assert.match(result.reports[0].items[0].detail, /选择冲突期间设备主页安排发生变化/);
+        } else if (mode === 'display-only') {
           assert.deepEqual(result.ops.filter(op => op.endsWith('.put')),['display.put']);
           assert.deepEqual(result.reports[0].items.map(item=>item.id),['__display__']);
           assert.equal(result.reports[0].items[0].status,'success');

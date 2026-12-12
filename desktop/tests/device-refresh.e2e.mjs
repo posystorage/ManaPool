@@ -114,6 +114,8 @@ try {
   assert(await page.locator('#device-query-sync').isVisible());
   await page.locator('#device-query-sync').click();
   assert(await page.locator('[data-device-panel="home"]').isVisible());
+  assert(await page.locator('#device-sync-checks').evaluate(element => element.open));
+  assert(await page.locator('#device-sync-checks > summary').evaluate(element => element === document.activeElement));
   await page.locator('#device-query-account').selectOption('acc_refresh_fixture');
   await page.locator('[data-page="accounts"]').click();
   await page.locator('#accounts [data-account="acc_refresh_other"]').click();

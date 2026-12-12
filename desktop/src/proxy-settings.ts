@@ -147,7 +147,7 @@ export function mountProxySettings(root: HTMLElement, h: Hooks) {
   document.addEventListener('aqm-route-changed', event => {
     if (event.detail.page !== 'settings') return;
     void desktopSettings.load();
-    refreshDevice(true);
+    refreshDevice();
   });
   window.addEventListener('aqm-ota-active', () => refreshDevice(true));
   if (!root.hidden) void desktopSettings.load();
@@ -319,6 +319,7 @@ function mountDeviceProxy(box: HTMLElement, h: Hooks, desktopState: () => Deskto
   let dirty = false;
   let requireReadback = false;
   let readAttempted = false;
+  let readGeneration = 0;
   let recoveryRequired = false;
   let confirmingReset = false;
   const available = (target: DeviceTarget) => desktop && !!target.path && !!target.id && target.supportsProxy && !h.upgrading();
@@ -407,21 +408,28 @@ function mountDeviceProxy(box: HTMLElement, h: Hooks, desktopState: () => Deskto
     }
   }
   async function load() {
-    await onDevice(async target => {
-      readAttempted = true;
-      status.textContent = '正在读取设备代理…';
-      try {
-        const value = await get(target);
-        if (!current(target)) return;
-        accept(value);
-        status.textContent = found(value);
-      } catch (error) {
-        if (!current(target)) return;
-        const code = errorCode(error);
-        readFailed(code);
-        status.textContent = proxyError(code, '无法读取设备代理，可重新读取。');
-      }
-    });
+    const target = h.target();
+    if (!available(target) || busy) return;
+    // A slow settings read only locks this form. Writes still use h.work.
+    const generationAtRead = readGeneration;
+    busy = true;
+    readAttempted = true;
+    controls();
+    status.textContent = '正在读取设备代理…';
+    try {
+      const value = await get(target);
+      if (!current(target) || generationAtRead !== readGeneration) return;
+      accept(value);
+      status.textContent = found(value);
+    } catch (error) {
+      if (!current(target) || generationAtRead !== readGeneration) return;
+      const code = errorCode(error);
+      readFailed(code);
+      status.textContent = proxyError(code, '无法读取设备代理，可重新读取。');
+    } finally {
+      busy = false;
+      refresh();
+    }
   }
   function refresh(read = false) {
     const target = h.target();
@@ -437,6 +445,8 @@ function mountDeviceProxy(box: HTMLElement, h: Hooks, desktopState: () => Deskto
     }
     controls();
     if (h.upgrading()) {
+      if (readAttempted) ++readGeneration;
+      readAttempted = false;
       status.textContent = '设备固件升级期间无法管理代理。';
     } else if (!page.hidden && available(target) && !dirty && (read || !readAttempted)) {
       void load();

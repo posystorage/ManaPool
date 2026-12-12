@@ -264,20 +264,31 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
   action("import-auth", importAuth);
   async function run(replay: boolean) {
     const s = h.state();
-    const generation = ++viewGeneration;
-    const query = {
-      script: s.script,
-      credentials: replay ? JSON.parse(input("fake")) : {},
-      hosts: allowed(),
-      now: replay ? Number(input("now")) : null,
-      replay: replay ? JSON.parse(input("fixtures")) : null,
-    };
+    const generation = viewGeneration + 1;
     let report: any;
-    if (!replay) emitAppEvent("aqm-query-state", { account: s.account, state: "loading" });
-    try { report = await exclusiveQuery(() => invoke<any>("run_query", {
-      account: s.account,
-      query,
-    })); } catch (error) {
+    let started = false;
+    try {
+      report = await exclusiveQuery(() => {
+        started = true;
+        viewGeneration = generation;
+        if (!replay) emitAppEvent("aqm-query-state", { account: s.account, state: "loading" });
+        return invoke<any>("run_query", {
+          account: s.account,
+          query: {
+            script: s.script,
+            credentials: replay ? JSON.parse(input("fake")) : {},
+            hosts: allowed(),
+            now: replay ? Number(input("now")) : null,
+            replay: replay ? JSON.parse(input("fixtures")) : null,
+          },
+        });
+      });
+    } catch (error) {
+      if (!started) {
+        // A rejected click must not replace another query's state or invalidate its render.
+        if (viewMatches(s.account, generation - 1)) h.message(error instanceof Error ? error.message : String(error), true);
+        return;
+      }
       if (!replay) emitAppEvent("aqm-query-state", { account: s.account, state: "error", error: queryError(error instanceof Error ? error.message : String(error)) });
       if (viewMatches(s.account,generation)) {
         showLog({ok:false,error:safeCode(String(error)),source:replay?"replay":"desktop_live"},s.provider);
@@ -337,9 +348,17 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
     },s,generation);
     mark("示例排版 · 未查询", {},s.account,generation);
   });
-  type OAuthState = { session: string; manual: boolean; status: string; timer?: ReturnType<typeof setTimeout>; polling?: boolean };
+  type OAuthState = {
+    session: string;
+    dedicated: boolean;
+    manual: boolean;
+    status: string;
+    expiresAt: number;
+    timer?: ReturnType<typeof setTimeout>;
+    polling?: boolean;
+    cancelling?: boolean;
+  };
   const oauthStates = new Map<string, OAuthState>();
-  const providerSessions = new Set<string>();
   const callbackLabel = $("callback").closest("label")!;
   const prepare = h.oauth.panel.querySelector<HTMLButtonElement>("#antigravity-prepare")!;
   const prepareStatus = h.oauth.panel.querySelector<HTMLElement>("#antigravity-prepare-status")!;
@@ -363,38 +382,74 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
     finally { state.pending = false; displayPrepare(); }
   };
   function displayOAuth() {
-    const state = oauthStates.get(h.state().account), pending = !!state?.session;
-    h.oauth.status.textContent = state?.status ?? "尚未登录";
-    h.oauth.login.hidden = pending || !['oauth','provider'].includes(loginKind(h.state().provider));
-    h.oauth.cancel.hidden = !pending;
-    h.oauth.restart.hidden = !pending;
-    h.oauth.finish.hidden = !(pending && state?.manual);
-    callbackLabel.hidden = !(pending && state?.manual);
+    const { account, provider } = h.state();
+    const state = oauthStates.get(account);
+    const pending = !!state?.session;
+    const canLogin = ["oauth", "provider"].includes(loginKind(provider));
+    h.oauth.status.textContent = state?.status ?? (canLogin ? "当前没有进行中的授权" : authHint(provider));
+    h.oauth.login.hidden = $("login").hidden = pending || !canLogin;
+    h.oauth.cancel.hidden = $("cancel").hidden = h.oauth.restart.hidden = !pending;
+    $("finish").hidden = !pending;
+    h.oauth.finish.hidden = callbackLabel.hidden = !(pending && state?.manual);
+  }
+  const expiredMessage = "授权已超时，请重新登录";
+  function finishOAuth(account: string, state: OAuthState, status: string) {
+    clearTimeout(state.timer);
+    state.timer = undefined;
+    state.session = "";
+    state.status = status;
+    if (h.state().account === account) {
+      $<HTMLInputElement>("callback").value = "";
+      displayOAuth();
+    }
+  }
+  function scheduleOAuth(account: string, state: OAuthState) {
+    clearTimeout(state.timer);
+    if (!state.session || state.cancelling || state.polling || oauthStates.get(account) !== state) return;
+    const remaining = state.expiresAt - Date.now();
+    if (remaining <= 0) {
+      finishOAuth(account, state, expiredMessage);
+      return;
+    }
+    const session = state.session;
+    // A manual Claude session is idle until the user submits a callback.
+    state.timer = setTimeout(() => {
+      if (oauthStates.get(account) !== state || state.session !== session || state.cancelling) return;
+      if (state.manual) finishOAuth(account, state, expiredMessage);
+      else void pollOAuth(account, session);
+    }, state.manual ? remaining : Math.min(1500, remaining));
   }
   async function pollOAuth(account: string, session: string, callback: string | null = null) {
     const state = oauthStates.get(account);
-    if (!state || state.session !== session || state.polling) return;
+    if (!state || state.session !== session || state.polling || state.cancelling) return;
     state.polling = true;
     clearTimeout(state.timer);
+    const current = () => oauthStates.get(account) === state && state.session === session && !state.cancelling;
     try {
-      const dedicated = providerSessions.has(session);
-      const r = await invoke<any>(dedicated ? 'provider_login_status' : "oauth_finish", dedicated ? {session} : { session, callbackUrl: callback });
-      if (oauthStates.get(account)?.session !== session) return;
-      if (r.account && r.account !== account) throw Error("OAUTH_ACCOUNT_MISMATCH");
-      if (r.state === "complete") {
-        state.session = ""; state.status = "授权成功，凭据已保存；可查询当前账号额度";
-        emitAppEvent("aqm-auth-changed");
-        if (h.state().account === account) $<HTMLInputElement>("callback").value = "";
-        if (typeof r.identity_hint === "string" && r.identity_hint) await h.identityHint(account,r.identity_hint);
+      const r = await invoke<any>(state.dedicated ? "provider_login_status" : "oauth_finish",
+        state.dedicated ? { session } : { session, callbackUrl: callback });
+      if (!current()) return;
+      if (r.account && r.account !== account) {
+        finishOAuth(account, state, "授权账号不匹配，请重新登录");
+      } else if (r.state === "complete") {
+        finishOAuth(account, state, "授权成功，凭据已保存；可查询当前账号额度");
+        emitAppEvent("aqm-auth-changed", { account });
+        if (typeof r.identity_hint === "string" && r.identity_hint) await h.identityHint(account, r.identity_hint);
       } else if (r.state === "error") {
-        state.session = ""; state.status = String(r.error ?? "").includes("TIMEOUT") || String(r.error ?? "").includes("EXPIRED") ? "授权已超时，请重新登录" : "授权失败或已取消，请重新登录";
-      } else if (r.callback_received === true) state.status = "已收到浏览器回调，正在完成平台授权";
-      else state.status = state.manual ? "等待授权：完成浏览器登录后提交回调" : "等待浏览器授权，完成后将自动保存";
-    } catch {
-      if (state.session === session) state.status = callback ? "手动回调无效或尚未完成，请检查后重试" : "正在等待授权状态，连接异常时可取消并重新登录";
+        finishOAuth(account, state, /TIMEOUT|EXPIRED/.test(String(r.error)) ? expiredMessage : "授权失败或已取消，请重新登录");
+      } else if (r.callback_received === true) {
+        state.manual = false;
+        state.status = "已收到浏览器回调，正在完成平台授权";
+        if (h.state().account === account) $<HTMLInputElement>("callback").value = "";
+      } else state.status = state.manual ? "等待授权：完成浏览器登录后提交回调" : "等待浏览器授权，完成后将自动保存";
+    } catch (error) {
+      if (!current()) return;
+      if (/(OAUTH|PROVIDER_LOGIN)_(SESSION|EXPIRED|CANCELLED)/.test(String(error)))
+        finishOAuth(account, state, expiredMessage);
+      else state.status = callback ? "手动回调无效或尚未完成，请检查后重试" : "正在等待授权状态，连接异常时可取消并重新登录";
     } finally {
       state.polling = false;
-      if (state.session === session) state.timer = setTimeout(() => void pollOAuth(account,session),1500);
+      if (current()) scheduleOAuth(account, state);
       if (h.state().account === account) displayOAuth();
     }
   }
@@ -412,27 +467,37 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
       if (String(error).includes('BROWSER_OPEN')) throw Error('无法打开浏览器，本次授权已停止；请重新尝试授权');
       throw error;
     });
-    if (dedicated) providerSessions.add(r.session);
     if (r.user_code) h.message('设备授权码：' + r.user_code);
-    oauthStates.set(s.account,{ session:r.session, manual:!!r.manual, status:r.manual ? "等待浏览器授权后提交手动回调" : "等待浏览器授权，完成后将自动保存" });
+    const ttl = Number.isFinite(r.expires_in) && r.expires_in > 0 ? r.expires_in : 300;
+    const state: OAuthState = {
+      session: r.session, dedicated, manual: !!r.manual, expiresAt: Date.now() + ttl * 1000,
+      status: r.manual ? "等待浏览器授权后提交手动回调" : "等待浏览器授权，完成后将自动保存",
+    };
+    oauthStates.set(s.account, state);
     if (h.state().account === s.account) displayOAuth();
-    void pollOAuth(s.account,r.session);
+    if (state.manual) scheduleOAuth(s.account, state);
+    else void pollOAuth(s.account, state.session);
   }
   async function cancelOAuth(account = h.state().account) {
     const state = oauthStates.get(account);
-    if (!state?.session) return;
-    const session = state.session;
-    await invoke(providerSessions.has(session) ? 'provider_login_cancel' : "oauth_cancel",{session});
-    providerSessions.delete(session);
-    if (state.session !== session) return;
-    state.session = ""; state.status = "授权已取消，可重新登录"; clearTimeout(state.timer);
-    if (h.state().account === account) { $<HTMLInputElement>("callback").value=""; displayOAuth(); }
+    if (!state?.session || state.cancelling) return;
+    state.cancelling = true;
+    clearTimeout(state.timer);
+    try {
+      await invoke(state.dedicated ? "provider_login_cancel" : "oauth_cancel", { session: state.session });
+      if (oauthStates.get(account) === state) finishOAuth(account, state, "授权已取消，可重新登录");
+    } finally {
+      state.cancelling = false;
+      if (state.session) scheduleOAuth(account, state);
+    }
   }
   const login = action("login", startOAuth);
   const finishLogin = action("finish", async () => {
     const account = h.state().account, state = oauthStates.get(account);
     if (!state?.session) throw Error("请先登录");
-    await pollOAuth(account, state.session, input("callback").trim() || null);
+    const callback = state.manual ? input("callback").trim() : null;
+    if (state.manual && !callback) throw Error("请先填写浏览器授权回调");
+    await pollOAuth(account, state.session, callback);
   });
   const cancelLogin = action("cancel", () => cancelOAuth());
   h.oauth.login.onclick = login;
@@ -494,26 +559,31 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
         !candidate.hosts.length || candidate.hosts.length > 8 || candidate.hosts.some(host => !/^(?=.{1,253}$)(?:[a-z0-9-]+\.)+[a-z0-9-]+$/.test(host)))
       throw Error("请检查脚本大小和允许访问的域名");
     if (h.state().account !== s.account || h.state().deviceId !== s.deviceId || h.state().path !== s.path) throw Error("设备或账号已变化，请重试");
-    const accountRevision = await h.syncAccount(s.metadata);
-    const old = await request(s.path, {
-        op: "record.get",
+    try {
+      const accountRevision = await h.syncAccount(s.metadata);
+      const old = await request(s.path, {
+          op: "record.get",
+          id: s.account,
+          kind: "candidate",
+        }, s.deviceId);
+      const r = await request(s.path, {
+        op: "record.put",
         id: s.account,
         kind: "candidate",
+        revision: old.revision,
+        value: candidate,
       }, s.deviceId);
-    const r = await request(s.path, {
-      op: "record.put",
-      id: s.account,
-      kind: "candidate",
-      revision: old.revision,
-      value: candidate,
-    }, s.deviceId);
-    lastCandidate = {
-      id: s.account,
-      revision: r.revision,
-      accountRevision,
-      signature: signature(),
-    };
-    mark("候选包已暂存 · 尚未设备验证", r);
+      lastCandidate = {
+        id: s.account,
+        revision: r.revision,
+        accountRevision,
+        signature: signature(),
+      };
+      mark("候选包已暂存 · 尚未设备验证", r);
+    } finally {
+      // The account may already have changed even when staging the candidate failed.
+      emitAppEvent("aqm-sync-preview-retry");
+    }
   });
   action("device", async () => {
     const s = h.state();
@@ -600,7 +670,13 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
     if (interior) throw Error("设备与桌面内部像素有差异，请检查后再启用");
     h.message("设备查询和实际卡片帧取证完成");
   });
-  action("activate", () => h.pushAccount(h.state().account));
+  action("activate", async () => {
+    try {
+      await h.pushAccount(h.state().account);
+    } finally {
+      emitAppEvent("aqm-sync-preview-retry");
+    }
+  });
   const readDeviceResult = action("device-read", async () => {
     const s = h.state(), generation = ++viewGeneration;
     const report = await request(s.path, { op: "query.result", id: s.account });
@@ -808,11 +884,6 @@ export function mountWorkbench(root: HTMLElement, h: Hooks) {
     deviceReport = null;
     displayOAuth();
     displayPrepare();
-    const canLogin = ['oauth','provider'].includes(loginKind(s.provider));
-    $("login").hidden = !canLogin;
-    $("finish").hidden = !canLogin;
-    $("cancel").hidden = !canLogin;
-    h.oauth.restart.hidden = !canLogin;
     if (!supportsDevice(s.provider)) output('source', authHint(s.provider) + ' 仅桌面，本轮未适配设备。');
     for (const id of ['transfer','stage','device','activate','device-read']) {
       $<HTMLButtonElement>(id).disabled = !supportsDevice(s.provider);

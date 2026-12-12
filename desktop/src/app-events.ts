@@ -45,12 +45,13 @@ type DocumentSignal =
   | 'aqm-push-accounts'
   | 'aqm-push-all'
   | 'aqm-sync-preview-retry'
+  | 'aqm-sync-inputs'
   | 'aqm-templates';
 
 type DocumentDetails = {
   'aqm-auth-changed': { account: string };
   'aqm-auth-status': { account: string };
-  'aqm-device-accounts': { ids: string[] };
+  'aqm-device-accounts': { records: DeviceAccountEntry[] };
   'aqm-identity': { account: string; identity: string };
   'aqm-metrics': QueryMetrics;
   'aqm-navigate': { page: string; tab?: string };
@@ -58,9 +59,21 @@ type DocumentDetails = {
   'aqm-query-state': { account: string } & (
     { state: 'loading' | 'success'; error?: undefined } | { state: 'error'; error: string }
   );
-  'aqm-sync-preview': { direction: 'push' | 'pull'; summary: string; ready: boolean; details?: string[] };
+  'aqm-sync-preview': { direction: 'push' | 'pull'; summary: string; ready: boolean; details?: string[]; notice?: string };
+  'aqm-deployment-preview': DeploymentPreview;
   'aqm-sync-report': SyncReport;
   'aqm-task': { account: string; level: 'info' | 'error'; message: string };
+};
+
+export type DeviceAccountEntry = {
+  id: string; provider?: string; account_name?: string; remark?: string; snapshot_only?: boolean; enabled?: boolean;
+};
+
+export type DeploymentPreview = {
+  ready: boolean;
+  summary: string;
+  eligible: string[];
+  errors: Record<string, string>;
 };
 
 type DocumentDetailEvents = {

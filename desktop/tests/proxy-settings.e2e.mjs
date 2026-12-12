@@ -103,6 +103,7 @@ try {
                 return ok({});
               case 'proxy.get':
                 fixture.reads++;
+                if (fixture.reads === 1) return new Promise(resolve => { fixture.resume = () => resolve(view()); });
                 if (fixture.proxyRecovery) return { ok: false, error: 'PROXY_STORAGE_RECOVERY_REQUIRED' };
                 if (fixture.changeOnReadback) {
                   fixture.changeOnReadback = false;
@@ -167,7 +168,17 @@ try {
   const readCount = () => page.evaluate(() => window.proxyFixture.reads);
 
   await desktop.locator('[data-status]').filter({ hasText: '上位机代理已启用' }).waitFor();
+  await page.waitForFunction(() => !!window.proxyFixture.resume);
+  assert.equal(await page.locator('#app').evaluate(element => element.inert), false);
+  await page.locator('[data-page="accounts"]').click();
+  await page.locator('[data-page="settings"]').click();
+  await page.evaluate(() => window.proxyFixture.resume());
   await deviceStatus('设备代理已关闭');
+  const initialReads = await readCount();
+  await page.locator('[data-page="accounts"]').click();
+  await page.locator('[data-page="settings"]').click();
+  await deviceStatus('设备代理已关闭');
+  assert.equal(await readCount(), initialReads, '切换页面不应强制重读同一连接的代理设置');
   assert(await copy.isDisabled());
   assert.match(await device.locator('[data-copy-note]').textContent(), /HTTPS/);
   assert.equal(await desktop.locator('[data-password]').inputValue(), '');

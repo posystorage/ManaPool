@@ -9,7 +9,7 @@ import { queryDesktopQuota } from "./quota-service";
 import { mountDeviceWorkspace } from "./device-workspace";
 import { mountDesktopShell } from "./ui";
 import { renderDesktopView } from "./desktop-view";
-import { mountSync, type AccountSnapshot } from "./sync";
+import { mountSync, validDirectory, type AccountSnapshot } from "./sync";
 import { deviceAccountValue } from "./sync-state";
 import { saveDeviceCards } from "./cards-write";
 import { RefreshScheduler, refreshSettings, exclusiveQuery } from "./refresh";
@@ -32,7 +32,7 @@ import {
 import { desktop, discover, discoverLanDevices, request, transientDeviceReadError, type Device } from "./transport";
 import { repairStorage } from "./storage-repair";
 import { publishQueryMetrics } from "./query-events";
-import { emitAppEvent } from "./app-events";
+import { emitAppEvent, type DeviceAccountEntry } from "./app-events";
 import { HidMonitor, type DeviceHello } from "./hid-monitor";
 import { DesktopLink } from "./desktop-link";
 import { DeviceConnection } from "./device-connection";
@@ -95,22 +95,37 @@ let quotaContext: {
   error?: string;
 } = {};
 const authStates = new Map<string, CredentialStatus>();
-const authReads = new Map<string, number>();
-async function refreshAuth(id = account) {
+const authReads = new Map<string, Promise<CredentialStatus>>();
+function refreshAuth(id = account, force = false): Promise<CredentialStatus> {
   const unavailable: CredentialStatus = { state: "unavailable" };
-  if (!desktop || !id) return unavailable;
-  const read = (authReads.get(id) ?? 0) + 1;
-  authReads.set(id, read);
-  const status = await invoke("credential_status", { account: id }).then(credentialStatus).catch(() => unavailable);
-  if (authReads.get(id) === read && accounts.some(a => a.id === id)) {
-    const changed = JSON.stringify(authStates.get(id)) !== JSON.stringify(status);
+  if (!desktop || !id) return Promise.resolve(unavailable);
+  const pending = authReads.get(id);
+  if (pending && !force) return pending;
+  const read = invoke("credential_status", { account: id }).then(credentialStatus).catch(() => unavailable).then(status => {
+    if (authReads.get(id) !== read) return status;
+    authReads.delete(id);
+    if (!accounts.some(a => a.id === id)) return status;
+    const previous = authStates.get(id);
     authStates.set(id, status);
-    if (changed) {
+    if (JSON.stringify(previous) !== JSON.stringify(status)) {
       emitAppEvent("aqm-auth-status", { account: id });
       if (account === id) emitAppEvent("aqm-context");
+      if (previous && deliveryStatus(previous) !== deliveryStatus(status)) emitAppEvent("aqm-sync-preview-retry");
     }
+    return status;
+  });
+  authReads.set(id, read);
+  return read;
+}
+function deliveryStatus({ backup_count, backup_revision, ...delivery }: CredentialStatus) {
+  return JSON.stringify(delivery);
+}
+async function readMissingAuth() {
+  if (!desktop || !libraryReady) return;
+  for (const item of accounts) {
+    if (loginKind(item.provider) !== "key" && !authStates.has(item.id) && accounts.some(a => a.id === item.id))
+      await refreshAuth(item.id);
   }
-  return status;
 }
 const credentialBackups = new CredentialBackupPoll({
   target: () => desktop && path && connectedDeviceId && credentialReclaimAvailable
@@ -221,6 +236,7 @@ for (const [selector, field] of [
     if (Object.keys(edit).length) profileEdits.set(account, edit);
     else profileEdits.delete(account);
     updateProfileState();
+    emitAppEvent("aqm-sync-inputs");
   });
 }
 const cardEditor = mountCardEditor(root, {
@@ -375,7 +391,7 @@ function pathChangedAccount(mode = cardEditor.mode) {
   };
   metricsReceivedAt = Date.now();
   $("#title").textContent = currentAccount().remark || currentAccount().account_name || "未命名账号";
-  void refreshAuth();
+  if (!authStates.has(account)) void refreshAuth();
   renderProfileFields();
   const keyProvider = loginKind(provider()) === "key";
   $("#api-key-auth").hidden = !keyProvider;
@@ -486,6 +502,7 @@ $("#save-account").onclick = () =>
 $("#cancel-account-edit").onclick = () => {
   profileEdits.delete(account);
   renderProfileFields("已取消账号资料编辑");
+  emitAppEvent("aqm-sync-inputs");
 };
 $("#delete-account").onclick = () =>
   work(async () => {
@@ -516,7 +533,9 @@ $("#remove-device-account").onclick = () =>
     };
     if (!target.id) return;
     requireSameDevice();
-    const list = await request(connection.path, { op: "account.list" }) as { accounts: (Account & { revision: number })[] };
+    const list = await request(connection.path, { op: "account.list" }, connection.deviceId) as { accounts: (Account & { revision: number })[] };
+    requireSameDevice();
+    if (!validDirectory(list?.accounts)) throw Error("ACCOUNT_LIST_SCHEMA");
     const deviceAccount = list.accounts.find(remote => remote.id === target.id);
     if (!deviceAccount) {
       message("设备没有此账号");
@@ -527,8 +546,9 @@ $("#remove-device-account").onclick = () =>
     const oauth = canRenew(target.provider);
     const [status, remote] = await Promise.all([
       refreshAuth(target.id),
-      oauth ? request(connection.path, { op: "record.get", id: target.id, kind: "credentials" }).catch(() => undefined) : undefined,
+      oauth ? request(connection.path, { op: "record.get", id: target.id, kind: "credentials" }, connection.deviceId).catch(() => undefined) : undefined,
     ]);
+    requireSameDevice();
     if (typeof remote?.device_id === "string" && remote.device_id !== connection.deviceId)
       throw Error("连接设备已变化，请重新确认");
     const mayHoldRefresh = mayHaveDeviceRefresh(oauth, status, connection.deviceId, remote);
@@ -550,10 +570,11 @@ $("#remove-device-account").onclick = () =>
       await refreshAuth(target.id);
     }
     localStorage.setItem(exclusionKey(connection.deviceId, target.id), "1");
+    requireSameDevice();
     emitAppEvent("aqm-library");
     emitAppEvent("aqm-config");
     emitAppEvent("aqm-device-accounts", {
-      ids: list.accounts.filter((remote: Account) => remote.id !== target.id).map((remote: Account) => remote.id),
+      records: list.accounts.filter((remote: Account) => remote.id !== target.id),
     });
     message(decision.reclaim ? "已取回续期凭据并移除设备账号，桌面负责续期" : "账号已从设备移除，本地卡片保留");
   });
@@ -589,8 +610,8 @@ async function verifyAndReplace(target: Account, credentials: Record<string, unk
     if (policy.kind === "official-choice") $<HTMLSelectElement>("#api-region").value = service.baseUrl;
     else $<HTMLInputElement>("#api-base-url").value = service.baseUrl;
   }
-  publishQueryMetrics(target.id, result.report, "desktop_live", Math.floor(Date.now() / 1000));
   emitAppEvent("aqm-auth-changed", { account: target.id });
+  publishQueryMetrics(target.id, result.report, "desktop_live", Math.floor(Date.now() / 1000));
   emitAppEvent("aqm-config");
   message("验证通过，已更新凭据和服务配置");
   return true;
@@ -641,7 +662,6 @@ $("#import-auth-json").onclick = () => {
       $("#auth-json-status").classList.remove("error");
       $<HTMLButtonElement>("#auth-test-now").disabled = false;
       message("认证已导入，可立即查询额度");
-      void refreshAuth(target.id);
     } catch (error) {
       if (account === target.id) {
         $("#auth-json-status").textContent = error instanceof Error ? error.message : safeAuthError(error);
@@ -671,7 +691,11 @@ document.addEventListener("aqm-metrics", event => {
   }
   drafts[id] = next;
   saveAccountDrafts(drafts);
-  if (next.source === 'desktop_live') autoShareSnapshot(metadata);
+  if (next.source === 'desktop_live') {
+    autoShareSnapshot(metadata);
+    void refreshAuth(id);
+  }
+  if (deliveryFor(metadata.provider, next.delivery) === "snapshot") emitAppEvent("aqm-sync-inputs");
   if (event.detail.account !== account) return;
   metrics = event.detail.metrics ?? [];
   quotaContext = {
@@ -686,8 +710,6 @@ document.addEventListener("aqm-metrics", event => {
   };
   metricsReceivedAt = Date.now();
   cardEditor.refreshData();
-  emitAppEvent("aqm-library");
-  void refreshAuth();
 });
 
 document.addEventListener("aqm-query-state", event => {
@@ -702,7 +724,7 @@ document.addEventListener("aqm-query-state", event => {
   saveAccountDrafts(drafts);
 });
 document.addEventListener("aqm-auth-changed", event => {
-  void refreshAuth(event.detail?.account ?? account);
+  void refreshAuth(event.detail?.account ?? account, true);
   requestCredentialBackup();
 });
 document.addEventListener("aqm-identity", event => {
@@ -713,7 +735,12 @@ document.addEventListener("aqm-identity", event => {
   if (a.id === account) pathChangedAccount();
   else emitAppEvent("aqm-library");
 });
-$<HTMLTextAreaElement>("#script").addEventListener("input", () => persistDraft());
+document.addEventListener("aqm-library", readMissingAuth);
+document.addEventListener("aqm-account", readMissingAuth);
+$<HTMLTextAreaElement>("#script").addEventListener("input", () => {
+  persistDraft();
+  emitAppEvent("aqm-sync-inputs");
+});
 $("#update-builtin-script").onclick = () => {
   const input = $<HTMLTextAreaElement>("#script");
   drafts[account] = {
@@ -857,7 +884,7 @@ let deviceRefreshSequence = 0;
 let deviceQuerySelection = "";
 let deviceQueryGeneration = 0;
 let deviceQueryRead = 0;
-let deviceQueryRecords: { snapshot_only?: boolean; enabled?: boolean; id: string; account_name?: string; remark?: string; provider?: string }[] | undefined;
+let deviceQueryRecords: DeviceAccountEntry[] | undefined;
 let deviceQueryReadError = "";
 
 function resetDeviceQueryTargets() {
@@ -878,15 +905,13 @@ async function loadDeviceQueryTargets() {
   try {
     const result = await request(target, { op: "account.list" }, connectedDeviceId);
     if (path !== target || deviceConnection.generation !== generation || read !== deviceQueryRead || firmwareUpdateActive()) return;
-    if (!Array.isArray(result?.accounts) || result.accounts.some((item: any) => !item || typeof item.id !== "string" || !item.id)) throw Error("ACCOUNT_LIST_SCHEMA");
+    if (!validDirectory(result?.accounts)) throw Error("ACCOUNT_LIST_SCHEMA");
     const first = !deviceQueryRecords;
-    deviceQueryRecords = result.accounts;
+    const records: DeviceAccountEntry[] = result.accounts;
+    emitAppEvent("aqm-device-accounts", { records });
     if (first) for (const a of accounts) {
-      if (deviceQueryRecords?.some(r => r.id === a.id && r.snapshot_only && r.provider === a.provider)) autoShareSnapshot(a);
+      if (records.some(r => r.id === a.id && r.snapshot_only && r.provider === a.provider)) autoShareSnapshot(a);
     }
-    deviceQueryReadError = "";
-    if (!deviceQuerySelection) deviceQuerySelection = deviceQueryRecords?.[0]?.id ?? "";
-    updateDeviceRefreshButton();
   } catch (error) {
     if (path !== target || deviceConnection.generation !== generation || read !== deviceQueryRead || firmwareUpdateActive()) return;
     deviceQueryRecords = undefined;
@@ -962,9 +987,11 @@ $<HTMLSelectElement>("#device-query-account").onchange = event => {
 $("#device-query-retry").onclick = () => { void loadDeviceQueryTargets(); };
 $("#device-query-sync").onclick = () => {
   emitAppEvent("aqm-navigate", { page:"devices", tab:"home" });
-  const push = $('[data-sync="push"]');
-  push.scrollIntoView({block:"center"});
-  push.focus();
+  const checks = $<HTMLDetailsElement>("#device-sync-checks");
+  checks.open = true;
+  const summary = checks.querySelector("summary")!;
+  summary.scrollIntoView({block:"center"});
+  summary.focus();
 };
 $("#overview-device-refresh").onclick = () => {
   if (!account || !deviceQueryRecords?.some(r => r.id === account && (!r.provider || r.provider === provider()) && !r.snapshot_only)) return;
@@ -975,7 +1002,13 @@ $("#overview-device-refresh").onclick = () => {
   $("#refresh").click();
 };
 document.addEventListener("aqm-library", updateDeviceRefreshButton);
-document.addEventListener("aqm-device-accounts", () => { if (path && !firmwareUpdateActive()) void loadDeviceQueryTargets(); });
+document.addEventListener("aqm-device-accounts", ({ detail }) => {
+  if (!path || firmwareUpdateActive()) return;
+  ++deviceQueryRead;
+  deviceQueryRecords = detail.records;
+  deviceQueryReadError = "";
+  updateDeviceRefreshButton();
+});
 window.addEventListener("aqm-ota-active", () => {
   ++deviceQueryRead;
   ++deviceQueryGeneration;
@@ -1107,6 +1140,7 @@ $("#apply").onclick = () =>
       if (current()) delete revision[key];
       throw error;
     }
+    emitAppEvent("aqm-sync-preview-retry");
     cardEditor.deviceWritten();
     message("两个方向的卡片已保存到设备");
   });
@@ -1120,7 +1154,7 @@ repairButton.onclick = async () => {
     await repairStorage(target, {
       current: () => path === target && generation === deviceConnection.generation,
       confirm: ask,
-      starting: () => { ++deviceRefreshSequence; },
+      starting: () => { ++deviceRefreshSequence; emitAppEvent("aqm-sync-preview-retry"); },
       progress: message,
     });
   } catch (error) {
@@ -1246,7 +1280,7 @@ const workbench = mountWorkbench(root, {
     if (!drafts[id]) return;
     drafts[id] = { ...drafts[id], ...options };
     saveAccountDrafts(drafts);
-    if (options.interval !== undefined) emitAppEvent("aqm-config");
+    if (options.interval !== undefined || options.hosts !== undefined) emitAppEvent("aqm-sync-inputs");
   },
   oauth: {
     panel: $("#oauth-auth"),
@@ -1303,7 +1337,6 @@ const shell = mountDesktopShell(root, {
   context: () => ({ ...displayContext(), templateName: drafts[account]?.cardLayouts?.[cardEditor.mode] ? "自定义布局" : "推荐布局" }),
   auth: () => authStates.get(account),
   authForAccount: id => authStates.get(id),
-  loadAccountAuth: desktop ? refreshAuth : undefined,
   reclaimUnavailableReason: () => reclaimUnavailableReason(authStates.get(account), connectedDeviceId, credentialReclaimAvailable),
   reclaim: () => work(async () => {
     const id = account, targetPath = path, deviceId = connectedDeviceId, generation = deviceConnection.generation;
@@ -1342,6 +1375,7 @@ const shell = mountDesktopShell(root, {
   } : undefined,
   connection: () => path,
   connectionDeviceId: () => connectedDeviceId,
+  deviceHasAccount: id => !!deviceQueryRecords?.some(item => item.id === id),
   deviceLayoutsAvailable: () => dualCardsAvailable,
   select: selectAccount,
   saveDeploymentPreference: (id, enabled) => work(async () => {
@@ -1420,10 +1454,9 @@ const syncOperations = mountSync({
   profileDraft: id => profileEdits.get(id),
   quotaTime: id => latestRealQuotaTime(drafts[id]),
   path: () => path,
-  snapshots: () => {
-    persistDraft();
-    return accounts.map(metadata => snapshotForDevice(forDevice(metadata), drafts, authStates.get(metadata.id)?.device_hosts));
-  },
+  paused: () => busy || !libraryReady,
+  snapshots: () => accounts.map(metadata =>
+    snapshotForDevice(forDevice(metadata), drafts, authStates.get(metadata.id)?.device_hosts)),
   merge: async (snapshot: AccountSnapshot, replaceProfileDraft) => {
     const existing = accounts.find(
       (value) => value.id === snapshot.metadata.id,

@@ -6,6 +6,7 @@ export class DeviceConnection {
   private intent = 0;
   private pending: Promise<void> = Promise.resolve();
   private currentPath = '';
+  private currentDeviceId = '';
   private manuallyDisconnected = false;
   generation = 0;
   readonly link: DesktopLink;
@@ -20,6 +21,7 @@ export class DeviceConnection {
 
   private change(path: string, hello?: DeviceHello) {
     this.currentPath = path;
+    this.currentDeviceId = hello?.device_id ?? '';
     ++this.generation;
     this.publish(path, hello);
   }
@@ -32,10 +34,20 @@ export class DeviceConnection {
 
   connect(path: string, hello: DeviceHello) {
     const intent = ++this.intent;
-    if (this.currentPath && path !== this.currentPath) this.change('');
+    // USB may reuse a path for another board. Invalidate reads before releasing
+    // the previous session, even if the new handshake ultimately fails.
+    if (this.currentPath && (path !== this.currentPath || hello.device_id !== this.currentDeviceId)) this.change('');
     return this.queue(async () => {
       if (intent !== this.intent) return;
-      await this.link.connect(path, hello);
+      try {
+        await this.link.connect(path, hello);
+      } catch (error) {
+        if (intent === this.intent && this.currentPath) this.change('');
+        // DesktopLink can reject an incompatible hello before releasing its
+        // existing session. This queue still owns the link until cleanup ends.
+        await this.link.disconnect();
+        throw error;
+      }
       if (intent !== this.intent) {
         await this.link.disconnect();
         return;

@@ -4,7 +4,7 @@ import { HidMonitor, type DeviceHello } from "../src/hid-monitor.ts";
 
 const a = { path: "usb-a", serial: "AQM-A", name: "ManaPool" };
 const b = { path: "usb-b", serial: "AQM-B", name: "ManaPool" };
-const hello = (path: string): DeviceHello => ({ protocol: 3, device_id: path, capabilities: { records: true } });
+const hello = (path: string): DeviceHello => ({ protocol: 3, device_id: path, capabilities: { records: true, desktop_session: true } });
 
 function fixture() {
   let generation = 0;
@@ -56,7 +56,7 @@ test("LAN discovery retries after offline startup, prefers a remembered identity
     autoConnect: () => enabled, preferredLanId: () => preferred,
     discoverLan: async () => ++scans === 1 ? [] : candidates,
     devices: () => {}, disconnect: () => {},
-    hello: async () => ({ ...hello(replyId), capabilities: { query_proxy: true } }),
+    hello: async () => ({ ...hello(replyId), capabilities: { ...hello(replyId).capabilities, query_proxy: true } }),
     connect: (path, result) => { assert.equal(result.capabilities?.query_proxy, true); connections.push(path); },
   });
   await monitor.tick(0);
@@ -73,6 +73,81 @@ test("LAN discovery retries after offline startup, prefers a remembered identity
   enabled = true;
   await monitor.tick(16000);
   assert.deepEqual(connections, ["lan://B@192.0.2.2"]);
+});
+
+test("an old HID device stays listed without blocking a compatible HID or claiming the LAN", async () => {
+  const { f, monitor } = fixture();
+  f.reply = async path => path === a.path ? { ...hello(path), capabilities: { records: true } } : hello(path);
+  await monitor.tick(0);
+  assert.equal(f.path, "");
+  assert.deepEqual(f.shown, [a]);
+  await monitor.tick(500);
+  await monitor.tick(1500);
+  assert.deepEqual(f.calls, [a.path]);
+  f.list = [a, b];
+  await monitor.tick(2000);
+  assert.deepEqual(f.shown, [a, b]);
+  assert.deepEqual(f.calls, [a.path, b.path]);
+  assert.equal(f.path, b.path);
+  f.reply = async path => hello(path);
+  await monitor.tick(12_000);
+  assert.equal(f.path, b.path, "A newly compatible board cannot preempt B");
+});
+
+test("a negative HID capability check expires and resets on unplug or a changed serial", async () => {
+  for (const scenario of ["updated", "unplugged", "replaced"]) {
+    const { f, monitor } = fixture();
+    f.reply = async path => ({ ...hello(path), capabilities: { records: true, desktop_session: false } });
+    await monitor.tick(0);
+    if (scenario === "unplugged") {
+      f.list = [];
+      await monitor.tick(500);
+      f.list = [a];
+    } else if (scenario === "replaced") f.list = [{ ...a, serial: b.serial }];
+    f.reply = async path => hello(path);
+    await monitor.tick(scenario === "updated" ? 10_000 : 1000);
+    assert.equal(f.path, a.path, scenario);
+  }
+});
+
+test("failed HID session creation falls through in order, but a manual disconnect stops discovery", async () => {
+  for (const manual of [true, false]) {
+    const attempts: string[] = [];
+    let enabled = true;
+    const monitor = new HidMonitor({
+      target: () => ({ path: "", generation: 0 }), paused: () => false, autoConnect: () => enabled,
+      discover: async () => [a, b], devices: () => {}, disconnect: () => {},
+      hello: async path => hello(path),
+      connect: async path => {
+        attempts.push(path);
+        if (path === a.path) {
+          if (manual) enabled = false;
+          throw Error("disconnected");
+        }
+      },
+      discoverLan: async () => { attempts.push("lan"); return []; },
+    });
+    await monitor.tick(0);
+    assert.deepEqual(attempts, manual ? [a.path] : [a.path, b.path]);
+  }
+});
+
+test("unsupported HID and LAN targets cannot acquire a session; a compatible preferred LAN still connects", async () => {
+  const attempts: string[] = [];
+  let supported = false;
+  const monitor = new HidMonitor({
+    target: () => ({ path: "", generation: 0 }), paused: () => false, discover: async () => [a],
+    discoverLan: async () => [{ device_id: "A", host: "192.0.2.1" }, { device_id: "B", host: "192.0.2.2" }],
+    preferredLanId: () => "B", devices: () => {}, disconnect: () => {},
+    hello: async path => path === a.path ? { ...hello("A"), protocol: 2 } :
+      { ...hello("B"), capabilities: { records: true, desktop_session: supported } },
+    connect: path => { attempts.push(path); },
+  });
+  await monitor.tick(0);
+  assert.deepEqual(attempts, []);
+  supported = true;
+  await monitor.tick(5000);
+  assert.deepEqual(attempts, ["lan://B@192.0.2.2"]);
 });
 
 test("auto-connects after discovery, retains a manual selection, and reconnects after unplug", async () => {

@@ -17,7 +17,7 @@ $fixture = Join-Path $env:TEMP ("ManaPool test " + [guid]::NewGuid().ToString('N
 $connection = @('--port', 'COM7', '--baud', '460800', '--before', 'no-reset', '--after')
 $images = @(
     '--flash-mode', 'keep', '--flash-freq', 'keep', '--flash-size', 'keep',
-    '0x0', (Join-Path $fixture 'ManaPool-initialization.hex')
+    '0x0', 'ManaPool-initialization.hex'
 )
 $expectedCommands = @{
     'flash-id' = @('--chip', 'auto') + $connection + @('no-reset', '--no-stub', 'flash-id')
@@ -55,7 +55,8 @@ function Read-Host {
     return $script:mock.Answer
 }
 
-function Invoke-ManaPoolTool([string[]]$Arguments) {
+function Invoke-ManaPoolTool([string[]]$Arguments, [string]$Directory) {
+    if ($Directory -cne $fixture) { throw 'The working directory must match the checked files' }
     $command = ($Arguments | Where-Object { $_ -in 'flash-id', 'write-flash', 'verify-flash' }) -join ','
     $script:mock.Calls[$command] = $Arguments
     Add-FlashEvent $command

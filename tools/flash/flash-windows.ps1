@@ -35,8 +35,8 @@ function Get-ManaPoolTarget {
 }
 
 function Invoke-ManaPoolTool {
-    param([string[]]$Arguments)
-    $tool = Join-Path $PSScriptRoot 'esptool.exe'
+    param([string[]]$Arguments, [Parameter(Mandatory)][string]$Directory)
+    $tool = Join-Path $Directory 'esptool.exe'
     if ($Arguments -contains 'flash-id') {
         $result = & $tool @Arguments
         if ($LASTEXITCODE -ne 0) {
@@ -50,16 +50,24 @@ function Invoke-ManaPoolTool {
     $original = @($env:TEMP, $env:TMP, $env:TMPDIR)
     try {
         $env:TEMP = $env:TMP = $env:TMPDIR = $scratch.FullName
-        & $tool @Arguments
-        $status = $LASTEXITCODE
+        # The bundled tool may use a legacy Windows code page when printing paths.
+        # Run in the verified directory and pass only ASCII file names.
+        Push-Location -LiteralPath $Directory -ErrorAction Stop
+        try {
+            & $tool @Arguments
+            $status = $LASTEXITCODE
+        } finally {
+            Pop-Location
+        }
     } finally {
         $env:TEMP, $env:TMP, $env:TMPDIR = $original
         foreach ($file in $scratch.GetFiles('*.bin')) { $file.Delete() }
         if (-not $scratch.GetFileSystemInfos().Length) { $scratch.Delete() }
     }
     if ($status -ne 0) {
+        if ($Arguments -contains 'merge-bin') { throw '离线 HEX 转换失败。' }
         $operation = if ($Arguments -contains 'verify-flash') { '回读校验' } else { '写入' }
-        throw "$operation 失败，请检查 USB 连接和供电，重新进入下载模式后重试。"
+        throw "${operation}失败，请检查 USB 连接和供电，重新进入下载模式后重试。"
     }
 }
 
@@ -80,7 +88,7 @@ function Start-ManaPoolFlash {
     Write-Host "正在检测 $port 的芯片和 Flash 容量…"
     $common = @('--port', $port, '--baud', '460800', '--before', 'no-reset')
     $probe = @('--chip', 'auto') + $common + @('--after', 'no-reset', '--no-stub', 'flash-id')
-    $result = Invoke-ManaPoolTool -Arguments $probe
+    $result = Invoke-ManaPoolTool -Directory $Directory -Arguments $probe
     if ($result -notmatch "(?m)^\s*Connected to ESP32-S3 on ${port}:\s*$" -or
         $result -match 'Secure Download Mode') {
         throw '无法确认目标为正常下载模式的 ESP32-S3。未擦写。'
@@ -104,11 +112,11 @@ function Start-ManaPoolFlash {
     }
     $commands = @('--chip', 'esp32s3') + $common + @('--after')
     $images = @('--flash-mode', 'keep', '--flash-freq', 'keep', '--flash-size', 'keep',
-        '0x0', (Join-Path $Directory 'ManaPool-initialization.hex'))
+        '0x0', 'ManaPool-initialization.hex')
     Write-Host '正在擦除并写入。请保持供电，不要拔线。'
-    Invoke-ManaPoolTool -Arguments ($commands + @('no-reset', 'write-flash', '--erase-all') + $images)
+    Invoke-ManaPoolTool -Directory $Directory -Arguments ($commands + @('no-reset', 'write-flash', '--erase-all') + $images)
     Write-Host '正在按固件内的地址回读校验…'
-    Invoke-ManaPoolTool -Arguments ($commands + @('watchdog-reset', 'verify-flash') + $images)
+    Invoke-ManaPoolTool -Directory $Directory -Arguments ($commands + @('watchdog-reset', 'verify-flash') + $images)
     Write-Host '初始化及回读校验成功。如果未进入 ManaPool 主页，请松开 LEFT 后按复位键。' -ForegroundColor Green
 }
 

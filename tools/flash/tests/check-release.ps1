@@ -39,8 +39,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Offline self-check failed' }
 # Exercise the bundled standalone tool's real HEX address parser, including
 # extraction of all sparse ranges. Never use a device command in this test.
 . (Join-Path $work 'files/flash.ps1')
-$copy = Join-Path $work 'round-trip.hex'
-Invoke-ManaPoolTool -Arguments @('--chip', 'esp32s3', 'merge-bin', '--format', 'hex', '--output', $copy, '0x0', $hex)
+$filesDir = Join-Path $work 'files'
+$copy = Join-Path $filesDir 'round-trip.hex'
+$before = (Get-Location).Path
+$toolArgs = @('--chip', 'esp32s3', 'merge-bin', '--format', 'hex', '--output', 'round-trip.hex', '0x0', 'ManaPool-initialization.hex')
+$log = Invoke-ManaPoolTool -Directory $filesDir -Arguments $toolArgs
+if ((Get-Location).Path -cne $before) { throw 'The flash tool did not restore the working directory' }
+if (($log -join ' ') -match '[^\x00-\x7F]') { throw 'esptool printed a path that depends on the console code page' }
 if ([IO.File]::ReadAllText($hex).Replace("`r`n", "`n") -cne [IO.File]::ReadAllText($copy).Replace("`r`n", "`n")) {
     throw 'esptool HEX round-trip failed'
 }

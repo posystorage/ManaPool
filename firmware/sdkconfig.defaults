@@ -29,6 +29,8 @@ CONFIG_FREERTOS_HZ=1000
 # Online standby can use timed automatic Light-sleep. Keep the digital
 # peripheral domain powered so GPIO46 remains a valid wake source.
 CONFIG_PM_ENABLE=y
+# Station packet activity tail in milliseconds. Keep the AP's DTIM policy.
+CONFIG_ESP_WIFI_SLP_DEFAULT_MIN_ACTIVE_TIME=20
 CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
 CONFIG_PM_LIGHT_SLEEP_CALLBACKS=y
 CONFIG_ESP_SLEEP_DEBUG=y

@@ -1927,7 +1927,9 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
     cJSON *exits = cJSON_AddNumberToObject(power, "touch_d0_exits", touch.exits);
     cJSON *points = cJSON_AddNumberToObject(power, "touch_first_points", touch.first_points);
     cJSON *errors = cJSON_AddNumberToObject(power, "touch_d0_errors", touch.failures);
-    if (!waits || !wait_us || !reuse || !fallbacks || !hz || !changes || !faults || !guard ||
+    cJSON *deep = cJSON_AddBoolToObject(power, "touch_deep_ack", touch.deep_ack);
+    cJSON *cycles = cJSON_AddNumberToObject(power, "touch_deep_entries", touch.deep_entries);
+    if (!deep || !cycles || !waits || !wait_us || !reuse || !fallbacks || !hz || !changes || !faults || !guard ||
         !ack || !disabled || !entered || !exits || !points || !errors)
     {
         cJSON_Delete(result);

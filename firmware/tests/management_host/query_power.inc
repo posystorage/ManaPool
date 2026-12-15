@@ -1,4 +1,20 @@
 /* In-memory HTTP state for the production platform_io() and its event callback. */
+esp_err_t esp_http_client_set_post_field(esp_http_client_handle_t handle, const char *body, int length)
+{
+    assert(handle == &http_fixture);
+    if (body)
+    {
+        assert(!http_fixture.post_body && length > 0);
+    }
+    else
+    {
+        assert(http_fixture.post_body && length == 0);
+        http_fixture.detached++;
+    }
+    http_fixture.post_body = body;
+    return ESP_OK;
+}
+
 esp_http_state_t esp_http_client_get_state(esp_http_client_handle_t handle)
 {
     assert(handle == &http_fixture);
@@ -21,6 +37,12 @@ esp_err_t esp_http_client_delete_all_headers(esp_http_client_handle_t handle)
 {
     assert(handle == &http_fixture);
     http_fixture.cleared++;
+    context_t *query = http_fixture.config.user_data;
+    if (query->selector)
+    {
+        http_fixture.downloaded = aqm_select_received(query->selector);
+        http_fixture.filtered = aqm_select_output_size(query->selector);
+    }
     http_fixture.host_header = false;
     http_fixture.agent_header = false;
     http_fixture.auth_header = false;
@@ -125,6 +147,32 @@ static void query_power_cases(void)
     fixture_query_request(&query, query_string, true, false, false, true);
     fixture_query_request(&query, first, true, false, true, true);
     fixture_query_request(&query, post, false, false, false, true);
+    const char models[] = "{\"method\":\"POST\",\"url\":\"https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels\","
+                          "\"headers\":{\"Authorization\":\"Bearer one\"},\"body\":{\"project\":\"one\"}}";
+    const char summary[] = "{\"method\":\"POST\",\"url\":\"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary\","
+                           "\"headers\":{\"Authorization\":\"Bearer one\"},\"body\":{\"project\":\"two\"}}";
+    const char load[] = "{\"method\":\"POST\",\"url\":\"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\","
+                        "\"headers\":{\"Authorization\":\"Bearer one\",\"x-goog-api-client\":\"test\"},\"body\":{}}";
+    const char renewed[] = "{\"method\":\"POST\",\"url\":\"https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels\","
+                           "\"headers\":{\"Authorization\":\"Bearer two\"},\"body\":{}}";
+    const char token[] = "{\"method\":\"POST\",\"url\":\"https://oauth2.googleapis.com/token\","
+                         "\"headers\":{\"Authorization\":\"Bearer one\"},\"body\":{}}";
+    fixture_query_request(&query, models, false, false, false, true);
+    query.antigravity = true;
+    fixture_query_request(&query, load, true, false, true, true);
+    fixture_query_request(&query, models, true, false, true, true);
+    fixture_query_request(&query, summary, true, true, true, true);
+    fixture_query_request(&query, renewed, true, false, true, true);
+    assert(http_fixture.detached == 4 && !http_fixture.post_body);
+    fixture_query_request(&query, token, false, false, false, true);
+    fixture_query_request(&query, models, true, false, true, true);
+    http_fixture.fail_body_write = true;
+    fixture_query_request(&query, summary, false, true, false, false);
+    assert(query.conservative && !http_fixture.post_body);
+    http_fixture.fail_body_write = false;
+    fixture_query_request(&query, summary, false, false, false, true);
+    query.conservative = false;
+    query.antigravity = false;
     http_fixture.persistent = false;
     fixture_query_request(&query, first, true, false, false, true);
     http_fixture.persistent = true;
@@ -154,6 +202,6 @@ static void query_power_cases(void)
     assert(http_fixture.clients == http_fixture.closed);
     query_power_release();
     assert(!fixture_query_guard);
-    int printed = puts("PASS GET power guard, bounded HTTPS reuse, deadline, header isolation and no replay");
+    int printed = puts("PASS GET and quota POST guards, body completion, HTTPS reuse, deadline, isolation and no replay");
     assert(printed >= 0);
 }

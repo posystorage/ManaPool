@@ -280,6 +280,9 @@ static struct
     bool complete_headers;
     bool expire_after_headers;
     bool observe_power, permitted, low_power, expect_wait;
+    const char *post_body;
+    unsigned detached;
+    bool fail_body_write;
     bool incomplete, persistent, disconnected, prepare_failure;
     unsigned clients, closed, cleared, prepared;
     bool host_header, agent_header, auth_header;
@@ -315,6 +318,7 @@ static int fixture_http_status(esp_http_client_handle_t handle)
 static int fixture_http_cleanup(esp_http_client_handle_t handle)
 {
     assert(handle == &http_fixture);
+    http_fixture.post_body = NULL;
     http_fixture.closed++;
     context_t *query = http_fixture.config.user_data;
     if (query->selector)
@@ -354,7 +358,26 @@ static int fixture_http_perform(esp_http_client_handle_t handle)
         };
         esp_err_t sent_result = http_fixture.config.event_handler(&sent);
         assert(sent_result == ESP_OK);
+        if (http_fixture.post_body)
+        {
+            assert(fixture_query_guard && !http_fixture.low_power);
+            if (http_fixture.fail_body_write)
+            {
+                return ESP_ERR_HTTP_WRITE_DATA;
+            }
+            manapool_http_body_sent(http_fixture.config.event_handler, sent.user_data);
+        }
         assert(http_fixture.low_power == http_fixture.expect_wait && fixture_query_guard != http_fixture.expect_wait);
+        if (!http_fixture.override_response)
+        {
+            esp_http_client_event_t reply = {
+                .event_id = HTTP_EVENT_ON_HEADERS_COMPLETE,
+                .user_data = http_fixture.config.user_data,
+                .client = handle,
+            };
+            esp_err_t result = http_fixture.config.event_handler(&reply);
+            assert(result == ESP_OK && fixture_query_guard && !http_fixture.low_power);
+        }
     }
     if (http_fixture.responses[0])
     {
@@ -1875,7 +1898,26 @@ static void antigravity_download_budget(void)
     int match = strcmp(active_script, current);
     assert(match == 0);
     cJSON_Delete(active);
+    /* Run the real three-request provider script with a persistent peer.
+     * The first call has an additional header. Only calls 2 and 3 match. */
+    http_fixture.observe_power = true;
+    http_fixture.permitted = true;
+    http_fixture.persistent = true;
+    http_fixture.expect_wait = true;
+    unsigned clients_before = http_fixture.clients;
+    unsigned detached_before = http_fixture.detached;
+    query_power_stats_t before = query_power_stats();
     run_antigravity_query(id, false, 400 * 1024, 0);
+    query_power_stats_t after = query_power_stats();
+    assert(http_fixture.clients == clients_before + 2 && http_fixture.detached == detached_before + 3);
+    assert(after.reuse_count == before.reuse_count + 1 && after.wait_count == before.wait_count + 3);
+    assert(!http_fixture.post_body && !fixture_query_guard && !http_fixture.low_power);
+    http_fixture.observe_power = false;
+    http_fixture.permitted = false;
+    http_fixture.persistent = false;
+    http_fixture.expect_wait = false;
+    int logged = puts("PASS provider Lua: three completed POST bodies, three waits, two clients, one reuse");
+    assert(logged >= 0);
     unsigned full_count = s_slots[id].card.data.metric_count;
     assert(full_count >= 2);
     http_fixture.enabled = true;

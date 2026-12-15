@@ -11,7 +11,8 @@ typedef struct {
 esp_err_t touch_init(void);
 typedef struct
 {
-    bool identity_valid, gesture_ack, disabled;
+    bool identity_valid, gesture_ack, disabled, deep_ack;
+    uint32_t deep_entries;
     uint16_t firmware, chip;
     uint8_t module, project;
     uint32_t entered, exits, first_points, failures;

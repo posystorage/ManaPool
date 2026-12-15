@@ -22,6 +22,9 @@ void board_note_activity(void);
 /* Input task publishes whether any key is held, including debounce. */
 void board_set_keys_held(bool held);
 bool board_online_standby(void);
+/* Milliseconds since local interaction, zero while a key is held. */
+uint32_t board_idle_ms(void);
+bool board_wifi_boot_idle(void);
 bool board_battery_rail_enabled(void);
 /* Returns the last successful measurement. */
 board_voltage_t board_battery_voltage(void);

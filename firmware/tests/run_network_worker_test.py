@@ -24,7 +24,7 @@ def run_network_worker():
     include = root / "components/network/include"
     subprocess.run([str(cl), "/nologo", "/std:c11", "/utf-8", "/W3", "/UNDEBUG",
                     f"/I{include}", str(generated), f"/Fe:{exe}"], cwd=out, env=env, check=True)
-    for scenario in range(13):
+    for scenario in range(15):
         subprocess.run([str(exe), str(scenario)], cwd=out, env=env, check=True)
 
 

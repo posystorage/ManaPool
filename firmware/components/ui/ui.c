@@ -28,6 +28,7 @@
 #include "power_control.h"
 #include "query_service.h"
 #include "touch_cst836u.h"
+#include "touch_sleep.h"
 #include "device_storage.h"
 #include "usb_device.h"
 #include "ota_service.h"
@@ -48,6 +49,8 @@ typedef struct
 {
   bool proxy;
   bool enabled;
+  bool touch_sleep;
+  uint16_t seconds;
   uint32_t revision;
 } settings_request_t;
 typedef struct
@@ -69,7 +72,11 @@ static void settings_worker(void *arg)
     BaseType_t received = xQueueReceive(s_settings_requests, &result.request, portMAX_DELAY);
     if (received == pdTRUE)
     {
-      if (result.request.proxy)
+      if (result.request.touch_sleep)
+      {
+        result.status = touch_sleep_save(result.request.seconds);
+      }
+      else if (result.request.proxy)
       {
         result.status = device_proxy_set_enabled(result.request.revision, result.request.enabled);
       }
@@ -469,8 +476,7 @@ static void failed(esp_err_t err, const char *title) {
   if (err != ESP_OK)
     aqm_ui_message(title, "设备忙或暂未就绪。\n请结束当前操作后再试。");
 }
-static void command(aqm_command_t cmd, unsigned provider, void *context) {
-  (void)provider;
+static void command(aqm_command_t cmd, unsigned argument, void *context) {
   (void)context;
   if (power_control_busy())
     return;
@@ -504,11 +510,19 @@ static void command(aqm_command_t cmd, unsigned provider, void *context) {
   }
   case AQM_SAVE_SIDE:
   case AQM_SAVE_STACK:
+  case AQM_SAVE_TOUCH_SLEEP:
   case AQM_PROXY_TOGGLE:
   {
     bool proxy = cmd == AQM_PROXY_TOGGLE;
+    bool touch_sleep = cmd == AQM_SAVE_TOUCH_SLEEP;
+    if (touch_sleep && argument == s_data.touch_sleep_seconds)
+    {
+      break;
+    }
     settings_request_t request = {
       .proxy = proxy,
+      .touch_sleep = touch_sleep,
+      .seconds = touch_sleep ? (uint16_t)argument : 0,
       .enabled = proxy ? !s_data.proxy_enabled : cmd == AQM_SAVE_STACK,
       .revision = proxy ? s_data.proxy_revision : 0,
     };
@@ -528,7 +542,8 @@ static void command(aqm_command_t cmd, unsigned provider, void *context) {
     }
     else
     {
-      const char *title = proxy ? "代理设置暂不能保存" : "显示设置暂不能保存";
+      const char *title = touch_sleep ? "触摸深睡暂不能保存" :
+                          proxy ? "代理设置暂不能保存" : "显示设置暂不能保存";
       aqm_ui_message(title, "保存服务忙或不可用，请稍后重试。");
     }
     break;
@@ -554,6 +569,7 @@ static void command(aqm_command_t cmd, unsigned provider, void *context) {
   }
   case AQM_REFRESH:
   {
+    unsigned provider = argument;
     uint32_t job;
     bool scheduled = query_schedule(provider, false, &job);
     if (s_preview_id >= 0)
@@ -798,6 +814,7 @@ esp_err_t ui_init(void)
   collect(100);
   bool fonts_ok=ui_fonts_init();
   atomic_store(&s_fonts_ready,fonts_ok);
+  s_data.touch_sleep_seconds = touch_sleep_load();
   aqm_ui_init(&s_data, command, NULL);
   aqm_ui_set_home_page_listener(publish_home_priority);
   bool vertical = false;
@@ -857,6 +874,12 @@ esp_err_t ui_init(void)
 void ui_task_ready(void)
 {
   atomic_store(&s_ui_live,true);
+}
+
+uint32_t ui_touch_sleep_update(bool standby)
+{
+  uint32_t delay = touch_sleep_update(standby, s_data.touch_sleep_seconds);
+  return delay;
 }
 
 bool ui_lcd_idle_requested(bool standby)
@@ -930,7 +953,19 @@ void ui_tick(unsigned events) {
   if (received == pdTRUE)
   {
     s_settings_pending = false;
-    if (result.request.proxy)
+    if (result.request.touch_sleep)
+    {
+      if (result.status == ESP_OK)
+      {
+        s_data.touch_sleep_seconds = result.request.seconds;
+        aqm_ui_update(&s_data);
+      }
+      else
+      {
+        aqm_ui_message("触摸深睡未保存", "已保留原设置，请稍后重试。");
+      }
+    }
+    else if (result.request.proxy)
     {
       s_data.proxy_pending = false;
       collect_proxy_status();

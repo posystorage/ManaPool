@@ -31,10 +31,15 @@ typedef int BaseType_t;
 #define CONFIG_PM_ENABLE 1
 #define CONFIG_ST7305_IDLE_LPM 1
 #define CONFIG_ST7305_OSC_FIRST_BYTE 0xA6
-#define pdMS_TO_TICKS(ms) (ms)
+#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
 #define ESP_PM_NO_LIGHT_SLEEP 1
 typedef int esp_pm_lock_handle_t;
 static bool guard_held, fail_guard;
+static bool idle_spinner;
+static bool board_online_standby(void)
+{
+    return idle_spinner;
+}
 static uint8_t rate_commands[96], fail_cmd;
 static unsigned command_count;
 static unsigned delays[32], delay_count;
@@ -151,6 +156,11 @@ static void vTaskDelay(unsigned ms)
     assert(delay_count < sizeof(delays) / sizeof(delays[0]));
     delays[delay_count++] = ms;
     clock_us += 1000 * ms;
+    if (idle_spinner && ms >= 10 && ms < 45)
+    {
+        assert(next_te_delay_us > ms * 1000);
+        next_te_delay_us -= ms * 1000;
+    }
     if (publish_during_settle && ms == 20)
     {
         publish_during_settle = false;
@@ -381,6 +391,38 @@ static void test_status_windows(void)
     assert(memcmp(wire_frame, s_fb, sizeof(s_fb)) == 0);
     puts("PASS: separate status and card windows, compact address order and partial-write repair");
 }
+static void test_paced_guard(void)
+{
+    idle_spinner = true;
+    s_render.paced = true;
+    s_render.bitmap = false;
+    uint32_t delivered = 0;
+    delay_count = 0;
+    for (unsigned i = 0; i < 3; i++)
+    {
+        s_stats.requested++;
+        uint64_t previous = s_stats.te_guard_us;
+        int64_t start = clock_us;
+        esp_err_t result = refresh_panel(ST7305_ACTIVE_FRAME_TIMEOUT_MS, true, &delivered);
+        assert(result == ESP_OK && delivered == s_stats.requested && !guard_held);
+        assert(clock_us - start >= 62500 && clock_us - start < 63500);
+        if (i == 2)
+        {
+            assert(delay_count == 1 && s_stats.te_guard_us - previous < 23000);
+        }
+    }
+    s_render.bitmap = true;
+    idle_before_te(true, true, clock_us + 75000);
+    idle_spinner = false;
+    idle_before_te(true, false, clock_us + 75000);
+    assert(delay_count == 1);
+    delay_count = 0;
+    s_render.bitmap = false;
+    s_render.paced = false;
+    int written = puts("PASS: predicted idle TE slack keeps the original edge and excludes swipe and input");
+    assert(written >= 0);
+}
+
 static void test_scan_policy(void)
 {
     assert(!guard_held && s_stats.te_guard_us > 0 && s_scan_hz == 16);
@@ -589,6 +631,7 @@ int main(void)
     s_paused = false;
     test_status_windows();
     test_batched_regions();
+    test_paced_guard();
     test_scan_policy();
     return 0;
 }

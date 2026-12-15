@@ -575,12 +575,13 @@ static void lvgl_task(void *arg)
       standby = current_standby;
       ui_events_post(UI_EVENT_DATA);
     }
+    uint32_t touch_wait_ms = ui_touch_sleep_update(standby);
     bool background_work = power_control_update_idle(&power_policy, standby);
     draw_pending_frame();
     /* The worker waits for submitted frames, but cannot see an icon still
      * waiting for a previous frame, a bitmap composite or a submit retry. */
-    bool paint_queued = !s_repaint_requested && !s_bitmap_pending && s_dirty_count == 0;
-    st7305_set_standby(idle_scan && standby && paint_queued);
+    bool paint_waiting = s_repaint_requested || s_bitmap_pending;
+    st7305_set_standby(idle_scan && standby && !paint_waiting && s_dirty_count == 0);
     if (!standby)
     {
       if (delay_ms < 5)
@@ -597,6 +598,12 @@ static void lvgl_task(void *arg)
       /* A paced frame, including a duplicate, notifies on completion. Touch
        * also notifies directly. Leave a bounded watchdog for a lost update. */
       delay_ms = background_work || animating ? 500 : 30000;
+      /* A repaint can be raised while composing the final frame, after the
+       * last completion notification. Recheck it before the long idle wait. */
+      if (idle_scan && paint_waiting && !s_dirty_count)
+      {
+        delay_ms = 100;
+      }
       if (s_dirty_count)
       {
         int64_t now = esp_timer_get_time();
@@ -610,6 +617,10 @@ static void lvgl_task(void *arg)
           delay_ms = (uint32_t)((remaining + 999) / 1000);
         }
       }
+    }
+    if (touch_wait_ms < delay_ms)
+    {
+      delay_ms = touch_wait_ms;
     }
     TickType_t delay = pdMS_TO_TICKS(delay_ms);
     ulTaskNotifyTake(pdTRUE, delay);

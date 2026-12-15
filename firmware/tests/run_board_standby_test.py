@@ -24,8 +24,8 @@ functions = "\n".join(extract(name) for name in (
     "static void voltage_task(", "board_voltage_t board_battery_voltage(",
     "void board_set_battery_callback(", "int64_t board_battery_request_sample(",
     "void board_battery_resume(", "void board_set_usb_probe_parked(",
-    "void board_note_activity(", "void board_set_keys_held(",
-    "bool board_online_standby(", "esp_err_t board_amp_power(", "void board_amp_enable(",
+    "void board_note_activity(", "void board_set_keys_held(", "uint32_t board_idle_ms(",
+    "bool board_online_standby(", "bool board_wifi_boot_idle(", "esp_err_t board_amp_power(", "void board_amp_enable(",
     "static board_voltage_t vbus_sample_with_age(", "board_voltage_t board_vbus_voltage(",
     "bool board_vbus_present(", "bool board_vbus_read_state(",
     "bool board_vbus_read_present(", "bool board_vbus_absent("))

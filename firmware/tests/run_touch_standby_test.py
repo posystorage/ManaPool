@@ -24,6 +24,9 @@ def main():
                for name in ("touch_cst836u.h", "cst836u_protocol.h")]
     suite = template.replace("/* INSERT_TOUCH_STATE */", "\n".join([*headers, driver[:functions]]))
     suite = suite.replace("/* INSERT_TOUCH_FUNCTIONS */", driver[functions:start] + driver[end:])
+    policy = source(ROOT / "components/ui/touch_sleep.c")
+    sleep_tests = (ROOT / "tests/touch_sleep_host.c.in").read_text(encoding="utf-8")
+    suite = suite.replace("/* INSERT_SLEEP_TESTS */", sleep_tests.replace("/* INSERT_POLICY */", policy))
     generated = out / "touch_standby_host.c"
     generated.write_text(suite, encoding="utf-8", newline="\n")
 

@@ -124,8 +124,8 @@ typedef struct
   query_heap_t heap_failure;
 } http_diagnostic_t;
 #endif
-/* Owned by one aqm_run invocation. An idle handle has no request headers,
- * never held a POST body and cannot outlive its callback context. */
+/* Owned by one aqm_run invocation. Drop all request headers and detach
+ * the caller's POST buffer before saving an otherwise reusable handle. */
 typedef struct
 {
   esp_http_client_handle_t handle;
@@ -133,6 +133,7 @@ typedef struct
   uint8_t headers_digest[32];
   uint32_t auth;
   int tx_capacity;
+  bool quota_post;
 } query_connection_t;
 
 typedef struct {
@@ -152,6 +153,7 @@ typedef struct {
   unsigned max_http_requests;
   unsigned http_attempts;
   bool optimize, may_wait, waiting, conservative;
+  bool antigravity, wait_for_body;
   int64_t wait_start;
   query_power_stats_t power;
   query_connection_t connection;
@@ -559,7 +561,7 @@ static esp_err_t event(esp_http_client_event_t *e)
   context_t *c = e->user_data;
   /* perform() may block in the transport read before returning EAGAIN.
    * This event starts the wait only for a GET without a request body. */
-  if (e->event_id == HTTP_EVENT_HEADERS_SENT)
+  if (e->event_id == HTTP_EVENT_HEADERS_SENT && !c->wait_for_body)
   {
     begin_response_wait(c);
   }
@@ -635,6 +637,42 @@ static esp_err_t event(esp_http_client_event_t *e)
   }
   return ESP_OK;
 }
+/* Called synchronously by the build-local HTTP client after a complete
+ * body write. Do not interpret another HTTP user's callback context. */
+void manapool_http_body_sent(http_event_handle_cb handler, void *user_data)
+{
+  if (handler == event && user_data)
+  {
+    context_t *c = user_data;
+    if (c->wait_for_body)
+    {
+      begin_response_wait(c);
+    }
+  }
+}
+
+static bool quota_post_url(const char *url)
+{
+  static const char *const origins[] = {
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:",
+    "https://cloudcode-pa.googleapis.com/v1internal:"
+  };
+  for (size_t i = 0; i < sizeof(origins) / sizeof(origins[0]); i++)
+  {
+    size_t length = strlen(origins[i]);
+    int matches = strncmp(url, origins[i], length);
+    if (matches == 0)
+    {
+      const char *method = url + length;
+      int load = strcmp(method, "loadCodeAssist");
+      int models = strcmp(method, "fetchAvailableModels");
+      int summary = strcmp(method, "retrieveUserQuotaSummary");
+      return load == 0 || models == 0 || summary == 0;
+    }
+  }
+  return false;
+}
+
 /* IDF can paginate headers, but it must fit one whole header line. Include
  * the request line because IDF prepends it to the first header page. */
 static int request_tx_buffer_size(const char *url, const cJSON *headers)
@@ -713,7 +751,8 @@ static bool connection_identity(const char *url, const cJSON *headers, query_con
 static bool prepare_connection(query_connection_t *saved, const query_connection_t *next,
                                const esp_http_client_config_t *cfg)
 {
-  if (!saved->handle || saved->auth != next->auth || saved->tx_capacity < cfg->buffer_size_tx)
+  if (!saved->handle || saved->auth != next->auth || saved->quota_post != next->quota_post ||
+      saved->tx_capacity < cfg->buffer_size_tx)
   {
     return false;
   }
@@ -756,6 +795,14 @@ static bool save_connection(context_t *c, query_connection_t *next, esp_http_cli
   if (state != HTTP_STATE_CONNECTED || !complete || !persistent)
   {
     return false;
+  }
+  if (next->quota_post)
+  {
+    esp_err_t detached = esp_http_client_set_post_field(client, NULL, 0);
+    if (detached != ESP_OK)
+    {
+      return false;
+    }
   }
   esp_err_t cleared = esp_http_client_delete_all_headers(client);
   if (cleared != ESP_OK)
@@ -852,6 +899,14 @@ static int platform_io(void *p, const char *request, char *out, size_t cap)
   const cJSON *b = cJSON_GetObjectItemCaseSensitive(q, "body");
   bool null_body = cJSON_IsNull(b);
   bool direct_get = c->optimize && !c->conservative && get == 0 && (!b || null_body);
+  bool quota_post = false;
+  if (c->antigravity && c->optimize && !c->conservative && post == 0 && b && !null_body)
+  {
+    bool json_body = cJSON_IsObject(b);
+    bool endpoint = quota_post_url(url);
+    const char *authorization = text(headers, "Authorization");
+    quota_post = json_body && endpoint && authorization[0] != 0;
+  }
   int tx_buffer_size = request_tx_buffer_size(url, headers);
   next.tx_capacity = tx_buffer_size;
 #ifdef ESP_PLATFORM
@@ -875,6 +930,7 @@ static int platform_io(void *p, const char *request, char *out, size_t cap)
   if (c->proxy.enabled)
   {
     direct_get = false;
+    quota_post = false;
     proxy_transport = query_proxy_transport_create(&c->proxy, c->deadline, cfg.is_async);
     if (!proxy_transport)
     {
@@ -886,8 +942,9 @@ static int platform_io(void *p, const char *request, char *out, size_t cap)
     cfg.transport = proxy_transport;
   }
 #endif
-  if (direct_get)
+  if (direct_get || quota_post)
   {
+    next.quota_post = quota_post;
     reusable = connection_identity(url, headers, &next);
     if (reusable)
     {
@@ -973,7 +1030,8 @@ static int platform_io(void *p, const char *request, char *out, size_t cap)
     query_heap_t heap_before = query_heap_snapshot();
 #endif
     esp_err_t e;
-    c->may_wait = direct_get;
+    c->wait_for_body = quota_post;
+    c->may_wait = direct_get || quota_post;
     if (reused)
     {
       c->power.reuse_count++;
@@ -982,7 +1040,7 @@ static int platform_io(void *p, const char *request, char *out, size_t cap)
     while (true)
     {
       e = esp_http_client_perform(h);
-      if (reused && e == ESP_ERR_HTTP_EAGAIN)
+      if ((reused || quota_post) && e == ESP_ERR_HTTP_EAGAIN)
       {
         esp_http_state_t state = esp_http_client_get_state(h);
         if (state == HTTP_STATE_INIT)
@@ -1137,6 +1195,8 @@ static int platform_io(void *p, const char *request, char *out, size_t cap)
   }
 cleanup:
   finish_response_wait(c);
+  c->may_wait = false;
+  c->wait_for_body = false;
   if (ret && (reused || initial_wait_count != c->power.wait_count))
   {
     c->conservative = true;
@@ -1766,6 +1826,8 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
   }
   context_t c = {.id = id, .auth = auth, .transport_diagnostic = transport_diagnostic,
                  .max_http_requests = max_http_requests};
+  int antigravity = strcmp(account.provider, "antigravity");
+  c.antigravity = antigravity == 0;
   if (automatic && !candidate && !capture && transport_diagnostic == QUERY_TRANSPORT_DIAGNOSTIC_NONE)
   {
     BaseType_t locked = xSemaphoreTake(s_mutex, portMAX_DELAY);
@@ -1813,6 +1875,11 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
     {
       int result = aqm_run(script, creds, hosts, started, platform_io, clock_ms, &c, out, 32000);
       discard_connection(&c);
+      /* No more requests in this job. Park Wi-Fi before parsing and
+       * checkpointing, including for manual, proxy and fallback jobs.
+       * The separate CPU sleep guard remains held through durable writes. */
+      bool parked = network_query_wait_begin();
+      (void)parked;
       if (result == 0)
       {
         size_t length = strlen(out);
@@ -1840,13 +1907,6 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
   report_http_failure(report, &c);
   device_proxy_clear_snapshot(&c.proxy);
 #endif
-  if (c.power.wait_count && !c.conservative)
-  {
-    /* Only local report generation and durable storage remain. Keep the CPU
-     * guard through commit, and let the network worker park the radio now. */
-    bool parked = network_query_wait_begin();
-    (void)parked;
-  }
   cJSON_AddNumberToObject(report, "job", job);
   cJSON_AddBoolToObject(report, "candidate", candidate);
   cJSON_AddNumberToObject(report, "bundle_revision", rev);

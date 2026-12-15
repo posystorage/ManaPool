@@ -43,6 +43,8 @@ bool network_query_ready(void);
 void network_set_query_ready_callback(void (*callback)(void));
 /* Local standby transitions and OTA state changes can alter STA modem policy. */
 void network_power_policy_changed(void);
+/* An actual UDP discovery probe, independent of the desktop heartbeat. */
+void network_discovery_seen(void);
 /* Single query worker acquires before network I/O and releases at completion. */
 esp_err_t network_query_power_acquire(void);
 /* Nonblocking hints from the query worker. Only an idle battery-powered STA

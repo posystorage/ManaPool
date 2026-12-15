@@ -31,6 +31,7 @@ static bool s_boot_from_deep_sleep, s_boot_from_power_key;
 static bool s_usb_probe_parked;
 /* Keep startup active until the input task publishes its first key sample. */
 static bool s_keys_held = true;
+static bool s_before_first_input = true;
 static void (*s_vbus_callback)(void);
 static void (*s_battery_callback)(void);
 static bool s_battery_paused, s_battery_requested, s_battery_sampling;
@@ -292,6 +293,7 @@ void board_note_activity(void)
 {
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_lock);
+    s_before_first_input = false;
     bool was_idle = online_standby_locked(now);
     if (now > s_last_activity_us)
     {
@@ -311,6 +313,10 @@ void board_set_keys_held(bool held)
     bool wake = false;
     if (held != s_keys_held)
     {
+        if (held)
+        {
+            s_before_first_input = false;
+        }
         wake = online_standby_locked(now);
         s_keys_held = held;
         if (now > s_last_activity_us)
@@ -331,6 +337,28 @@ bool board_battery_rail_enabled(void)
     bool enabled = s_bat_rail_enabled;
     portEXIT_CRITICAL(&s_lock);
     return enabled;
+}
+
+bool board_wifi_boot_idle(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool untouched = s_before_first_input && !s_keys_held;
+    portEXIT_CRITICAL(&s_lock);
+    return untouched;
+}
+
+uint32_t board_idle_ms(void)
+{
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_lock);
+    int64_t elapsed = s_keys_held ? 0 : now - s_last_activity_us;
+    portEXIT_CRITICAL(&s_lock);
+    if (elapsed <= 0)
+    {
+        return 0;
+    }
+    int64_t ms = elapsed / 1000;
+    return ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
 }
 
 bool board_online_standby(void)

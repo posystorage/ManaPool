@@ -17,6 +17,7 @@
 #define HTTP_METHOD_GET 0
 typedef void *esp_http_client_handle_t;
 typedef struct {int event_id,data_len;void *user_data,*data;esp_http_client_handle_t client;} esp_http_client_event_t;
+typedef esp_err_t (*http_event_handle_cb)(esp_http_client_event_t *);
 typedef struct
 {
     const char *url, *user_agent;
@@ -43,7 +44,7 @@ esp_err_t esp_http_client_set_header(esp_http_client_handle_t handle, const char
 static inline esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *c){(void)c;return NULL;}
 static inline int esp_http_client_close(esp_http_client_handle_t h){(void)h;return 0;}
 static inline int esp_http_client_set_method(esp_http_client_handle_t h,int m){(void)h;(void)m;return 0;}
-static inline int esp_http_client_set_post_field(esp_http_client_handle_t h,const char *b,int n){(void)h;(void)b;(void)n;return 0;}
+esp_err_t esp_http_client_set_post_field(esp_http_client_handle_t handle, const char *body, int length);
 static inline int esp_http_client_perform(esp_http_client_handle_t h){(void)h;return ESP_FAIL;}
 static inline int esp_http_client_get_status_code(esp_http_client_handle_t h){(void)h;return 0;}
 static inline int esp_http_client_cleanup(esp_http_client_handle_t h){(void)h;return 0;}

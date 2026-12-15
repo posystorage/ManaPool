@@ -10,6 +10,7 @@
 #include "mbedtls/base64.h"
 #include "mbedtls/platform_util.h"
 #include "management_internal.h"
+#include "network.h"
 #include "nvs.h"
 #include "ota_service.h"
 #include "ui_events.h"
@@ -603,6 +604,7 @@ static void discovery(void *p) {
     int n =
         recvfrom(fd, input, sizeof(input), 0, (struct sockaddr *)&peer, &len);
     if (n == 13 && !memcmp(input, "AQM_DISCOVER3", 13)) {
+      network_discovery_seen();
       cJSON *o = hello();
       char *data = cJSON_PrintUnformatted(o);
       if (data) {

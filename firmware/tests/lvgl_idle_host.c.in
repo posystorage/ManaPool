@@ -159,9 +159,14 @@ static void board_cpu_set_query_idle(void)
 {
     query_idle_calls++;
 }
+static bool fake_vbus;
+static bool board_vbus_present(void)
+{
+    return fake_vbus;
+}
 typedef struct
 {
-    bool known, standby, updating;
+    bool known, standby, updating, vbus;
 } power_idle_policy_t;
 /* INSERT_POLICY */
 static int64_t esp_timer_get_time(void)
@@ -186,6 +191,11 @@ static unsigned ulTaskNotifyTake(int clear, TickType_t delay)
         longjmp(finished, 1);
     }
     return 0;
+}
+static uint32_t touch_deadline = UINT32_MAX;
+static uint32_t ui_touch_sleep_update(bool standby)
+{
+    return standby ? touch_deadline : UINT32_MAX;
 }
 /* INSERT_TASK */
 static void run_case(unsigned events, unsigned busy, bool animation,
@@ -223,7 +233,19 @@ static void run_case(unsigned events, unsigned busy, bool animation,
 }
 int main(void)
 {
+    power_idle_policy_t policy = {0};
+    bool busy = power_control_update_idle(&policy, true);
+    assert(!busy && network_notifications == 1);
+    fake_vbus = true;
+    busy = power_control_update_idle(&policy, true);
+    assert(!busy && network_notifications == 2);
+    fake_vbus = false;
+    busy = power_control_update_idle(&policy, true);
+    assert(!busy && network_notifications == 3);
     run_case(0, false, false, 1, 30000, 30000);
+    touch_deadline = 25000;
+    run_case(0, false, false, 1, 25000, 25000);
+    touch_deadline = UINT32_MAX;
     run_case(UI_EVENT_DATA, false, false, 2, 30000, 30000);
     run_case(UI_EVENT_INPUT, false, false, 2, 30000, 10);
     run_case(0, 1, false, 1, 500, 500);
@@ -240,9 +262,9 @@ int main(void)
     /* An old frame still owns the panel. Wait for its completion before
      * the new icon can be submitted. Never start LPM between the two. */
     s_repaint_requested = true;
-    run_case(0, 0, false, 1, 30000, 30000);
+    run_case(0, 0, false, 1, 100, 30000);
     s_bitmap_pending = true;
-    run_case(0, 0, false, 1, 30000, 30000);
+    run_case(0, 0, false, 1, 100, 30000);
     s_dirty_count = 1;
     s_retry_publish_at = 75000;
     run_case(0, 0, false, 1, 75, 75);

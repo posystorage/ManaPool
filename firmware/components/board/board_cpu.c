@@ -36,9 +36,16 @@ static const uint32_t wake_low_mask =
 static const uint32_t wake_high_mask = 1U << (BOARD_KEY_RIGHT_GPIO - 32);
 static uint32_t s_pin_config[sizeof(wake_pins) / sizeof(wake_pins[0])];
 
+/* Do not re-arm the paused touch IRQ in the PM callback. */
+static bool s_touch_armed;
 static bool input_pending(void)
 {
-    return ((GPIO.status | ~GPIO.in) & wake_low_mask) != 0 ||
+    uint32_t mask = wake_low_mask;
+    if (!s_touch_armed)
+    {
+        mask &= ~(1U << BOARD_TOUCH_INT_GPIO);
+    }
+    return ((GPIO.status | ~GPIO.in) & mask) != 0 ||
         ((GPIO.status1.intr_st | GPIO.in1.data) & wake_high_mask) != 0;
 }
 
@@ -51,6 +58,7 @@ static esp_err_t prepare_light_sleep(int64_t planned_us, void *arg)
     (void)arg;
     s_sleep_context.sleep_request_result = ESP_ERR_INVALID_STATE;
     s_sleep_context.lightsleep_cnt = 0;
+    s_touch_armed = GPIO.pin[BOARD_TOUCH_INT_GPIO].int_ena != 0;
     s_pending_input = input_pending();
     for (unsigned i = 0; i < sizeof(wake_pins) / sizeof(wake_pins[0]); i++)
     {
@@ -58,7 +66,7 @@ static esp_err_t prepare_light_sleep(int64_t planned_us, void *arg)
         s_pin_config[i] = GPIO.pin[pin].val;
         GPIO.pin[pin].int_ena = 0;
         GPIO.pin[pin].int_type = pin == BOARD_KEY_RIGHT_GPIO ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL;
-        GPIO.pin[pin].wakeup_enable = 1;
+        GPIO.pin[pin].wakeup_enable = pin != BOARD_TOUCH_INT_GPIO || s_touch_armed;
     }
     return ESP_OK;
 }

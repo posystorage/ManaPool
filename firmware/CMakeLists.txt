@@ -1,9 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-set(PROJECT_VER "0.16.1")
+set(PROJECT_VER "1.6.4")
 project(manapool)
 include(cmake/tinyusb_hid_overlay.cmake)
 include(cmake/lvgl_i1_fill.cmake)
+include(cmake/http_body_sent.cmake)
 
 # Keep the LVGL object pool in PSRAM, including when an existing sdkconfig
 # still contains the old 64 KiB default.

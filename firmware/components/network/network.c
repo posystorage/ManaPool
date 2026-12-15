@@ -55,6 +55,12 @@ static bool s_wifi_wake_registered;
 #endif
 static bool s_power_mode_known;
 static wifi_ps_type_t s_power_mode;
+/* Units are AP beacon periods. Use the longer interval only between jobs. */
+enum { STATION_LISTEN_BEACONS = 3 };
+static bool s_long_listen_blocked;
+static int64_t s_power_retry_at;
+static int64_t s_discovery_until;
+static int64_t s_discovery_wake_at;
 static bool s_connect_queued, s_resume_requested;
 static bool s_settings_confirmed_missing;
 static bool s_attempting, s_candidate, s_pending_save, s_switching, s_have_current;
@@ -233,13 +239,46 @@ void network_power_policy_changed(void)
     wake_worker();
 }
 
-bool network_query_wait_begin(void)
+void network_discovery_seen(void)
+{
+    /* Cover the next two desktop discovery ticks. Regular unicast traffic
+     * and the management heartbeat never extend this window. */
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_lock);
+    bool notify = now >= s_discovery_until;
+    s_discovery_until = now + 5000000;
+    portEXIT_CRITICAL(&s_lock);
+    if (notify)
+    {
+        wake_worker();
+    }
+}
+
+static bool station_on_battery(void)
+{
+    board_voltage_t supply = board_vbus_voltage();
+    return supply.valid && supply.error == ESP_OK && supply.input_mv < CONFIG_BOARD_VBUS_ABSENT_MV;
+}
+
+/* Keep the existing query wait gate, including the untouched boot window.
+ * A local gesture never grants a new server wait exemption. */
+static bool query_idle_allowed(bool battery)
 {
     bool standby = board_online_standby();
+    if (standby)
+    {
+        return true;
+    }
+    bool untouched = board_wifi_boot_idle();
+    return untouched && battery;
+}
+
+bool network_query_wait_begin(void)
+{
+    bool battery = station_on_battery();
+    bool standby = query_idle_allowed(battery);
     bool updating = ota_service_busy();
-    board_voltage_t supply = board_vbus_voltage();
-    if (!standby || updating || !supply.valid || supply.error != ESP_OK ||
-        supply.input_mv >= CONFIG_BOARD_VBUS_ABSENT_MV)
+    if (!standby || updating || !battery)
     {
         return false;
     }
@@ -720,6 +759,7 @@ static esp_err_t apply_connection(void) {
     memcpy(cfg.sta.ssid, s_current.ssid, ssid_len);
     memcpy(cfg.sta.password, s_current.password, password_len);
     cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    cfg.sta.listen_interval = s_long_listen_blocked ? 0 : STATION_LISTEN_BEACONS;
     cfg.sta.threshold.authmode = password_len ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     cfg.sta.pmf_cfg.capable = true;
     cfg.sta.pmf_cfg.required = false;
@@ -822,35 +862,58 @@ static void scan_done(void) {
 }
 static void update_station_power(const network_status_t *status, int64_t now)
 {
-    static int64_t retry_at;
     portENTER_CRITICAL(&s_lock);
     bool query_active = s_query_power_active;
     bool waiting = s_query_waiting;
+    int64_t discovery_until = s_discovery_until;
     bool confirm = query_active && !s_query_power_done;
     uint32_t generation = s_query_power_generation;
     portEXIT_CRITICAL(&s_lock);
-    if (!confirm && (!s_wifi_started || now < retry_at))
+    if (!confirm && (!s_wifi_started || now < s_power_retry_at))
     {
         return;
     }
-    bool standby = board_online_standby();
+    bool battery = station_on_battery();
+    bool standby = query_idle_allowed(battery);
     bool updating = ota_service_busy();
-    bool idle_station = standby && status->has_ip && !status->portal_active &&
-                        !status->scan_busy && !s_attempting && !updating && (!query_active || waiting);
-    wifi_ps_type_t wanted = idle_station ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE;
+    bool connected = status->has_ip && !status->portal_active && !status->scan_busy && !s_attempting && !updating;
+    wifi_ps_type_t wanted = WIFI_PS_NONE;
+    s_discovery_wake_at = 0;
+    /* Local input raises the CPU and panel rates but needs no continuous RX.
+     * A query must first get an awake acknowledgement. Even eligible server
+     * waits keep the previous MIN_MODEM policy and interaction guard. */
+    if (connected && !query_active && battery && status->saved && status->state == NET_CONNECTED)
+    {
+        bool discovering = now < discovery_until;
+        wanted = (s_long_listen_blocked || discovering) ? WIFI_PS_MIN_MODEM : WIFI_PS_MAX_MODEM;
+        if (discovering && !s_long_listen_blocked)
+        {
+            s_discovery_wake_at = discovery_until;
+        }
+    }
+    else if (connected && standby && (!query_active || waiting))
+    {
+        wanted = WIFI_PS_MIN_MODEM;
+    }
     esp_err_t result = ESP_OK;
+    s_power_retry_at = 0;
     if (s_wifi_started && (!s_power_mode_known || wanted != s_power_mode))
     {
         result = esp_wifi_set_ps(wanted);
+        if (result != ESP_OK && wanted == WIFI_PS_MAX_MODEM)
+        {
+            s_long_listen_blocked = true;
+            wanted = WIFI_PS_MIN_MODEM;
+            result = esp_wifi_set_ps(wanted);
+        }
         if (result == ESP_OK)
         {
             s_power_mode = wanted;
             s_power_mode_known = true;
-            retry_at = 0;
         }
         else
         {
-            retry_at = now + 1000000;
+            s_power_retry_at = now + 1000000;
         }
     }
     if (confirm)
@@ -886,11 +949,19 @@ static TickType_t network_wait_ticks(void)
     bool query_needs_radio = s_query_power_active && !s_query_waiting;
     portEXIT_CRITICAL(&s_lock);
     bool settled = idle && !updating && !query_needs_radio && status.state == NET_CONNECTED && status.has_ip &&
-                   status.saved && s_wifi_started && s_power_mode_known &&
-                   s_power_mode == WIFI_PS_MIN_MODEM && !s_load_pending &&
+                   status.saved && s_wifi_started && s_power_mode_known && !s_power_retry_at &&
+                   (s_power_mode == WIFI_PS_MIN_MODEM || s_power_mode == WIFI_PS_MAX_MODEM) && !s_load_pending &&
                    !s_reconnect_at && !s_close_at;
     if (settled)
     {
+        if (s_discovery_wake_at)
+        {
+            int64_t now = esp_timer_get_time();
+            int64_t remaining = s_discovery_wake_at - now;
+            uint32_t delay_ms = remaining > 0 ? (uint32_t)((remaining + 999) / 1000) : 0;
+            TickType_t ticks = pdMS_TO_TICKS(delay_ms);
+            return ticks ? ticks : 1;
+        }
         /* Driver events, local standby changes and OTA wake this queue explicitly. */
         return portMAX_DELAY;
     }
@@ -1093,6 +1164,14 @@ static void task(void *arg)
         portEXIT_CRITICAL(&s_lock);
         int64_t now = esp_timer_get_time();
         network_status_t status = read_status();
+        bool lost_while_listening = !s_attempting && s_power_mode_known && s_power_mode == WIFI_PS_MAX_MODEM;
+        if ((events & EV_DISCONNECT) && !s_switching && (lost_while_listening || reason == WIFI_REASON_ASSOC_FAIL ||
+            reason == WIFI_REASON_BEACON_TIMEOUT))
+        {
+            /* An AP can reject the advertised interval even before the first
+             * power mode change. Retry with the IDF default until reboot. */
+            s_long_listen_blocked = true;
+        }
         update_station_power(&status, now);
         if (s_suspended)
             continue;

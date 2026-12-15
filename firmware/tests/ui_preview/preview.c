@@ -1635,7 +1635,30 @@ int main(void)
  click("display");assert(aqm_ui_page()==AQM_DISPLAY);save("display-layout");
  click("stack");assert(aqm_ui_vertical());aqm_ui_open(AQM_DISPLAY);click("side");aqm_ui_open(AQM_SETTINGS);click("display");click("back");assert(aqm_ui_page()==AQM_SETTINGS);
  click("device");assert(aqm_ui_page()==AQM_INFO);save("device-info");assert(!aqm_ui_find_control("upgrade"));click("storage");save("device-storage");exercise_storage_snapshot();exercise_sd_controls();click("back");click("diagnostics");assert(aqm_ui_page()==AQM_DIAGNOSTICS);save("device-diagnostics");click("back");assert(aqm_ui_page()==AQM_INFO);click("back");assert(aqm_ui_page()==AQM_SETTINGS);
- click("power");save("power");assert(!aqm_ui_find_control("sleep"));click("shutdown");assert(aqm_ui_page()==AQM_DIALOG);previous=requests;aqm_ui_key(AQM_SELECT);aqm_ui_process();assert(requests==previous&&aqm_ui_page()==AQM_POWER);
+ click("power");
+ save("power");
+ assert(data.touch_sleep_seconds == 0);
+ static const char *sleep_ids[] = {"touch_30s", "touch_2min", "touch_10min", "touch_never"};
+ static const unsigned sleep_seconds[] = {30, 120, 600, 0};
+ for (unsigned i = 0; i < 4; i++)
+ {
+     previous = requests;
+     click(sleep_ids[i]);
+     assert(requests == previous + 1 && last_command == AQM_SAVE_TOUCH_SLEEP);
+     assert(last_provider == sleep_seconds[i]);
+     data.touch_sleep_seconds = (uint16_t)last_provider;
+     update_fixture();
+     if (i == 0)
+     {
+         save("power-touch-30s");
+     }
+ }
+ aqm_ui_key(AQM_LEFT);
+ aqm_ui_key(AQM_SELECT);
+ aqm_ui_process();
+ assert(last_command == AQM_SAVE_TOUCH_SLEEP && last_provider == 600);
+ puts("PASS: power page default, all four touch idle choices and key selection");
+ click("shutdown");assert(aqm_ui_page()==AQM_DIALOG);previous=requests;aqm_ui_key(AQM_SELECT);aqm_ui_process();assert(requests==previous&&aqm_ui_page()==AQM_POWER);
  click("shutdown");save("power-confirm");click("confirm");assert(last_command==AQM_SHUTDOWN);
  exercise_power_confirmation();
  exercise_low_battery();

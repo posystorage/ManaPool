@@ -69,6 +69,10 @@ typedef enum {
     OPEN_AUDIO,
     OPEN_DIAG,
     OPEN_POWER,
+    TOUCH_30S,
+    TOUCH_2MIN,
+    TOUCH_10MIN,
+    TOUCH_NEVER,
     SET_SIDE,
     SET_STACK,
     SETUP,
@@ -148,7 +152,7 @@ static struct {
     lv_obj_t *dynamic, *wifi_setting;
     lv_obj_t *proxy_state, *proxy_address, *proxy_toggle, *proxy_toggle_label;
     lv_obj_t *storage_flash, *storage_cfg, *storage_sd, *storage_sd_capacity, *storage_slot;
-    lv_obj_t *storage_button, *storage_button_label;
+    lv_obj_t *storage_button, *storage_button_label, *power_level;
     lv_obj_t *battery_level, *battery_icon, *battery_bolt, *desktop_transport, *power_status;
     lv_obj_t *wifi_icon, *wifi_warning, *standby_icon, *ota_status;
     int battery_fill_width;
@@ -1458,7 +1462,7 @@ static void settings(lv_obj_t *root)
     row(root, "network", "网络配置", "", OPEN_WIFI, 52);
     row(root, "display", "显示与阅读", v.vertical ? "上下分屏" : "左右分屏", OPEN_DISPLAY, 99);
     row(root, "audio", "声音与录音", "手动测试", OPEN_AUDIO, 146);
-    row(root, "power", "电源管理", "关机", OPEN_POWER, 193);
+    row(root, "power", "电源管理", "触摸深睡与关机", OPEN_POWER, 193);
     row(root, "device", "设备与存储", v.snapshot[0].version, OPEN_INFO, 240);
 }
 static void display_page(lv_obj_t *root) {
@@ -1690,9 +1694,36 @@ static void diagnostic_page(lv_obj_t *root)
         button(root, "raw_test", "裸屏测试", RAW, 204, 242, 180, false);
     }
 }
+static const struct
+{
+    action_t action;
+    uint16_t seconds;
+    const char *id;
+    const char *label;
+    int width;
+} touch_options[] = {
+    {TOUCH_30S, 30, "touch_30s", "30 秒", 61},
+    {TOUCH_2MIN, 120, "touch_2min", "2 分钟", 75},
+    {TOUCH_10MIN, 600, "touch_10min", "10 分钟", 84},
+    {TOUCH_NEVER, 0, "touch_never", "永不（费电）", 124},
+};
+
 static void power_page(lv_obj_t *root)
 {
-    v.dynamic = text(root, "", 16, 70, 368, &ui_font_18, false);
+    v.dynamic = text(root, "", 16, 53, 184, &ui_font_18, false);
+    v.power_level = text(root, "", 218, 53, 166, &ui_font_18, false);
+    line(root, 16, 109, 368);
+    text(root, "触摸深睡延时", 16, 114, 368, &ui_font_18, false);
+    int x = 16;
+    for (unsigned i = 0; i < sizeof(touch_options) / sizeof(touch_options[0]); i++)
+    {
+        bool selected = v.snapshot[0].touch_sleep_seconds == touch_options[i].seconds;
+        lv_obj_t *option = button(root, touch_options[i].id, touch_options[i].label,
+                                  touch_options[i].action, x, 144, touch_options[i].width, selected);
+        (void)option;
+        x += touch_options[i].width + 8;
+    }
+    text(root, "深睡后需按实体键唤醒，屏幕会短暂闪烁。", 16, 200, 368, &ui_font_14, false);
     button(root, "shutdown", "关机", SHUTDOWN, 16, 242, 368, false);
 }
 static void dialog(lv_obj_t *root)
@@ -1805,8 +1836,10 @@ static void refresh_data(void) {
         {
             snprintf(level, sizeof(level), "--");
         }
-        snprintf(s, sizeof(s), "电池   %s\nVBUS   %s\n电量   %s\n充电   %s", battery, vbus, level,
-                 v.snapshot[0].charging ? "是" : "否");
+        char status[64];
+        snprintf(status, sizeof(status), "电量   %s\n充电   %s", level, v.snapshot[0].charging ? "是" : "否");
+        set_text(v.power_level, status);
+        snprintf(s, sizeof(s), "电池   %s\nVBUS   %s", battery, vbus);
     }
     else if (v.page == AQM_STORAGE)
     {
@@ -1856,6 +1889,7 @@ static void build(void) {
     lv_obj_remove_flag(root, LV_OBJ_FLAG_SCROLLABLE);
     v.count = 0;
     v.dynamic = NULL;
+    v.power_level = NULL;
     v.wifi_setting = v.battery_level = NULL;
     v.standby_icon = NULL;
     v.ota_status = NULL;
@@ -2079,6 +2113,19 @@ void aqm_ui_process(void) {
     case OPEN_POWER:
         push(AQM_POWER);
         break;
+    case TOUCH_30S:
+    case TOUCH_2MIN:
+    case TOUCH_10MIN:
+    case TOUCH_NEVER:
+        for (unsigned i = 0; i < sizeof(touch_options) / sizeof(touch_options[0]); i++)
+        {
+            if (touch_options[i].action == a && v.callback)
+            {
+                v.callback(AQM_SAVE_TOUCH_SLEEP, touch_options[i].seconds, v.context);
+                break;
+            }
+        }
+        break;
     case SET_SIDE:
         if(v.callback)command(AQM_SAVE_SIDE);
         else aqm_ui_set_vertical(false);
@@ -2293,6 +2340,7 @@ void aqm_ui_update(const aqm_snapshot_t *s)
     }
     bool wifi_change = v.snapshot[0].wifi_status != s->wifi_status;
     bool ota_visibility = v.snapshot[0].ota_busy != s->ota_busy;
+    bool touch_change = v.snapshot[0].touch_sleep_seconds != s->touch_sleep_seconds;
     int ota_state_change = strcmp(v.snapshot[0].ota_state, s->ota_state);
     bool ota_change = ota_state_change != 0 || ota_visibility ||
                       v.snapshot[0].ota_can_cancel != s->ota_can_cancel;
@@ -2307,7 +2355,7 @@ void aqm_ui_update(const aqm_snapshot_t *s)
         v.home_page = pages - 1;
     }
     notify_home_page();
-    if (ota_visibility || (ota_change && v.page == AQM_OTA_PAGE))
+    if (ota_visibility || (ota_change && v.page == AQM_OTA_PAGE) || (touch_change && v.page == AQM_POWER))
     {
         build();
     }

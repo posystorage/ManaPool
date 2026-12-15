@@ -1,6 +1,7 @@
 #include "display_st7305.h"
 
 #include <string.h>
+#include "board.h"
 #include "board_pins.h"
 #include "st7305_pack.h"
 #include "driver/gpio.h"
@@ -1100,6 +1101,38 @@ static bool take_fresh_te(int64_t deadline, uint32_t armed_us, uint32_t *edge_us
     }
 }
 
+/* Only the panel worker under s_refresh_mutex owns this prediction. Never
+ * substitute a timer for TE. Sleep through the early part of a known cycle,
+ * then enable the original interrupt and enforce the same SPI start budget. */
+static int64_t s_paced_edge_us;
+static int64_t s_paced_period_us;
+
+static void idle_before_te(bool paced, bool bitmap, int64_t deadline)
+{
+    if (!paced || bitmap || BASE_HZ != 16 || s_check_hpm_te ||
+        s_paced_period_us < 50000 || s_paced_period_us > 72000)
+    {
+        return;
+    }
+    bool idle = board_online_standby();
+    if (!idle)
+    {
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    int64_t period = s_paced_period_us < 62500 ? s_paced_period_us : 62500;
+    int64_t edge = s_paced_edge_us + period;
+    int64_t slack = edge - now - 20000;
+    if (slack >= 10000 && edge < deadline && now >= s_paced_edge_us)
+    {
+        TickType_t ticks = pdMS_TO_TICKS(slack / 1000);
+        if (ticks > 0)
+        {
+            vTaskDelay(ticks);
+        }
+    }
+}
+
 static esp_err_t refresh_panel(uint32_t te_timeout_ms, bool allow_fallback, uint32_t *delivered)
 {
     if (!s_initialized)
@@ -1201,6 +1234,10 @@ static esp_err_t refresh_panel(uint32_t te_timeout_ms, bool allow_fallback, uint
         }
         s_compact = true;
     }
+    idle_before_te(paced, sample.bitmap, deadline);
+    int64_t previous_edge = s_paced_edge_us;
+    s_paced_edge_us = 0;
+    s_paced_period_us = 0;
     BaseType_t pending_edge = xSemaphoreTake(s_te_sem, 0);
     if (pending_edge == pdTRUE)
     {
@@ -1245,6 +1282,14 @@ static esp_err_t refresh_panel(uint32_t te_timeout_ms, bool allow_fallback, uint
         sample.te_to_spi_us = (uint32_t)now - edge_us;
         if (sample.te_to_spi_us < ST7305_TE_START_BUDGET_US)
         {
+            if (paced && !sample.bitmap)
+            {
+                s_paced_edge_us = now - sample.te_to_spi_us;
+                if (previous_edge && !s_check_hpm_te)
+                {
+                    s_paced_period_us = s_paced_edge_us - previous_edge;
+                }
+            }
             s_check_hpm_te = false;
             wait_us = (uint32_t)(now - te_start);
             break;

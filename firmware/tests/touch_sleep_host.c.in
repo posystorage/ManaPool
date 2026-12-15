@@ -1,0 +1,178 @@
+/* Add the production timeout policy to the simulated CST836U worker. */
+typedef int nvs_handle_t;
+typedef int lv_obj_t;
+enum { NVS_READONLY, NVS_READWRITE, ESP_ERR_NVS_NOT_FOUND, ESP_ERR_INVALID_ARG };
+static bool stored, writing, fail_commit, busy, upgrading, bus_held;
+static uint16_t staged_seconds, saved_seconds;
+static uint32_t elapsed_ms;
+static unsigned resets, redraws;
+
+static esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *handle)
+{
+    assert(name);
+    writing = mode == NVS_READWRITE;
+    *handle = 42;
+    return ESP_OK;
+}
+
+static void nvs_close(nvs_handle_t handle)
+{
+    assert(handle == 42);
+}
+
+static esp_err_t nvs_get_u16(nvs_handle_t handle, const char *key, uint16_t *value)
+{
+    assert(handle == 42 && key && !writing);
+    *value = saved_seconds;
+    return stored ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
+}
+
+static esp_err_t nvs_set_u16(nvs_handle_t handle, const char *key, uint16_t value)
+{
+    assert(handle == 42 && key && writing);
+    staged_seconds = value;
+    return ESP_OK;
+}
+
+static esp_err_t nvs_commit(nvs_handle_t handle)
+{
+    assert(handle == 42 && writing);
+    if (fail_commit)
+    {
+        return ESP_ERR_TIMEOUT;
+    }
+    stored = true;
+    saved_seconds = staged_seconds;
+    return ESP_OK;
+}
+
+static uint32_t board_idle_ms(void)
+{
+    return elapsed_ms;
+}
+
+static bool power_control_busy(void)
+{
+    return busy;
+}
+
+static bool ota_service_busy(void)
+{
+    return upgrading;
+}
+
+static void board_cpu_set_standby(bool enabled)
+{
+    assert(!enabled);
+}
+
+static void st7305_set_standby(bool enabled)
+{
+    assert(!enabled);
+}
+
+static esp_err_t i2c_bus_pause(void)
+{
+    assert(s_pause && !host.irq_enabled && !bus_held);
+    bus_held = true;
+    return ESP_OK;
+}
+
+static void i2c_bus_resume(void)
+{
+    assert(bus_held);
+    bus_held = false;
+}
+
+static esp_err_t st7305_reset_shared_panel(void)
+{
+    assert(bus_held && s_pause && !host.irq_enabled);
+    resets++;
+    return ESP_OK;
+}
+
+static lv_obj_t *lv_screen_active(void)
+{
+    static int screen;
+    return &screen;
+}
+
+static void lv_obj_invalidate(lv_obj_t *screen)
+{
+    assert(screen && !bus_held);
+    redraws++;
+}
+
+#undef ESP_LOGW
+#define ESP_LOGW(tag, ...) ((void)(tag))
+#define ESP_LOGE(tag, ...) ((void)(tag))
+#define TAG sleep_tag
+#define UI_EVENT_DATA UI_EVENT_INPUT
+/* INSERT_POLICY */
+#undef TAG
+
+static void test_sleep_policy(void)
+{
+    uint16_t loaded = touch_sleep_load();
+    assert(loaded == 0);
+    stored = true;
+    saved_seconds = 15;
+    loaded = touch_sleep_load();
+    assert(loaded == 0);
+    esp_err_t result = touch_sleep_save(15);
+    assert(result == ESP_ERR_INVALID_ARG);
+    static const uint16_t timeouts[] = {30, 120, 600, 0};
+    for (unsigned i = 0; i < 4; i++)
+    {
+        uint16_t seconds = timeouts[i];
+        result = touch_sleep_save(seconds);
+        loaded = touch_sleep_load();
+        assert(result == ESP_OK && loaded == seconds);
+        start_in_gesture();
+        elapsed_ms = 3600000;
+        if (seconds == 0)
+        {
+            uint32_t delay = touch_sleep_update(true, seconds);
+            assert(delay == UINT32_MAX && !s_pause && host.count == 1);
+            break;
+        }
+        elapsed_ms = seconds * 1000U - 1;
+        uint32_t delay = touch_sleep_update(true, seconds);
+        assert(delay == 1 && !s_pause);
+        elapsed_ms++;
+        upgrading = true;
+        delay = touch_sleep_update(true, seconds);
+        assert(!s_pause && delay == UINT32_MAX);
+        upgrading = false;
+        delay = touch_sleep_update(true, seconds);
+        assert(delay == UINT32_MAX && s_power.deep_ack && s_pause && !host.irq_enabled);
+        assert_write(1, 0xD0, 0);
+        assert_write(2, 0xA5, 3);
+        delay = touch_sleep_update(true, seconds);
+        assert(host.count == 3 && delay == UINT32_MAX);
+        busy = true;
+        delay = touch_sleep_update(false, seconds);
+        assert(s_pause && delay == UINT32_MAX);
+        result = touch_pause();
+        assert(result == ESP_OK);
+        result = touch_enter_deep_sleep();
+        assert(result == ESP_OK && host.count == 3);
+        busy = false;
+        touch_set_idle(false);
+        delay = touch_sleep_update(false, seconds);
+        assert(delay == UINT32_MAX && !s_pause && host.irq_enabled && !s_power.deep_ack);
+        assert(resets == i + 1 && redraws == resets);
+        SwitchToFiber(host.worker);
+        assert(s_state.online && !s_state.paused);
+    }
+    fail_commit = true;
+    result = touch_sleep_save(30);
+    loaded = touch_sleep_load();
+    assert(result == ESP_ERR_TIMEOUT && loaded == 0);
+    host.sleep_result = ESP_ERR_TIMEOUT;
+    uint32_t delay = touch_sleep_update(true, 30);
+    assert(!s_pause && !s_power.deep_ack && resets == 4 && delay == UINT32_MAX);
+    delay = touch_sleep_update(true, 30);
+    assert(resets == 4 && delay == UINT32_MAX);
+    puts("PASS: touch timeout persistence, default, deadlines, D0 to A5, key recovery and shutdown");
+}

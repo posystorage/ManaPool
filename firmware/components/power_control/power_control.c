@@ -86,9 +86,10 @@ bool power_control_update_idle(power_idle_policy_t *policy, bool standby)
         return true;
     }
     bool updating = ota_service_busy();
-    if (!policy->known || standby != policy->standby || updating != policy->updating)
+    bool vbus = board_vbus_present();
+    if (!policy->known || standby != policy->standby || updating != policy->updating || vbus != policy->vbus)
     {
-        *policy = (power_idle_policy_t){.known = true, .standby = standby, .updating = updating};
+        *policy = (power_idle_policy_t){.known = true, .standby = standby, .updating = updating, .vbus = vbus};
         network_power_policy_changed();
     }
     bool querying = query_service_busy();

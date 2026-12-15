@@ -600,10 +600,12 @@ static void test_cold_init(void)
     assert_write(0, 0xAD, 0x00);
 }
 
+/* INSERT_SLEEP_TESTS */
 int main(void)
 {
     controller = ConvertThreadToFiber(NULL);
     assert(controller != NULL);
+    test_sleep_policy();
     test_first_point(false);
     test_first_point(true);
     test_replayed_irq();

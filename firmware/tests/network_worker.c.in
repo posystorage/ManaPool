@@ -63,6 +63,7 @@ typedef uint32_t TickType_t;
 typedef int wifi_ps_type_t;
 #define WIFI_PS_NONE 0
 #define WIFI_PS_MIN_MODEM 1
+#define WIFI_PS_MAX_MODEM 2
 #define CONFIG_FREERTOS_USE_TICKLESS_IDLE 1
 #define SOC_WIFI_HW_TSF 1
 #define SOC_PM_SUPPORT_WIFI_WAKEUP 1
@@ -83,6 +84,11 @@ static esp_err_t esp_sleep_enable_wifi_wakeup(void)
     return ESP_OK;
 }
 static bool on_battery_standby;
+static bool boot_untouched;
+static bool board_wifi_boot_idle(void)
+{
+    return boot_untouched;
+}
 #define CONFIG_BOARD_VBUS_ABSENT_MV 800
 typedef struct
 {
@@ -95,7 +101,7 @@ static board_voltage_t board_vbus_voltage(void)
 {
     return supply;
 }
-static bool fail_power_change, skip_query_ack, stale_query_ack;
+static bool fail_power_change, fail_long_listen, skip_query_ack, stale_query_ack;
 static int radio_power_mode;
 static bool board_online_standby(void)
 {
@@ -141,7 +147,7 @@ typedef struct {struct {int type;union {ip4_t ip4;} u_addr;} ip;} esp_netif_dns_
 typedef struct {int reason; uint8_t bssid[6]; int8_t rssi;} wifi_event_sta_disconnected_t;
 typedef struct {esp_netif_ip_info_t ip_info;} ip_event_got_ip_t;
 typedef struct {int nvs_enable;} wifi_init_config_t;
-typedef struct {struct {uint8_t ssid[32],password[64];int ssid_len,channel,max_connection,authmode;} ap;struct {uint8_t ssid[32],password[64];int scan_method;struct {int authmode;} threshold;struct {bool capable,required;} pmf_cfg;} sta;} wifi_config_t;
+typedef struct {struct {uint8_t ssid[32],password[64];int ssid_len,channel,max_connection,authmode;} ap;struct {uint8_t ssid[32],password[64];uint16_t listen_interval;int scan_method;struct {int authmode;} threshold;struct {bool capable,required;} pmf_cfg;} sta;} wifi_config_t;
 typedef struct {bool show_hidden;int scan_type;} wifi_scan_config_t;
 typedef struct {uint8_t ssid[33];int rssi,authmode;} wifi_ap_record_t;
 static int scenario,phase,loops,queued,save_calls,load_calls,connect_calls,scan_stop_calls,wifi_mode;static bool fail_stop;static bool usb_busy,have_file;static network_credentials_t disk;static wifi_config_t wifi_config;static int64_t fake_us;static jmp_buf done;static char queue_bytes[1024];
@@ -203,7 +209,7 @@ static int esp_wifi_set_mode(int mode){wifi_mode=mode;return 0;}
 static int esp_wifi_set_bandwidth(int mode,int bandwidth){assert(mode==WIFI_IF_STA&&bandwidth==WIFI_BW20);return 0;}
 static int esp_wifi_set_ps(int mode)
 {
-    if (fail_power_change)
+    if (fail_power_change || (fail_long_listen && mode == WIFI_PS_MAX_MODEM))
     {
         return ESP_FAIL;
     }
@@ -290,7 +296,7 @@ static int xSemaphoreTake(void *semaphore, unsigned ticks)
         if (stale_query_ack)
         {
             stale_query_ack = false;
-            assert(radio_power_mode == WIFI_PS_MIN_MODEM);
+            assert(radio_power_mode == WIFI_PS_MAX_MODEM);
             return pdTRUE;
         }
         network_status_t status = read_status();
@@ -303,6 +309,13 @@ void network_portal_stop(void){}
 void network_portal_poll_dns(void){}
 static int esp_wifi_connect(void){
  connect_calls++;
+ if (scenario == 13 && connect_calls == 1)
+ {
+     assert(wifi_config.sta.listen_interval == STATION_LISTEN_BEACONS);
+     wifi_event_sta_disconnected_t lost = {WIFI_REASON_ASSOC_FAIL};
+     event_handler(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &lost);
+     return ESP_OK;
+ }
  if ((scenario == 11 || scenario == 12) && connect_calls == 1)
  {
      ip_event_got_ip_t got_ip = {0};
@@ -346,6 +359,21 @@ static int xQueueSend(void *q,const void *cmd,unsigned ticks)
 static int xQueueReceive(void *q,void *cmd,unsigned ticks){
  fake_us+=500000;assert(++loops<160);network_snapshot_t s=network_snapshot();
  network_credentials_t proposed={0};strcpy(proposed.ssid,scenario==1||scenario==9?"bad-network":"new-network");strcpy(proposed.password,"password123");
+ if (scenario == 13 || scenario == 14)
+ {
+     if (s.state == NET_CONNECTED && radio_power_mode == WIFI_PS_MAX_MODEM)
+     {
+         assert(scenario == 14 && connect_calls == 1 && !s_long_listen_blocked);
+         wifi_event_sta_disconnected_t lost = {WIFI_REASON_AUTH_EXPIRE};
+         event_handler(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &lost);
+     }
+     if (s.state == NET_CONNECTED && radio_power_mode == WIFI_PS_MIN_MODEM)
+     {
+         assert(s_long_listen_blocked && connect_calls == 2);
+         assert(wifi_config.sta.listen_interval == 0);
+         longjmp(done, 1);
+     }
+ }
  if (scenario == 11 || scenario == 12)
  {
      if (phase == 0)
@@ -411,9 +439,25 @@ static int xQueueReceive(void *q,void *cmd,unsigned ticks){
         on_battery_standby = true;
         ++phase;
     }
-    else if (phase == 1 && radio_power_mode == WIFI_PS_MIN_MODEM)
+    else if (phase == 1 && radio_power_mode == WIFI_PS_MAX_MODEM)
     {
         assert(s.state == NET_CONNECTED && s.ip[0] && connect_calls == 1);
+        assert(wifi_config.sta.listen_interval == STATION_LISTEN_BEACONS);
+        network_status_t station = read_status();
+        on_battery_standby = false;
+        boot_untouched = true;
+        supply.input_mv = 5000;
+        update_station_power(&station, fake_us);
+        assert(radio_power_mode == WIFI_PS_NONE);
+        supply.input_mv = 0;
+        update_station_power(&station, fake_us);
+        assert(radio_power_mode == WIFI_PS_MAX_MODEM);
+        boot_untouched = false;
+        update_station_power(&station, fake_us);
+        assert(radio_power_mode == WIFI_PS_MAX_MODEM);
+        on_battery_standby = true;
+        update_station_power(&station, fake_us);
+        assert(radio_power_mode == WIFI_PS_MAX_MODEM);
          assert(ticks == portMAX_DELAY);
          unsigned prior = wake_count;
          ip_event_got_ip_t event = {0};
@@ -437,13 +481,13 @@ static int xQueueReceive(void *q,void *cmd,unsigned ticks){
          network_power_policy_changed();
          ++phase;
      }
-     else if (phase == 4 && radio_power_mode == WIFI_PS_MIN_MODEM)
+     else if (phase == 4 && radio_power_mode == WIFI_PS_MAX_MODEM)
      {
         assert(ticks == portMAX_DELAY);
         fail_power_change = true;
         esp_err_t failed = network_query_power_acquire();
         assert(failed == ESP_FAIL && !s_query_power_active);
-        assert(radio_power_mode == WIFI_PS_MIN_MODEM);
+        assert(radio_power_mode == WIFI_PS_MAX_MODEM);
         fail_power_change = false;
         skip_query_ack = true;
         esp_err_t timed_out = network_query_power_acquire();
@@ -497,16 +541,66 @@ static int xQueueReceive(void *q,void *cmd,unsigned ticks){
         assert(!allowed);
         ++phase;
     }
-    else if (phase == 6 && radio_power_mode == WIFI_PS_MIN_MODEM)
+    else if (phase == 6 && radio_power_mode == WIFI_PS_MAX_MODEM)
     {
+        network_status_t current = read_status();
+        network_discovery_seen();
+        update_station_power(&current, fake_us);
+        assert(radio_power_mode == WIFI_PS_MIN_MODEM);
+        TickType_t expiry = network_wait_ticks();
+        assert(expiry == pdMS_TO_TICKS(5000));
+        fake_us += 2000000;
+        network_discovery_seen();
+        fake_us += 3000000;
+        update_station_power(&current, fake_us);
+        expiry = network_wait_ticks();
+        assert(radio_power_mode == WIFI_PS_MIN_MODEM && expiry == pdMS_TO_TICKS(2000));
+        fake_us += 2000000;
+        update_station_power(&current, fake_us);
+        expiry = network_wait_ticks();
+        assert(radio_power_mode == WIFI_PS_MAX_MODEM && expiry == portMAX_DELAY);
         on_battery_standby = false;
         network_power_policy_changed();
         ++phase;
     }
-    else if (phase == 7 && radio_power_mode == WIFI_PS_NONE)
+    else if (phase == 7 && radio_power_mode == WIFI_PS_MAX_MODEM)
     {
         assert(s.state == NET_CONNECTED && connect_calls == 1);
-         assert(ticks == 30);
+        assert(ticks == 30);
+        network_status_t current = read_status();
+        current.scan_busy = true;
+        update_station_power(&current, fake_us);
+        assert(radio_power_mode == WIFI_PS_NONE);
+        current.scan_busy = false;
+        current.portal_active = true;
+        update_station_power(&current, fake_us);
+        assert(radio_power_mode == WIFI_PS_NONE);
+        current.portal_active = false;
+        supply.valid = false;
+        update_station_power(&current, fake_us);
+        assert(radio_power_mode == WIFI_PS_NONE);
+        supply.valid = true;
+        fail_long_listen = true;
+        update_station_power(&current, fake_us);
+        assert(s_long_listen_blocked && radio_power_mode == WIFI_PS_MIN_MODEM);
+        fail_long_listen = false;
+        on_battery_standby = true;
+        update_station_power(&current, fake_us);
+        assert(radio_power_mode == WIFI_PS_MIN_MODEM);
+        TickType_t delay = network_wait_ticks();
+        assert(delay == portMAX_DELAY);
+        ota_in_progress = true;
+        fail_power_change = true;
+        update_station_power(&current, fake_us);
+        assert(s_power_retry_at == fake_us + 1000000);
+        ota_in_progress = false;
+        delay = network_wait_ticks();
+        assert(delay == 100);
+        fail_power_change = false;
+        fake_us += 1000000;
+        update_station_power(&current, fake_us);
+        delay = network_wait_ticks();
+        assert(delay == portMAX_DELAY && s_power_retry_at == 0);
         longjmp(done, 1);
     }
  }else if(scenario==9){
@@ -617,5 +711,11 @@ int main(int argc,char **argv){
  _set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
  _CrtSetReportMode(_CRT_ASSERT,_CRTDBG_MODE_FILE);_CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);
  scenario=argc>1?atoi(argv[1]):0;if(scenario==1||scenario==3||scenario==6||scenario==7||scenario==9||scenario==10){have_file=true;strcpy(disk.ssid,"saved-network");strcpy(disk.password,"password123");}
+ if (scenario == 13 || scenario == 14)
+ {
+     have_file = true;
+     on_battery_standby = true;
+     memcpy(disk.ssid, "saved-network", sizeof("saved-network"));
+ }
  assert(network_init()==0);if(!setjmp(done))task(NULL);printf("PASS: actual network worker scenario %d; RAM-only Wi-Fi config, state transitions and persistence policy",scenario);puts("");return 0;
 }

@@ -29,7 +29,7 @@ power_control_stage_t power_control_last_stage(void);
 
 typedef struct
 {
-    bool known, standby, updating;
+    bool known, standby, updating, vbus;
 } power_idle_policy_t;
 
 /* Applies the online idle policy and reports whether background work is active. */

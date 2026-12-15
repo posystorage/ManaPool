@@ -554,6 +554,12 @@ esp_err_t touch_pause(void)
     {
         return ESP_OK;
     }
+    touch_power_stats_t power = touch_power_stats();
+    if (power.deep_ack)
+    {
+        /* Automatic low battery shutdown can follow online standby. */
+        return ESP_OK;
+    }
     /* Stop the reader before changing the controller mode. */
     esp_err_t result = gpio_intr_disable(BOARD_TOUCH_INT_GPIO);
     if (result != ESP_OK)
@@ -592,6 +598,11 @@ esp_err_t touch_enter_deep_sleep(void)
         return ESP_ERR_INVALID_STATE;
     }
     touch_snapshot_t state = touch_snapshot();
+    touch_power_stats_t power = touch_power_stats();
+    if (power.deep_ack)
+    {
+        return ESP_OK;
+    }
     const uint8_t command[] = {0xA5, 0x03};
     esp_err_t result = i2c_bus_transfer(s_device, command, sizeof(command), NULL, 0, 20);
     if (result == ESP_ERR_INVALID_RESPONSE && !state.online && !s_d0_uncertain)
@@ -601,6 +612,10 @@ esp_err_t touch_enter_deep_sleep(void)
     }
     if (result == ESP_OK)
     {
+        portENTER_CRITICAL(&s_lock);
+        s_power.deep_ack = true;
+        s_power.deep_entries++;
+        portEXIT_CRITICAL(&s_lock);
         ESP_LOGI(TAG, "deep sleep A5 03: ACK");
     }
     else
@@ -617,6 +632,9 @@ esp_err_t touch_resume(void)
     {
         return ESP_OK;
     }
+    portENTER_CRITICAL(&s_lock);
+    s_power.deep_ack = false;
+    portEXIT_CRITICAL(&s_lock);
     esp_err_t result = resume_touch_input(true);
     return result;
 }

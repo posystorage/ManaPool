@@ -82,6 +82,7 @@ static esp_pm_config_t last_pm_config;
 static unsigned pm_config_calls;
 static bool updating_firmware, querying_account;
 static bool s_keys_held;
+static bool s_before_first_input = true;
 typedef int gpio_num_t;
 typedef void *esp_pm_lock_handle_t;
 typedef struct
@@ -271,7 +272,7 @@ static void network_power_policy_changed(void)
 }
 typedef struct
 {
-    bool known, standby, updating;
+    bool known, standby, updating, vbus;
 } power_idle_policy_t;
 /* INSERT_IDLE_POLICY */
 static void update_cpu_policy(void)
@@ -351,6 +352,14 @@ static void test_gpio_light_sleep(void)
     result = board_cpu_shutdown_guard_release();
     assert(result == ESP_OK && guard_depth == 0 && wake_config_calls == wake_calls + 1);
 
+    GPIO.in &= ~(1U << BOARD_TOUCH_INT_GPIO);
+    result = pm_callbacks.enter_cb(50000, NULL);
+    assert(result == ESP_OK && !GPIO.pin[BOARD_TOUCH_INT_GPIO].wakeup_enable);
+    assert(GPIO.pin[BOARD_KEY_POWER_GPIO].wakeup_enable && GPIO.pin[BOARD_KEY_RIGHT_GPIO].wakeup_enable);
+    result = pm_callbacks.exit_cb(0, NULL);
+    assert(result == ESP_OK && !s_pending_input);
+    GPIO.in = low;
+    GPIO.pin[BOARD_TOUCH_INT_GPIO].int_ena = 2;
     result = pm_callbacks.enter_cb(50000, NULL);
     assert(result == ESP_OK);
     assert(GPIO.pin[BOARD_KEY_POWER_GPIO].int_type == GPIO_INTR_LOW_LEVEL);
@@ -359,6 +368,8 @@ static void test_gpio_light_sleep(void)
     result = pm_callbacks.exit_cb(0, NULL);
     assert(result == ESP_OK);
     board_light_sleep_stats_t stats = board_cpu_light_sleep_stats();
+    assert(GPIO.pin[BOARD_TOUCH_INT_GPIO].int_ena == 2);
+    GPIO.pin[BOARD_TOUCH_INT_GPIO].int_ena = 0;
     assert(stats.enabled && stats.count == 0 && stats.rejected == 0);
     assert(GPIO.pin[BOARD_KEY_POWER_GPIO].val == original_power && GPIO.pin[BOARD_KEY_RIGHT_GPIO].val == original_right);
 
@@ -601,9 +612,19 @@ int main(void)
 {
     s_keys_held = true;
     fake_now = STANDBY_IDLE_US + 1;
+    uint32_t idle_time = board_idle_ms();
+    assert(idle_time == 0);
+    bool boot_idle = board_wifi_boot_idle();
+    assert(!boot_idle);
     bool standby = board_online_standby();
     assert(!standby);
     board_set_keys_held(false);
+    fake_now += 29999999;
+    idle_time = board_idle_ms();
+    assert(idle_time == 29999);
+    fake_now -= 29999999;
+    boot_idle = board_wifi_boot_idle();
+    assert(boot_idle);
     standby = board_online_standby();
     assert(!standby);
     s_last_activity_us = fake_now;
@@ -616,6 +637,8 @@ int main(void)
     assert(standby);
     board_set_keys_held(true);
     fake_now += STANDBY_IDLE_US;
+    boot_idle = board_wifi_boot_idle();
+    assert(!boot_idle);
     standby = board_online_standby();
     assert(!standby);
     board_set_keys_held(false);

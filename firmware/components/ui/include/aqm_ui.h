@@ -42,7 +42,8 @@ typedef enum {
     AQM_SAVE_STACK,
     AQM_SD_DETECT,
     AQM_SD_EJECT,
-    AQM_PROXY_TOGGLE
+    AQM_PROXY_TOGGLE,
+    AQM_SAVE_TOUCH_SLEEP
 } aqm_command_t;
 typedef enum
 {
@@ -71,6 +72,7 @@ typedef struct {
     uint32_t display_requested, display_te_period_us, display_late_te;
     bool demo, usb_connected, usb_present, charging, touch_online, touch_initializing, power_busy, audio_ready;
     bool desktop_usb, desktop_lan, online_standby;
+    uint16_t touch_sleep_seconds;
     bool boot_from_deep_sleep, boot_from_power_key, light_sleep_enabled, light_sleep_usb_blocked;
     uint32_t light_sleep_count, light_sleep_seconds;
     int battery_mv, vbus_mv, audio_mode;
@@ -106,7 +108,8 @@ typedef struct {
     uint32_t revision;
     int x, y, width, height;
 } aqm_card_view_t;
-typedef void (*aqm_command_cb_t)(aqm_command_t command, unsigned provider, void *context);
+/* argument is the account index for refresh, seconds for AQM_SAVE_TOUCH_SLEEP. */
+typedef void (*aqm_command_cb_t)(aqm_command_t command, unsigned argument, void *context);
 typedef void (*aqm_home_page_cb_t)(unsigned page);
 typedef bool (*aqm_home_bitmap_cb_t)(lv_obj_t *current, lv_obj_t *neighbor, unsigned page,
                                      uint32_t revision, int offset, bool final);

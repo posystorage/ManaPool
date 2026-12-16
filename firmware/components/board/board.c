@@ -27,6 +27,9 @@ static board_voltage_t s_battery = {.raw = -1, .pin_mv = -1, .input_mv = -1},
                        s_vbus = {.raw = -1, .pin_mv = -1, .input_mv = -1};
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_vbus_present, s_started;
+static int s_boot_battery_mv = -1;
+static bool s_history_external;
+static int64_t s_last_unplug_us;
 static bool s_boot_from_deep_sleep, s_boot_from_power_key;
 static bool s_usb_probe_parked;
 /* Keep startup active until the input task publishes its first key sample. */
@@ -40,6 +43,7 @@ static int64_t s_last_activity_us, s_bat_rail_ready_us, s_battery_attempt_us;
 enum
 {
     VBUS_FRESH_US = 10000,
+    SUPPLY_CONFIRM_US = 500000,
     ABSENT_VBUS_PERIOD_MS = 1000,
     PARKED_VBUS_PERIOD_MS = 50,
     STANDBY_IDLE_US = 5000000,
@@ -204,6 +208,10 @@ static void read_battery(void)
         s_battery_sampling = false;
         if (reading.valid)
         {
+            if (!s_battery.valid)
+            {
+                s_boot_battery_mv = reading.input_mv;
+            }
             s_battery = reading;
             updated = s_battery_callback;
         }
@@ -220,6 +228,35 @@ static void read_battery(void)
     }
 }
 
+/* Debug display only. Never change USB detection, ADC deadlines or wakeups.
+ * Require consecutive valid samples spanning at least half a second. */
+static void track_supply_locked(bool external, bool on_battery, int64_t now)
+{
+    static int64_t candidate_us = -1;
+    /* Only the opposite of the confirmed state can start a transition. */
+    bool changing = s_history_external ? on_battery : external;
+    if (!changing)
+    {
+        candidate_us = -1;
+        return;
+    }
+    if (candidate_us < 0)
+    {
+        candidate_us = now;
+        return;
+    }
+    if (now - candidate_us < SUPPLY_CONFIRM_US)
+    {
+        return;
+    }
+    s_history_external = external;
+    if (on_battery)
+    {
+        s_last_unplug_us = candidate_us;
+    }
+    candidate_us = -1;
+}
+
 static void voltage_task(void *arg)
 {
     (void)arg;
@@ -230,8 +267,18 @@ static void voltage_task(void *arg)
     {
         board_voltage_t v = sample(&s_vbus_adc, CONFIG_BOARD_VBUS_DIVIDER_NUM, CONFIG_BOARD_VBUS_DIVIDER_DEN,
                                    CONFIG_BOARD_VBUS_GAIN_PPM, CONFIG_BOARD_VBUS_OFFSET_MV);
+        bool external = v.valid && v.input_mv >= CONFIG_BOARD_VBUS_ON_MV;
+        bool on_battery = false;
+        /* This task is the sole writer. Once on battery, only a confirmed
+         * rising VBUS can end the interval; no further GPIO reads are needed. */
+        if (s_history_external && v.valid && v.input_mv < CONFIG_BOARD_VBUS_ABSENT_MV)
+        {
+            bool charging = board_charger_active();
+            on_battery = !charging;
+        }
         int64_t now = esp_timer_get_time();
         portENTER_CRITICAL(&s_lock);
+        track_supply_locked(external, on_battery, now);
         if (v.valid)
         {
             s_vbus = v;
@@ -429,6 +476,14 @@ board_voltage_t board_battery_voltage(void)
     board_voltage_t v = s_battery;
     portEXIT_CRITICAL(&s_lock);
     return v;
+}
+
+void board_power_history(int *boot_mv, int64_t *battery_since_us)
+{
+    portENTER_CRITICAL(&s_lock);
+    *boot_mv = s_last_unplug_us == 0 ? s_boot_battery_mv : -1;
+    *battery_since_us = s_history_external ? -1 : s_last_unplug_us;
+    portEXIT_CRITICAL(&s_lock);
 }
 
 void board_set_battery_callback(void (*callback)(void))

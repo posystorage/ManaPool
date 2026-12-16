@@ -363,6 +363,65 @@ static bool label_contains(lv_obj_t *parent, const char *needle)
     return false;
 }
 
+static void exercise_power_history(void)
+{
+    aqm_snapshot_t saved = data;
+    lv_obj_t *screen = lv_screen_active();
+    data.battery_mv = 3821;
+    data.vbus_mv = 0;
+    data.boot_battery_mv = 4200;
+    data.battery_since_us = 0;
+    data.uptime_minutes = 123;
+    update_fixture();
+    bool uptime = label_contains(screen, "已开机  2小时03分");
+    bool boot = label_contains(screen, "开机电压 4200mV (100%)");
+    assert(uptime && boot);
+    save("power-boot");
+    data.battery_since_us = -1;
+    data.vbus_mv = 5000;
+    data.charging = true;
+    update_fixture();
+    bool unplugged = label_contains(screen, "离电时间");
+    boot = label_contains(screen, "开机电压 4200mV (100%)");
+    uptime = label_contains(screen, "已开机  2小时03分");
+    assert(!unplugged && boot && uptime);
+    save("power-external");
+    data.boot_battery_mv = 3945;
+    update_fixture();
+    boot = label_contains(screen, "开机电压 3945mV (70%)");
+    assert(boot);
+    data.charging = false;
+    data.boot_battery_mv = -1;
+    data.battery_since_us = 1000000;
+    data.vbus_mv = 0;
+    data.uptime_minutes = 7626;
+    data.unplugged_minutes = 7503;
+    update_fixture();
+    unplugged = label_contains(screen, "离电时间  125小时03分");
+    boot = label_contains(screen, "开机电压");
+    uptime = label_contains(screen, "已开机  127小时06分");
+    assert(unplugged && !boot && uptime);
+    save("power-unplugged");
+    /* Hide the old interval even before the VBUS filter confirms the rise. */
+    data.charging = true;
+    data.vbus_mv = 5000;
+    update_fixture();
+    unplugged = label_contains(screen, "离电时间");
+    boot = label_contains(screen, "开机电压");
+    uptime = label_contains(screen, "已开机  127小时06分");
+    assert(!unplugged && !boot && uptime);
+    save("power-recharging");
+    data.battery_since_us = -1;
+    data.charging = false;
+    update_fixture();
+    unplugged = label_contains(screen, "离电时间");
+    boot = label_contains(screen, "开机电压");
+    assert(!unplugged && !boot);
+    data = saved;
+    update_fixture();
+    puts("PASS: boot voltage, uptime, external power and three-digit unplug hours");
+}
+
 static void exercise_low_battery(void)
 {
     unsigned previous = requests;
@@ -1637,6 +1696,7 @@ int main(void)
  click("device");assert(aqm_ui_page()==AQM_INFO);save("device-info");assert(!aqm_ui_find_control("upgrade"));click("storage");save("device-storage");exercise_storage_snapshot();exercise_sd_controls();click("back");click("diagnostics");assert(aqm_ui_page()==AQM_DIAGNOSTICS);save("device-diagnostics");click("back");assert(aqm_ui_page()==AQM_INFO);click("back");assert(aqm_ui_page()==AQM_SETTINGS);
  click("power");
  save("power");
+ exercise_power_history();
  assert(data.touch_sleep_seconds == 0);
  static const char *sleep_ids[] = {"touch_30s", "touch_2min", "touch_10min", "touch_never"};
  static const unsigned sleep_seconds[] = {30, 120, 600, 0};

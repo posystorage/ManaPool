@@ -252,6 +252,19 @@ static void collect_storage_status(void)
     s_data.sd_capacity_valid = sd.capacity_valid;
 }
 
+static void collect_power_history(int64_t now)
+{
+    int64_t since;
+    board_power_history(&s_data.boot_battery_mv, &since);
+    /* Never repaint a sleeping screen just because another minute elapsed. */
+    if (!s_data.online_standby || since != s_data.battery_since_us)
+    {
+        s_data.battery_since_us = since;
+        s_data.uptime_minutes = (uint32_t)(now / 60000000);
+        s_data.unplugged_minutes = since > 0 && now > since ? (uint32_t)((now - since) / 60000000) : 0;
+    }
+}
+
 static void collect(uint32_t home_timeout_ms)
 {
   collect_proxy_status();
@@ -407,6 +420,10 @@ static void collect(uint32_t home_timeout_ms)
   static bool diagnostics_visible;
   static int64_t diagnostics_sampled_us;
   aqm_page_t current_page = aqm_ui_page();
+  if (current_page == AQM_POWER)
+  {
+    collect_power_history(now);
+  }
   if (current_page == AQM_STORAGE)
   {
     collect_storage_status();
@@ -1032,11 +1049,11 @@ void ui_tick(unsigned events) {
   bool standby = board_online_standby();
   bool updating = ota_service_busy();
   bool querying = query_service_busy();
-  static bool storage_was_visible;
+  static aqm_page_t previous_page;
   aqm_page_t current_page = aqm_ui_page();
-  bool storage_visible = current_page == AQM_STORAGE;
-  bool entered_storage = storage_visible && !storage_was_visible;
-  storage_was_visible = storage_visible;
+  bool entered_details = current_page != previous_page &&
+                         (current_page == AQM_STORAGE || current_page == AQM_POWER);
+  previous_page = current_page;
   /* A nonblocking card read can miss the final worker notification. Keep
    * checking a visible spinner until the completed report replaces it. */
   bool animating = aqm_ui_home_animating();
@@ -1047,7 +1064,7 @@ void ui_tick(unsigned events) {
     battery_requested = false;
     battery_changed = refresh_battery();
   }
-  if ((elapsed >= interval || data_requested || entered_storage) && !moving)
+  if ((elapsed >= interval || data_requested || entered_details) && !moving)
   {
     data_requested = false;
     s_last_update = now;

@@ -153,6 +153,7 @@ static struct {
     lv_obj_t *proxy_state, *proxy_address, *proxy_toggle, *proxy_toggle_label;
     lv_obj_t *storage_flash, *storage_cfg, *storage_sd, *storage_sd_capacity, *storage_slot;
     lv_obj_t *storage_button, *storage_button_label, *power_level;
+    lv_obj_t *power_time, *power_history;
     lv_obj_t *battery_level, *battery_icon, *battery_bolt, *desktop_transport, *power_status;
     lv_obj_t *wifi_icon, *wifi_warning, *standby_icon, *ota_status;
     int battery_fill_width;
@@ -1712,18 +1713,22 @@ static void power_page(lv_obj_t *root)
 {
     v.dynamic = text(root, "", 16, 53, 184, &ui_font_18, false);
     v.power_level = text(root, "", 218, 53, 166, &ui_font_18, false);
-    line(root, 16, 109, 368);
-    text(root, "触摸深睡延时", 16, 114, 368, &ui_font_18, false);
+    v.power_time = text(root, "", 16, 106, 196, &ui_font_14, false);
+    v.power_history = text(root, "", 218, 106, 166, &ui_font_14, false);
+    line(root, 16, 130, 368);
+    lv_obj_t *title = text(root, "触摸深睡延时", 16, 134, 368, &ui_font_18, false);
+    (void)title;
     int x = 16;
     for (unsigned i = 0; i < sizeof(touch_options) / sizeof(touch_options[0]); i++)
     {
         bool selected = v.snapshot[0].touch_sleep_seconds == touch_options[i].seconds;
         lv_obj_t *option = button(root, touch_options[i].id, touch_options[i].label,
-                                  touch_options[i].action, x, 144, touch_options[i].width, selected);
+                                  touch_options[i].action, x, 163, touch_options[i].width, selected);
         (void)option;
         x += touch_options[i].width + 8;
     }
-    text(root, "深睡后需按实体键唤醒，屏幕会短暂闪烁。", 16, 200, 368, &ui_font_14, false);
+    lv_obj_t *hint = text(root, "深睡后需按实体键唤醒，屏幕会短暂闪烁。", 16, 214, 368, &ui_font_14, false);
+    (void)hint;
     button(root, "shutdown", "关机", SHUTDOWN, 16, 242, 368, false);
 }
 static void dialog(lv_obj_t *root)
@@ -1839,6 +1844,30 @@ static void refresh_data(void) {
         char status[64];
         snprintf(status, sizeof(status), "电量   %s\n充电   %s", level, v.snapshot[0].charging ? "是" : "否");
         set_text(v.power_level, status);
+        unsigned minutes = v.snapshot[0].uptime_minutes;
+        int length = snprintf(status, sizeof(status), "已开机  %u小时%02u分", minutes / 60, minutes % 60);
+        set_text(v.power_time, status);
+        status[0] = '\0';
+        if (v.snapshot[0].battery_since_us > 0 && !v.snapshot[0].charging)
+        {
+            minutes = v.snapshot[0].unplugged_minutes;
+            length = snprintf(status, sizeof(status), "离电时间  %u小时%02u分", minutes / 60, minutes % 60);
+        }
+        else if (v.snapshot[0].boot_battery_mv > 0)
+        {
+            int boot_mv = v.snapshot[0].boot_battery_mv;
+            int boot_percent = battery_percent_from_mv(boot_mv, -1);
+            if (boot_percent >= 0)
+            {
+                length = snprintf(status, sizeof(status), "开机电压 %dmV (%d%%)", boot_mv, boot_percent);
+            }
+            else
+            {
+                length = snprintf(status, sizeof(status), "开机电压 %dmV (--)", boot_mv);
+            }
+        }
+        (void)length;
+        set_text(v.power_history, status);
         snprintf(s, sizeof(s), "电池   %s\nVBUS   %s", battery, vbus);
     }
     else if (v.page == AQM_STORAGE)
@@ -1890,6 +1919,8 @@ static void build(void) {
     v.count = 0;
     v.dynamic = NULL;
     v.power_level = NULL;
+    v.power_time = NULL;
+    v.power_history = NULL;
     v.wifi_setting = v.battery_level = NULL;
     v.standby_icon = NULL;
     v.ota_status = NULL;

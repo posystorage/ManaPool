@@ -66,6 +66,16 @@ static void battery_notified(void)
     battery_notifications++;
 }
 static bool s_vbus_present;
+static int s_boot_battery_mv = -1;
+static bool s_history_external;
+static int64_t s_last_unplug_us;
+static bool charger_active;
+static unsigned charger_reads;
+static bool board_charger_active(void)
+{
+    ++charger_reads;
+    return charger_active;
+}
 static bool s_usb_probe_parked;
 static bool s_battery_paused, s_battery_requested, s_battery_sampling;
 static bool s_amp_power, s_bat_rail_enabled;
@@ -415,7 +425,8 @@ typedef enum
 {
     AQM_WIFI,
     AQM_WIFI_GUIDE,
-    AQM_STORAGE
+    AQM_STORAGE,
+    AQM_POWER
 } aqm_page_t;
 enum
 {
@@ -427,9 +438,13 @@ enum
 typedef struct
 {
     bool online_standby, portal_active;
+    int boot_battery_mv;
+    int64_t battery_since_us;
+    uint32_t uptime_minutes, unplugged_minutes;
     int wifi_status;
 } ui_data_t;
 static ui_data_t s_data;
+/* INSERT_POWER_HISTORY */
 static bool s_setup_requested;
 static uint32_t s_last_update, fake_tick, update_count;
 static bool delivered_standby;
@@ -530,12 +545,101 @@ static void fresh_vbus(int mv)
 static void run_adc(int mv, TickType_t expected_wait)
 {
     next_vbus = (board_voltage_t){
-        .valid = true, .input_mv = mv, .sampled_us = fake_now, .error = ESP_OK};
+        .valid = mv >= 0, .input_mv = mv, .sampled_us = fake_now, .error = mv >= 0 ? ESP_OK : ESP_ERR_TIMEOUT};
     if (setjmp(adc_blocked) == 0)
     {
         voltage_task(NULL);
     }
     assert(next_wait == expected_wait);
+}
+
+static void test_power_history(void)
+{
+    fake_now = 3600000000LL;
+    s_data.online_standby = false;
+    s_last_activity_us = 0;
+    s_battery_attempt_us = fake_now;
+    s_battery_sampling = false;
+    s_battery_requested = false;
+    pending_samples = 0;
+    charger_active = true;
+    run_adc(0, 1000);
+    fake_now += 1000000;
+    run_adc(0, 1000);
+    assert(s_last_unplug_us == 0);
+    charger_active = false;
+    run_adc(0, 1000);
+    fake_now += 1000000;
+    run_adc(0, 1000);
+    collect_power_history(fake_now);
+    assert(s_data.boot_battery_mv == 3900 && s_data.battery_since_us == 0 && s_data.uptime_minutes == 60);
+
+    /* A single VBUS spike does not end the battery interval. */
+    run_adc(5000, 5);
+    fake_now += 5000;
+    run_adc(0, 1000);
+    assert(!s_history_external && s_last_unplug_us == 0);
+    run_adc(5000, 5);
+    fake_now += 500000;
+    run_adc(5000, 5);
+    collect_power_history(fake_now);
+    assert(s_data.battery_since_us < 0 && s_data.boot_battery_mv == 3900 && s_data.uptime_minutes == 60);
+    /* Charge complete with cable attached; then low VBUS with CHRG still active. */
+    fake_now += 1000000;
+    run_adc(5000, 5);
+    charger_active = true;
+    run_adc(0, 1000);
+    fake_now += 2000000;
+    run_adc(0, 1000);
+    assert(s_history_external && s_last_unplug_us == 0);
+    charger_active = false;
+    run_adc(0, 1000);
+    fake_now += 1000000;
+    run_adc(800, 2);
+    run_adc(0, 1000);
+    assert(s_history_external && s_last_unplug_us == 0);
+    fake_now += 1000000;
+    run_adc(-1, 2);
+    run_adc(0, 1000);
+    assert(s_history_external && s_last_unplug_us == 0);
+    fake_now += 1000000;
+    charger_active = true;
+    run_adc(0, 1000);
+    charger_active = false;
+    run_adc(0, 1000);
+    assert(s_history_external && s_last_unplug_us == 0);
+    int64_t unplug = fake_now;
+    fake_now += 1000000;
+    run_adc(0, 1000);
+    collect_power_history(fake_now);
+    assert(s_data.battery_since_us == unplug && s_data.unplugged_minutes == 0);
+    assert(s_data.boot_battery_mv < 0 && s_data.uptime_minutes == 60);
+    unsigned reads = charger_reads;
+    fake_now += 1000000;
+    run_adc(0, 1000);
+    assert(charger_reads == reads && s_last_unplug_us == unplug);
+    s_data.online_standby = true;
+    int64_t later = unplug + 125LL * 3600000000LL + 180000000;
+    collect_power_history(later);
+    assert(s_data.unplugged_minutes == 0 && s_data.uptime_minutes == 60);
+    s_data.online_standby = false;
+    collect_power_history(later);
+    assert(s_data.unplugged_minutes == 7503 && s_data.uptime_minutes == 7563 && s_data.boot_battery_mv < 0);
+    fake_now = later;
+    s_battery_attempt_us = fake_now;
+    run_adc(5000, 5);
+    fake_now += 500000;
+    run_adc(5000, 5);
+    collect_power_history(fake_now);
+    assert(s_data.boot_battery_mv < 0 && s_data.battery_since_us < 0 && s_data.uptime_minutes == 7563);
+    run_adc(0, 1000);
+    int64_t second = fake_now;
+    fake_now += 1000000;
+    run_adc(0, 1000);
+    collect_power_history(fake_now);
+    assert(s_data.battery_since_us == second && second > unplug && pending_samples == 0);
+    assert(s_data.uptime_minutes == 7563 && s_data.unplugged_minutes == 0 && s_data.boot_battery_mv < 0);
+    puts("PASS: boot readings, VBUS/CHRG filtering, unplug restart and standby without timer wakes");
 }
 
 static void test_cable_and_battery_wakes(void)
@@ -795,6 +899,7 @@ int main(void)
     assert(battery.valid && battery.input_mv == 3850 && battery_notifications == 2);
     test_cpu_policy();
     test_gpio_light_sleep();
+    test_power_history();
     test_cable_and_battery_wakes();
     puts("PASS: 5 s standby boundary, activity reset, held key, divider pulse, "
          "amplifier arbitration, 1s absent/50ms parked VBUS, 10ms freshness, ADC wakes, "

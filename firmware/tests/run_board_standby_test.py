@@ -21,7 +21,8 @@ functions = "\n".join(extract(name) for name in (
     "static uint32_t voltage_interval_ms_locked(",
     "static esp_err_t update_battery_rail_locked(",
     "static bool battery_conversion_due_locked(", "static void read_battery(",
-    "static void voltage_task(", "board_voltage_t board_battery_voltage(",
+    "static void track_supply_locked(", "static void voltage_task(", "board_voltage_t board_battery_voltage(",
+    "void board_power_history(",
     "void board_set_battery_callback(", "int64_t board_battery_request_sample(",
     "void board_battery_resume(", "void board_set_usb_probe_parked(",
     "void board_note_activity(", "void board_set_keys_held(", "uint32_t board_idle_ms(",
@@ -35,6 +36,8 @@ touch = touch[touch.index("static void pointer_read("):touch.index("esp_err_t ui
 assert "board_note_activity();" in key and "board_set_keys_held(" in key
 assert "if (!invalid && t.pressed)" in touch and "board_note_activity();" in touch
 ui_source = (root / "components/ui/ui.c").read_text(encoding="utf-8")
+history_start = ui_source.index("static void collect_power_history(")
+history = ui_source[history_start:ui_source.index("\n}", history_start) + 2]
 assert "s_data.online_standby = board_online_standby();" in ui_source
 start = ui_source.index("  uint32_t now = lv_tick_get();", ui_source.index("void ui_tick(unsigned events)"))
 end = ui_source.index("  if (s_power_pending", start)
@@ -49,6 +52,7 @@ end = power_source.index("\n}\n", start) + 3
 host = (root / "tests/board_standby_host.c.in").read_text(encoding="utf-8")
 host = host.replace("/* INSERT_TIMING */", timing).replace("/* INSERT_FUNCTIONS */", functions)
 host = host.replace("/* INSERT_UI_PERIOD */", period).replace("/* INSERT_CPU_POLICY */", cpu_policy)
+host = host.replace("/* INSERT_POWER_HISTORY */", history)
 host = host.replace("/* INSERT_IDLE_SCAN */", idle_policy)
 host = host.replace("/* INSERT_IDLE_POLICY */", power_source[start:end])
 (out / "board_standby.c").write_text(host, encoding="utf-8")

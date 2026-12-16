@@ -231,11 +231,18 @@ static esp_err_t shutdown_peripherals(power_control_stage_t *failed_stage)
             *failed_stage = POWER_STAGE_USB_RESTORE;
         }
     }
+    bool panel_ready = false;
     if (touch_paused)
+    {
+        touch_begin_shutdown_rollback();
+    }
+    if (touch_paused && i2c_paused)
     {
         /* The touch worker is parked and the A5 transaction has returned.
          * Reset both controllers before restarting the touch reader. */
+        touch_panel_reset_begin();
         esp_err_t resumed = st7305_reset_shared_panel();
+        panel_ready = resumed == ESP_OK;
         if (resumed != ESP_OK)
         {
             const char *resume_error = esp_err_to_name(resumed);
@@ -248,7 +255,7 @@ static esp_err_t shutdown_peripherals(power_control_stage_t *failed_stage)
     {
         i2c_bus_resume();
     }
-    if (touch_paused)
+    if (panel_ready)
     {
         esp_err_t resumed = touch_resume();
         if (resumed != ESP_OK)

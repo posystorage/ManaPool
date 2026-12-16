@@ -105,6 +105,8 @@ try {
         assert.deepEqual(result.fresh[0].eligible, ['one']);
         for (const check of result.fresh.slice(1)) assert.match(check.details[0], /冲突/);
         for (const op of ['account.list', 'cards.get']) assert.equal(result.reads.filter(x => x === op).length, 1);
+        // Initial identification, deployment eligibility and final pull check.
+        assert.equal(result.reads.filter(x => x === 'hello').length, 3);
         assert.deepEqual(result.stale, { events: [], ops: [], reports: 0, stored: 0 });
         assert.deepEqual(result.unexpected, []);
         assert.match(result.error, reset === 'ota' ? /OTA_BUSY/ : /设备账号发生变化/);

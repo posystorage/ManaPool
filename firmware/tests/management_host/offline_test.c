@@ -716,6 +716,30 @@ static cJSON *make_report(unsigned id,double at,const char *value){
  cJSON *d=cJSON_AddObjectToObject(r,"data"),*m=cJSON_CreateObject();cJSON_AddStringToObject(m,"tag","balance");cJSON_AddStringToObject(m,"label","Balance");cJSON_AddStringToObject(m,"value",value);cJSON_AddStringToObject(m,"unit","USD");cJSON_AddNumberToObject(m,"period_seconds",18000);cJSON_AddItemToArray(cJSON_AddArrayToObject(d,"metrics"),m);
  cJSON_AddStringToObject(d,"access_token","NEVER_CACHE_THIS");cJSON_AddStringToObject(m,"refresh_token","NEVER_CACHE_THIS");cJSON_AddStringToObject(r,"evidence","NEVER_CACHE_THIS");(void)id;return r;
 }
+static void seal_allocation_failures(void)
+{
+    cJSON *value = cJSON_CreateString("synthetic");
+    assert(value);
+    cJSON_Hooks hooks = {fault_malloc, free};
+    alloc_count = 0;
+    fail_alloc = 0;
+    cJSON_InitHooks(&hooks);
+    cJSON *sealed = management_seal(value, "fixture");
+    size_t total = alloc_count;
+    assert(sealed && total > 2);
+    cJSON_Delete(sealed);
+    for (size_t i = 1; i <= total; i++)
+    {
+        alloc_count = 0;
+        fail_alloc = i;
+        sealed = management_seal(value, "fixture");
+        assert(!sealed);
+    }
+    cJSON_InitHooks(NULL);
+    fail_alloc = 0;
+    cJSON_Delete(value);
+}
+
 static void checkpoint_and_recovery(void){
  cJSON_Delete(command_ok("{\"op\":\"account.put\",\"id\":\"deepseek\",\"revision\":0,\"value\":{\"id\":\"deepseek\",\"provider\":\"deepseek\",\"account_name\":\"test\",\"remark\":\"\",\"enabled\":true}}"));
  cJSON_Delete(command_ok("{\"op\":\"credential.copy_static\",\"id\":\"deepseek\",\"device_id\":\"AQM-000102030405\",\"revision\":0,\"transfer_id\":\"deepseek-key\",\"value\":{\"access_token\":\"FAKE_TOKEN\"}}"));
@@ -2064,6 +2088,24 @@ static void credential_backup_and_reclaim(void)
     assert_handoff_snapshot(result, 1, false, "synthetic-original");
     cJSON_Delete(result);
 
+    result = handoff_request("{\"op\":\"credential.backup\",\"id\":\"acc_handoff\",\"transfer_id\":\"fixture-transfer-1\",\"check_backup\":true}", true, NULL);
+    assert_handoff_snapshot(result, 1, false, "synthetic-original");
+    const char *tag = management_json_string(result, "backup_tag");
+    size_t length = strlen(tag);
+    assert(length == 64);
+    char conditional[256];
+    int count = snprintf(conditional, sizeof(conditional),
+                         "{\"op\":\"credential.backup\",\"id\":\"acc_handoff\",\"transfer_id\":\"fixture-transfer-1\","
+                         "\"check_backup\":true,\"known_revision\":1,\"known_tag\":\"%s\"}", tag);
+    assert(count > 0 && (size_t)count < sizeof(conditional));
+    cJSON_Delete(result);
+    result = handoff_request(conditional, true, NULL);
+    const cJSON *omitted = cJSON_GetObjectItemCaseSensitive(result, "credentials");
+    const cJSON *flag = cJSON_GetObjectItemCaseSensitive(result, "unchanged");
+    bool matched = cJSON_IsTrue(flag);
+    assert(matched && !omitted);
+    cJSON_Delete(result);
+
     /* A damaged alternate slot falls back to the intact record; damage to
      * both slots must instead be reported as actual corruption. */
     char valid_file[128];
@@ -2076,6 +2118,17 @@ static void credential_backup_and_reclaim(void)
     size_t saved_size = fread(saved_bytes, 1, sizeof(saved_bytes), file);
     int closed = fclose(file);
     assert(saved_size > 0 && saved_size < sizeof(saved_bytes) && closed == 0);
+    /* A different valid record at the same revision must be exported so the
+     * desktop can detect a fork. Restore the original before testing damage. */
+    cJSON *forked = cJSON_Parse("{\"access_token\":\"synthetic-at\",\"refresh_token\":\"synthetic-fork\",\"_transfer_id\":\"fixture-transfer-1\"}");
+    saved = management_record_store_save(id, MANAGEMENT_RECORD_CREDENTIALS, 1, forked);
+    cJSON_Delete(forked);
+    assert(saved);
+    result = handoff_request(conditional, true, NULL);
+    assert_handoff_snapshot(result, 1, false, "synthetic-fork");
+    cJSON_Delete(result);
+    bool restored = write_record_bytes(valid_file, saved_bytes, saved_size);
+    assert(restored);
     file = fopen(damaged_file, "wb");
     assert(file);
     size_t written = fwrite("corrupt", 1, 7, file);
@@ -2090,6 +2143,8 @@ static void credential_backup_and_reclaim(void)
     closed = fclose(file);
     assert(written == 7 && closed == 0);
     result = handoff_request(backup, true, "RECORD_CORRUPT");
+    assert(!result);
+    result = handoff_request(conditional, true, "RECORD_CORRUPT");
     assert(!result);
     file = fopen(valid_file, "wb");
     assert(file);
@@ -2182,7 +2237,13 @@ static void credential_backup_and_reclaim(void)
     result = handoff_request(backup, false, NULL);
     assert_handoff_snapshot(result, 2, false, "synthetic-rotated");
     cJSON_Delete(result);
+    result = handoff_request(conditional, true, NULL);
+    assert_handoff_snapshot(result, 2, false, "synthetic-rotated");
+    cJSON_Delete(result);
     result = handoff_request(reclaim, false, NULL);
+    assert_handoff_snapshot(result, 3, true, "synthetic-rotated");
+    cJSON_Delete(result);
+    result = handoff_request(conditional, true, NULL);
     assert_handoff_snapshot(result, 3, true, "synthetic-rotated");
     cJSON_Delete(result);
     result = handoff_request(new_transfer, false, "CREDENTIAL_FROZEN");
@@ -2922,6 +2983,7 @@ int main(int argc, char **argv)
         return 0;
     }
 #endif
+    seal_allocation_failures();
     checkpoint_and_recovery();
     legacy_cache_migration();
     settings_recovery();

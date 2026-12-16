@@ -18,6 +18,7 @@ export async function request(
   path: string,
   body: Record<string, unknown>,
   expectedDeviceId?: string,
+  probe = false,
 ): Promise<any> {
   if (!path) throw new Error("请先连接 HID 或已配对的局域网设备");
   const lan = path.startsWith("lan://") ? path.slice(6).split("@") : null;
@@ -27,6 +28,7 @@ export async function request(
         deviceId: lan[0],
         host: lan[1],
         request: body,
+        ...(probe ? { probe: true } : {}),
       })
     : await invoke<any>("device_request", { path, request: body, expectedDeviceId });
   if (!response.ok) throw new Error(response.error ?? "设备拒绝请求");

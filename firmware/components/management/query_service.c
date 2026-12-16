@@ -714,7 +714,13 @@ static bool quota_post_eligible(const char *url, const cJSON *headers, const cJS
   {
     return false;
   }
-  const char *const secrets[] = {"grant_type", "client_secret", "refresh_token", "code_verifier"};
+  const cJSON *refresh_header = cJSON_GetObjectItem(headers, "X-Refresh-Token");
+  if (refresh_header)
+  {
+    return false;
+  }
+  const char *const secrets[] = {"grant_type", "client_secret", "refresh_token", "code_verifier",
+                                 "grantType", "clientSecret", "refreshToken", "codeVerifier"};
   for (size_t i = 0; i < sizeof(secrets) / sizeof(secrets[0]); i++)
   {
     const cJSON *secret = cJSON_GetObjectItem(body, secrets[i]);
@@ -821,13 +827,8 @@ static bool connection_identity(const char *url, const cJSON *headers, query_con
   for (size_t i = 0; i < used; i++)
   {
     const char *name = sorted[i]->string;
-    size_t n = strlen(name);
     int agent = strcasecmp(name, "User-Agent");
-    int client = 1;
-    if (n > 11)
-    {
-      client = strcasecmp(name + n - 11, "-api-client");
-    }
+    int client = strcasecmp(name, "x-goog-api-client");
     if (!agent || !client)
     {
       continue;
@@ -1997,6 +1998,11 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
     {
       error = "DEVICE_PROXY_CONFIG_UNAVAILABLE";
     }
+    else
+    {
+      /* The snapshot, including its enabled flag, is wiped after HTTP. */
+      query_tls_set_route(&c.tls, c.proxy.enabled, c.proxy.revision);
+    }
   }
 #endif
   if (capture)
@@ -2306,7 +2312,7 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
   if (!candidate && had_credentials && s->auth_revision && s->auth_revision != c.auth)
     s->due = 0;
 #ifdef ESP_PLATFORM
-  if (c.tls.entry && ok && c.optimize && !c.conservative && !c.proxy.enabled &&
+  if (c.tls.entry && ok && c.optimize && !c.conservative && !c.tls.proxied &&
       c.http_attempts && auth == c.auth && c.context_generation == s->query_context_generation &&
       c.account_generation == s->account_update_generation && c.tls.key.network == s_network_generation &&
       (!s->auth_revision || s->auth_revision == auth))
@@ -2591,7 +2597,11 @@ static void worker(void *p)
     int64_t now_us = esp_timer_get_time();
     for (unsigned i = 0; i < limit; i++)
     {
-      query_tls_expire(&s_slots[i].session, now_us, network_generation);
+      int64_t expiry = query_tls_expire(&s_slots[i].session, now_us, network_generation);
+      if (expiry < next_deadline)
+      {
+        next_deadline = expiry;
+      }
     }
 #endif
     if (!ready)

@@ -121,7 +121,8 @@ export function mountSync(h: Hooks) {
       const originalLocal = structuredClone(local);
       const initialDrafts = new Map(local.map(s => [s.metadata.id, structuredClone(h.profileDraft?.(s.metadata.id))]));
       const initialDisplay = includeDisplay && h.display ? canonical(normalizeDisplay(h.display())) : undefined;
-      const hello = await request(path, { op: 'hello' });
+      const identify = () => request(path, { op: 'hello' });
+      const hello = preview ? await preview.reads.read({ op: 'hello' }, identify) : await identify();
       if (hello.protocol !== 3 || hello.capabilities?.dual_card_layout !== true ||
           hello.capabilities?.deferred_bundle_activation !== true || hello.capabilities?.account_display_privacy !== true)
         throw Error('请将设备升级至支持 0.14 管理协议的固件，再同步账号');
@@ -168,7 +169,7 @@ export function mountSync(h: Hooks) {
             const mode = l.delivery ?? 'direct';
             const auth = mode === 'snapshot' ? {} : credentialStatus(await invoke('credential_status', {account:id}));
             if (currentPath() !== path) throw Error('DEVICE_ID_MISMATCH');
-            const remoteAuth = meta ? await device.read({op:'record.get', id, kind:'credentials'}) : undefined;
+            const remoteAuth = meta ? await inspect({op:'record.get', id, kind:'credentials'}) : undefined;
             if (auth.device_hosts?.length && extendedProvider(l.metadata.provider)) l.bundle.hosts = auth.device_hosts;
             requireFeatures(hello, l);
             checkDelivery(auth, mode, deviceId, remoteAuth);
@@ -187,7 +188,7 @@ export function mountSync(h: Hooks) {
         }
       }
       if (preview && direction === 'push') {
-        await device.verifyIdentity();
+        await preview.reads.verify(() => device.verifyIdentity());
         if (!preview.current() || currentPath() !== path) return;
         const eligible: string[] = [];
         const errors: Record<string, string> = Object.create(null);
@@ -224,7 +225,9 @@ export function mountSync(h: Hooks) {
       const fullSummary = [summary, ...descriptions].join('\n');
       const planSignature = canonical({ includeDisplay, initialDisplay, summary, descriptions, local, accounts: list.accounts, records: [...plan.entries()], display: plannedDisplay, drafts: targets.map(id => initialDrafts.get(id)) });
       if (preview) {
-        await device.verifyIdentity();
+        // Pull publishes independently, even when every record was cached.
+        if (direction === 'pull') await device.verifyIdentity();
+        else await preview.reads.verify(() => device.verifyIdentity());
         if (!preview.current() || currentPath() !== path) return;
         previews[direction] = { signature: planSignature };
         const ready = !capacityError && (selected > 0 || !!plannedDisplay && failedPrechecks === 0);

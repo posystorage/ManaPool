@@ -5,7 +5,7 @@ use aes_gcm::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rand::RngCore;
-use reqwest::blocking::{Body, Client};
+use reqwest::blocking::{Body, Client, RequestBuilder};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -32,7 +32,14 @@ struct LanSession {
 }
 
 fn lock_session(cache: &Mutex<Option<LanSession>>) -> MutexGuard<'_, Option<LanSession>> {
-    match cache.lock() {
+    recover_session(cache, cache.lock())
+}
+
+fn recover_session<'a>(
+    cache: &Mutex<Option<LanSession>>,
+    locked: std::sync::LockResult<MutexGuard<'a, Option<LanSession>>>,
+) -> MutexGuard<'a, Option<LanSession>> {
+    match locked {
         Ok(session) => session,
         Err(poisoned) => {
             let mut session = poisoned.into_inner();
@@ -42,6 +49,14 @@ fn lock_session(cache: &Mutex<Option<LanSession>>) -> MutexGuard<'_, Option<LanS
             cache.clear_poison();
             session
         }
+    }
+}
+
+fn probe_session(cache: &Mutex<Option<LanSession>>) -> Result<MutexGuard<'_, Option<LanSession>>, String> {
+    match cache.try_lock() {
+        Ok(session) => Ok(session),
+        Err(std::sync::TryLockError::WouldBlock) => Err("LAN_BUSY".into()),
+        Err(std::sync::TryLockError::Poisoned(error)) => Ok(recover_session(cache, Err(error))),
     }
 }
 
@@ -204,8 +219,19 @@ fn read_command_response(
     serde_json::from_slice(&plain).map_err(|_| UNCERTAIN_RESULT.into())
 }
 
-fn transport_hello(client: &Client, host: &str, id: &str) -> Result<Value, String> {
-    let response = client.get(format!("http://{host}:8765/v3/hello"))
+// A discovery hello shares one budget across session refresh and retries.
+// Interactive requests and OTA retain the client's normal timeout.
+fn timed_request(builder: RequestBuilder, deadline: Option<Instant>) -> Result<RequestBuilder, String> {
+    let Some(end) = deadline else { return Ok(builder) };
+    let remaining = end.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("LAN_OFFLINE".into());
+    }
+    Ok(builder.timeout(remaining))
+}
+
+fn transport_hello(client: &Client, host: &str, id: &str, deadline: Option<Instant>) -> Result<Value, String> {
+    let response = timed_request(client.get(format!("http://{host}:8765/v3/hello")), deadline)?
         .send().map_err(|_| "LAN_OFFLINE")?;
     let hello = read(response)?;
     if hello["device_id"] != id || hello["protocol"] != 3 {
@@ -219,8 +245,8 @@ fn pair_key(id: &str) -> Result<Vec<u8>, String> {
     unhex(pair["key"].as_str().ok_or("LAN_PAIRING")?)
 }
 
-fn load_session(c: &Client, host: &str, id: &str, key: Vec<u8>) -> Result<LanSession, String> {
-    let hello = transport_hello(c, host, id)?;
+fn load_session(c: &Client, host: &str, id: &str, key: Vec<u8>, deadline: Option<Instant>) -> Result<LanSession, String> {
+    let hello = transport_hello(c, host, id, deadline)?;
     let boothex = hello["boot"].as_str().ok_or("LAN_BOOT")?.to_owned();
     let boot = unhex(&boothex)?;
     let counter = hello["counter"].as_u64().ok_or("LAN_COUNTER")?;
@@ -237,10 +263,10 @@ fn load_session(c: &Client, host: &str, id: &str, key: Vec<u8>) -> Result<LanSes
     })
 }
 
-fn reusable_read(op: Option<&str>) -> bool {
+fn can_reuse_session(op: Option<&str>) -> bool {
     // cards.get may migrate a legacy layout on first read. A 403 is issued
     // before dispatch, so the stale-session retry cannot repeat the migration.
-    matches!(op, Some("hello" | "status" | "account.list" | "display.get" | "cards.get" | "record.get" | "query.result"))
+    matches!(op, Some("desktop.presence" | "hello" | "status" | "account.list" | "display.get" | "cards.get" | "record.get" | "query.result"))
 }
 
 fn send_command(
@@ -249,6 +275,7 @@ fn send_command(
     body: &[u8],
     nonce: &[u8; 12],
     counter: u64,
+    deadline: Option<Instant>,
 ) -> Result<reqwest::blocking::Response, String> {
     let LanSession { host, id, key, boot, boothex, .. } = session;
     let cipher = crypt(true, key, boot, counter, id, false, body, nonce)?;
@@ -261,32 +288,39 @@ fn send_command(
     } else {
         Body::from(bytes)
     };
-    let post = || c.post(format!("http://{host}:8765/v3/command"))
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
-    let mut response = post().body(request_body).send().map_err(|_| UNCERTAIN_RESULT)?;
+    let post = || timed_request(c.post(format!("http://{host}:8765/v3/command"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json"), deadline);
+    let mut response = post()?.body(request_body).send().map_err(|_| UNCERTAIN_RESULT)?;
     // A body-timeout response from this endpoint precedes dispatch, so it is
     // safe to retransmit this same encrypted request once.
     if response.status() == reqwest::StatusCode::REQUEST_TIMEOUT {
         let bytes = serde_json::to_vec(&envelope).map_err(|_| "JSON")?;
         let length = bytes.len() as u64;
         drop(response);
-        response = post().body(Body::sized(PacedBody(Cursor::new(bytes)), length))
+        response = post()?.body(Body::sized(PacedBody(Cursor::new(bytes)), length))
             .send().map_err(|_| UNCERTAIN_RESULT)?;
     }
     Ok(response)
 }
 
 pub fn exchange(host: &str, id: &str, request: &Value) -> Result<Value, String> {
-    crate::account_list::exchange(request, |page| exchange_once(host, id, page))
+    crate::account_list::exchange(request, |page| exchange_once(host, id, page, None))
 }
 
-fn exchange_once(host: &str, id: &str, request: &Value) -> Result<Value, String> {
+fn exchange_once(host: &str, id: &str, request: &Value, deadline: Option<Instant>) -> Result<Value, String> {
     let host = local_host(host)?;
     let body = serde_json::to_vec(request).map_err(|_| "JSON")?;
     if body.len() > 32000 {
         return Err("MESSAGE_LIMIT".into());
     }
-    let mut cached = lock_session(&LAN);
+    let mut cached = if let Some(end) = deadline {
+        if Instant::now() >= end {
+            return Err("LAN_OFFLINE".into());
+        }
+        probe_session(&LAN)?
+    } else {
+        lock_session(&LAN)
+    };
     let mut previous = cached.take();
     let key = pair_key(id)?;
     let c = client()?;
@@ -294,12 +328,12 @@ fn exchange_once(host: &str, id: &str, request: &Value) -> Result<Value, String>
     let mut nonce = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce);
     if let Some(session) = previous.as_mut().filter(|s| {
-        reusable_read(op) && s.host == host && s.id == id && s.key == key
+        can_reuse_session(op) && s.host == host && s.id == id && s.key == key
     }) {
         let counter = session.counter.checked_add(1).ok_or("LAN_COUNTER")?;
-        let response = send_command(c, session, &body, &nonce, counter)?;
+        let response = send_command(c, session, &body, &nonce, counter, deadline)?;
         // A reboot or another client advancing the counter can cause a 403.
-        // Only read operations are eligible for a fresh hello and retry here.
+        // Only reads and the idempotent heartbeat can retry here.
         if response.status() != reqwest::StatusCode::FORBIDDEN {
             let result = read_command_response(response, &key, &session.boot, &session.boothex, id, counter, &nonce)?;
             session.counter = counter;
@@ -309,9 +343,9 @@ fn exchange_once(host: &str, id: &str, request: &Value) -> Result<Value, String>
         drop(response);
         rand::thread_rng().fill_bytes(&mut nonce);
     }
-    let mut session = load_session(c, &host, id, key)?;
+    let mut session = load_session(c, &host, id, key, deadline)?;
     let counter = session.counter.checked_add(1).ok_or("LAN_COUNTER")?;
-    let response = send_command(c, &session, &body, &nonce, counter)?;
+    let response = send_command(c, &session, &body, &nonce, counter, deadline)?;
     let result = read_command_response(response, &session.key, &session.boot, &session.boothex, id, counter, &nonce)?;
     session.counter = counter;
     *cached = Some(confirmed_session(previous, session, op, result["ok"] == true));
@@ -368,7 +402,7 @@ fn send_ota_block(host: &str, id: &str, payload: &[u8], timing: &mut OtaLanTimin
         _ => {
             let refreshing = Instant::now();
             let key = pair_key(id)?;
-            let session = load_session(c, &host, id, key);
+            let session = load_session(c, &host, id, key, None);
             timing.hello_us = Some(elapsed_us(refreshing));
             let mut session = session?;
             if !session.binary_available {
@@ -447,9 +481,18 @@ pub fn lan_store_pair(device_id: String, key: String) -> Result<(), String> {
     vault::put(&format!("lan:{device_id}"), &json!({"key":key}))
 }
 #[tauri::command]
-pub async fn lan_request(host: String, device_id: String, request: Value) -> Result<Value, String> {
+pub async fn lan_request(host: String, device_id: String, request: Value, probe: Option<bool>) -> Result<Value, String> {
     crate::credential_device::front_end_request(&request)?;
-    tauri::async_runtime::spawn_blocking(move || { crate::firmware_update::guard(&request)?; exchange(&host, &device_id, &request) })
+    let deadline = (probe == Some(true) && request["op"] == "hello")
+        .then(|| Instant::now() + Duration::from_secs(3));
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::firmware_update::guard(&request)?;
+        if deadline.is_some() {
+            exchange_once(&host, &device_id, &request, deadline)
+        } else {
+            exchange(&host, &device_id, &request)
+        }
+    })
         .await
         .map_err(|_| "LAN_TASK")?
 }
@@ -496,6 +539,27 @@ pub async fn lan_discover() -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_does_not_queue_behind_a_slow_lan_operation() {
+        let cache = Mutex::new(None);
+        let guard = lock_session(&cache);
+        assert!(matches!(probe_session(&cache), Err(e) if e == "LAN_BUSY"));
+        drop(guard);
+        assert!(probe_session(&cache).unwrap().is_none());
+    }
+
+    #[test]
+    fn probe_deadline_limits_retries_without_overriding_normal_requests() {
+        let client = client().unwrap();
+        let request = || client.get("http://127.0.0.1/");
+        let end = Instant::now() + Duration::from_secs(3);
+        let first = timed_request(request(), Some(end)).unwrap().build().unwrap();
+        let next = timed_request(request(), Some(end)).unwrap().build().unwrap();
+        assert!(*first.timeout().unwrap() <= Duration::from_secs(3));
+        assert!(next.timeout().unwrap() <= first.timeout().unwrap());
+        assert_eq!(timed_request(request(), Some(Instant::now())).unwrap_err(), "LAN_OFFLINE");
+        assert!(timed_request(request(), None).unwrap().build().unwrap().timeout().is_none());
+    }
     #[test]
     fn aead_binds_counter_identity_boot_and_direction() {
         let key = [7u8; 32];
@@ -576,14 +640,14 @@ mod tests {
     }
 
     #[test]
-    fn only_read_commands_can_skip_hello_and_retry_a_stale_session() {
-        for op in ["hello", "status", "account.list", "display.get", "cards.get", "record.get", "query.result"] {
-            assert!(reusable_read(Some(op)));
+    fn only_reads_and_presence_can_skip_hello_and_retry_a_stale_session() {
+        for op in ["desktop.presence", "hello", "status", "account.list", "display.get", "cards.get", "record.get", "query.result"] {
+            assert!(can_reuse_session(Some(op)));
         }
-        for op in ["account.put", "cards.put", "record.put", "query.start", "wifi.connect", "credential.transfer", "ota.begin"] {
-            assert!(!reusable_read(Some(op)));
+        for op in ["desktop.connect", "desktop.disconnect", "account.put", "cards.put", "record.put", "query.start", "wifi.connect", "credential.transfer", "ota.begin"] {
+            assert!(!can_reuse_session(Some(op)));
         }
-        assert!(!reusable_read(None));
+        assert!(!can_reuse_session(None));
     }
 
     #[test]

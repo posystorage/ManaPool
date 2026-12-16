@@ -779,8 +779,8 @@ setInterval(() => {
   emitAppEvent("aqm-context");
   if (account && cardEditor.hasCountdown()) cardEditor.schedulePreview();
 }, 60000);
-async function hidHello(next: string): Promise<DeviceHello> {
-  const hello = await request(next, { op: "hello" });
+async function hidHello(next: string, probe = false): Promise<DeviceHello> {
+  const hello = await request(next, { op: "hello" }, undefined, probe);
   if (hello.protocol !== 3 || !hello.capabilities?.records || !hello.device_id)
     throw new Error("设备协议不兼容");
   return hello;
@@ -788,7 +788,10 @@ async function hidHello(next: string): Promise<DeviceHello> {
 function setDeviceConnection(next: string, hello?: DeviceHello) {
   path = next;
   connectedDeviceId = hello?.device_id ?? "";
-  if (next.startsWith("lan://") && connectedDeviceId) localStorage.setItem("aqm.last-lan-device", connectedDeviceId);
+  if (connectedDeviceId && next.startsWith(`lan://${connectedDeviceId}@`)) {
+    localStorage.setItem("aqm.last-lan-device", connectedDeviceId);
+    localStorage.setItem("aqm.last-lan-path", next);
+  }
   presenceDeviceId = next ? connectedDeviceId : undefined;
   dualCardsAvailable = next !== "" && hello?.capabilities?.dual_card_layout === true && hello.capabilities.card_metric_visibility === true;
   deviceProxyAvailable = next !== "" && hello?.capabilities?.query_proxy === true;
@@ -841,6 +844,7 @@ const hidMonitor = new HidMonitor({
   discover: findHidDevices,
   discoverLan: discoverLanDevices,
   preferredLanId: () => localStorage.getItem("aqm.last-lan-device"),
+  preferredLanPath: () => localStorage.getItem("aqm.last-lan-path"),
   hello: hidHello,
   presence: async (target, deviceId) => {
     await deviceConnection.link.presence(target, deviceId);

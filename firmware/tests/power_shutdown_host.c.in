@@ -427,6 +427,16 @@ static void i2c_bus_resume(void)
     esp_err_t result = call('i');
     (void)result;
 }
+static void touch_begin_shutdown_rollback(void)
+{
+    esp_err_t result = call('p');
+    (void)result;
+}
+static void touch_panel_reset_begin(void)
+{
+    esp_err_t result = call('b');
+    (void)result;
+}
 static esp_err_t touch_resume(void)
 {
     esp_err_t result = call('t');
@@ -500,18 +510,18 @@ int main(void)
     cable = true;
     run_case('B', "RQq", POWER_STAGE_NONE);
     cable = false;
-    run_case('B', "RQNAHTPIDUSBsurithanq", POWER_STAGE_SLEEP);
+    run_case('B', "RQNAHTPIDUSBsupbrithanq", POWER_STAGE_SLEEP);
     low_warning = false;
     run_case('N', "RQNq", POWER_STAGE_NETWORK);
     run_case('A', "RQNAanq", POWER_STAGE_AUDIO);
     run_case('H', "RQNAHanq", POWER_STAGE_AUDIO);
     run_case('T', "RQNAHThanq", POWER_STAGE_TOUCH);
-    run_case('P', "RQNAHTPIrithanq", POWER_STAGE_TOUCH);
-    run_case('I', "RQNAHTPIrthanq", POWER_STAGE_I2C);
-    run_case('D', "RQNAHTPIDrithanq", POWER_STAGE_DISPLAY);
-    run_case('U', "RQNAHTPIDUurithanq", POWER_STAGE_STORAGE);
-    run_case('S', "RQNAHTPIDUSsurithanq", POWER_STAGE_STORAGE);
-    run_case('B', "RQNAHTPIDUSBsurithanq", POWER_STAGE_SLEEP);
+    run_case('P', "RQNAHTPIpbrithanq", POWER_STAGE_TOUCH);
+    run_case('I', "RQNAHTPIphanq", POWER_STAGE_I2C);
+    run_case('D', "RQNAHTPIDpbrithanq", POWER_STAGE_DISPLAY);
+    run_case('U', "RQNAHTPIDUupbrithanq", POWER_STAGE_STORAGE);
+    run_case('S', "RQNAHTPIDUSsupbrithanq", POWER_STAGE_STORAGE);
+    run_case('B', "RQNAHTPIDUSBsupbrithanq", POWER_STAGE_SLEEP);
     cursor = 0;
     trace[0] = 0;
     fail_stage = 'B';
@@ -520,7 +530,7 @@ int main(void)
     esp_err_t result = shutdown_peripherals(&stage);
     assert(result == 2);
     assert(stage == POWER_STAGE_DISPLAY_RESTORE);
-    int comparison = strcmp(trace, "RQNAHTPIDUSBsurithanq");
+    int comparison = strcmp(trace, "RQNAHTPIDUSBsupbrihanq");
     assert(comparison == 0);
     cursor = 0;
     trace[0] = 0;
@@ -529,7 +539,7 @@ int main(void)
     stage = POWER_STAGE_NONE;
     result = shutdown_peripherals(&stage);
     assert(result == 3 && stage == POWER_STAGE_AUDIO);
-    comparison = strcmp(trace, "RQNAHTPIDUSBsurithnq");
+    comparison = strcmp(trace, "RQNAHTPIDUSBsupbrithnq");
     assert(comparison == 0);
     puts("PASS: shared GPIO ISR, immediate press wake with unchanged command timing, touch FIFO and shutdown rollback");
     return 0;

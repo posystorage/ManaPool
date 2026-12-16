@@ -115,6 +115,25 @@ fn verify_binding(account: &str, state: &Value, packet: &Value) -> Result<(), St
     Ok(())
 }
 
+fn backup_tag(record: &Value) -> Option<&str> {
+    record["backup_tag"].as_str().filter(|tag| {
+        tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+// Only reuse a fully verified local snapshot. The device tag covers the
+// sealed payload's contents, while backup_digest covers our normalized copy.
+fn known_backup(state: &Value) -> Option<&str> {
+    if state["owner"] != "device" || !state["device_delete_intent"].is_null()
+        || !state["frozen_revision"].is_null() || revision(state, "backup_revision").ok()? == 0
+    {
+        return None;
+    }
+    let tag = backup_tag(state)?;
+    let digest = crate::engine::digest(state["credentials"].to_string().as_bytes());
+    (state["backup_digest"] == digest).then_some(tag)
+}
+
 fn snapshot(account: &str, state: &Value, remote: &Value, reclaim: bool) -> Reply {
     verify_binding(account, state, remote)?;
     if remote["frozen"] != reclaim {
@@ -165,6 +184,11 @@ fn snapshot(account: &str, state: &Value, remote: &Value, reclaim: bool) -> Repl
     next["credentials"] = credentials;
     next["backup_revision"] = json!(rev);
     next["backup_digest"] = json!(digest);
+    if let Some(tag) = backup_tag(remote).filter(|_| !reclaim) {
+        next["backup_tag"] = json!(tag);
+    } else {
+        next.as_object_mut().unwrap().remove("backup_tag");
+    }
     if reclaim {
         next["frozen_revision"] = json!(rev);
     }
@@ -191,6 +215,7 @@ fn finish_reclaim(account: &str, state: &Value, ack: &Value) -> Reply {
         "transfer_revision",
         "transfer_path",
         "device_delete_intent",
+        "device_delete_revision",
     ] {
         object.remove(key);
     }
@@ -389,7 +414,7 @@ fn transfer(account: &str, path: &str, expected_device: Option<&str>, access_onl
         state["transfer_revision"] = json!(revision(&old, "revision")?);
         state["device_id"] = json!(device);
         let object = state.as_object_mut().unwrap();
-        for key in ["backup_revision", "backup_digest", "device_delete_intent"] {
+        for key in ["backup_revision", "backup_digest", "backup_tag", "device_delete_intent", "device_delete_revision"] {
             object.remove(key);
         }
         vault::put(&key, &state)?;
@@ -475,6 +500,13 @@ fn sync(account: &str, path: &str, reclaim: bool) -> Reply {
     )
 }
 
+fn clear_delete_intent(state: &mut Value) -> Result<(), String> {
+    let object = state.as_object_mut().ok_or("CREDENTIAL_PROTOCOL")?;
+    object.remove("device_delete_intent");
+    object.remove("device_delete_revision");
+    Ok(())
+}
+
 fn reconcile_delete_intent(
     account: &str,
     device: &str,
@@ -484,12 +516,20 @@ fn reconcile_delete_intent(
 ) -> Result<bool, String> {
     let list = list_bound(device)?;
     let accounts = list["accounts"].as_array().ok_or("ACCOUNT_LIST")?;
-    if accounts.iter().any(|item| item["id"] == account) {
+    if let Some(item) = accounts.iter().find(|item| item["id"] == account) {
+        // Legacy intents predate the account revision. Presence alone is not
+        // enough to clear either form: the full backup must match the transfer.
+        let current = revision(item, "revision")?;
+        if current == 0 || (state.get("device_delete_revision").is_some()
+            && current < revision(state, "device_delete_revision")?)
+        {
+            return Err("REVISION_CONFLICT".into());
+        }
         return Ok(false);
     }
     let mut next = state.clone();
     next["owner"] = json!("device_removed");
-    next.as_object_mut().ok_or("CREDENTIAL_PROTOCOL")?.remove("device_delete_intent");
+    clear_delete_intent(&mut next)?;
     save(&next)?;
     *state = next;
     Ok(true)
@@ -538,7 +578,17 @@ fn synchronize_bound(
         } else {
             "credential.backup"
         };
-        let packet = match send(json!({"op":op,"id":account,"device_id":device,"transfer_id":epoch})) {
+        let mut request = json!({"op":op,"id":account,"device_id":device,"transfer_id":epoch});
+        if !reclaim && state["owner"] == "device" {
+            // Older firmware ignores these fields and returns a full snapshot.
+            request["check_backup"] = json!(true);
+            if let Some(tag) = known_backup(&state) {
+                request["known_tag"] = json!(tag);
+                request["known_revision"] = state["backup_revision"].clone();
+            }
+        }
+        let expected_tag = request.get("known_tag").cloned();
+        let packet = match send(request) {
             Ok(packet) => packet,
             Err(error) => {
                 // This response is produced before the firmware writes the freeze.
@@ -551,7 +601,21 @@ fn synchronize_bound(
                 return Err(error);
             }
         };
-        let next = snapshot(account, &state, &packet, reclaim)?;
+        if packet["unchanged"] == true {
+            verify_binding(account, &state, &packet)?;
+            if expected_tag.as_ref() != Some(&packet["backup_tag"])
+                || packet["frozen"] != false || packet.get("credentials").is_some()
+                || revision(&packet, "revision")? != revision(&state, "backup_revision")?
+            {
+                return Err("CREDENTIAL_VERSION_CONFLICT".into());
+            }
+            return Ok(json!({"owner":"device","backup_revision":state["backup_revision"]}));
+        }
+        let mut next = snapshot(account, &state, &packet, reclaim)?;
+        if !reclaim && state["device_delete_intent"] == device {
+            // Persist the verified replacement and clear the intent atomically.
+            clear_delete_intent(&mut next)?;
+        }
         if next != state {
             save(&next)?;
         }
@@ -567,6 +631,31 @@ fn synchronize_bound(
         state = next;
     }
     Ok(json!({"owner":state["owner"],"backup_revision":state["backup_revision"]}))
+}
+
+fn delete_with_intent(
+    prior: &Value,
+    device: &str,
+    account_revision: u64,
+    send: impl FnOnce() -> Reply,
+    mut save: impl FnMut(&Value) -> Result<(), String>,
+) -> Reply {
+    let mut pending = prior.clone();
+    pending["device_delete_intent"] = json!(device);
+    pending["device_delete_revision"] = json!(account_revision);
+    save(&pending)?;
+    if let Err(error) = send() {
+        // Only explicit pre-write refusals undo this attempt. A lost reply
+        // must be reconciled, and an earlier unresolved intent must survive.
+        if matches!(error.as_str(), "QUERY_BUSY" | "REVISION_CONFLICT" | "DEVICE_ID_MISMATCH") {
+            save(prior)?;
+        }
+        return Err(error);
+    }
+    pending["owner"] = json!("device_removed");
+    clear_delete_intent(&mut pending)?;
+    save(&pending)?;
+    Ok(json!({"deleted":true}))
 }
 
 fn delete_device(
@@ -616,7 +705,11 @@ fn delete_device(
             {
                 return Err("RECLAIM_CONFIRMATION_MISMATCH".into());
             }
-        } else if registered
+        }
+        let credential_revision = revision(&meta, "revision")?;
+        let send = || rpc(path, json!({"op":"account.delete","id":account,"device_id":device,
+            "revision":account_revision,"credential_revision":credential_revision}));
+        if !reclaim && registered
             && state["device_id"] == device
             && matches!(
                 state["owner"].as_str(),
@@ -626,23 +719,15 @@ fn delete_device(
             if state["transfer_id"] != meta["transfer_id"] {
                 return Err("CREDENTIAL_BINDING_MISMATCH".into());
             }
-            state["device_delete_intent"] = json!(device);
-            vault::put(&key, &state)?;
+            return delete_with_intent(&state, device, account_revision, send, |next| vault::put(&key, next));
         }
-        rpc(
-            path,
-            json!({"op":"account.delete","id":account,"device_id":device,
-            "revision":revision(target,"revision")?,"credential_revision":revision(&meta,"revision")?}),
-        )?;
+        send()?;
     } else if state["device_delete_intent"] != device {
         return Err("ACCOUNT_NOT_FOUND".into());
     }
     if !reclaim && state["device_delete_intent"] == device {
         state["owner"] = json!("device_removed");
-        state
-            .as_object_mut()
-            .unwrap()
-            .remove("device_delete_intent");
+        clear_delete_intent(&mut state)?;
         vault::put(&key, &state)?;
     }
     Ok(json!({"deleted":true}))
@@ -722,6 +807,74 @@ mod tests {
     fn committed() -> Value {
         json!({"id":"fixture","transfer_id":"lease-one","device_id":"board-one","revision":9,
             "frozen_revision":8,"frozen":false,"reclaimed":true})
+    }
+
+    #[test]
+    fn refused_delete_restores_prior_state_but_a_lost_reply_stays_pending() {
+        let mut prior = device_state();
+        for error in ["QUERY_BUSY", "REVISION_CONFLICT", "DEVICE_ID_MISMATCH", "DEVICE_TIMEOUT"] {
+            let mut writes = Vec::new();
+            let result = delete_with_intent(&prior, "board-one", 5, || Err(error.into()),
+                |s| { writes.push(s.clone()); Ok(()) });
+            assert_eq!(result.unwrap_err(), error);
+            assert_eq!(writes[0]["device_delete_intent"], "board-one");
+            assert_eq!(writes[0]["device_delete_revision"], 5);
+            if error == "DEVICE_TIMEOUT" {
+                assert_eq!(writes.len(), 1);
+                prior = writes.pop().unwrap();
+            } else {
+                assert_eq!(writes[1], prior);
+            }
+        }
+        let mut durable = prior.clone();
+        delete_with_intent(&prior, "board-one", 6, || Err("QUERY_BUSY".into()),
+            |s| { durable = s.clone(); Ok(()) }).unwrap_err();
+        assert_eq!(durable, prior);
+        delete_with_intent(&prior, "board-one", 6, || Ok(json!({})),
+            |s| { durable = s.clone(); Ok(()) }).unwrap();
+        assert_eq!(durable["owner"], "device_removed");
+        assert!(durable.get("device_delete_revision").is_none());
+        assert!(durable.get("device_delete_intent").is_none());
+    }
+
+    #[test]
+    fn pending_delete_needs_one_verified_backup_before_conditional_sync_resumes() {
+        let tag = "a".repeat(64);
+        let mut full = packet(7, false, "latest");
+        full["backup_tag"] = json!(tag);
+        for legacy in [false, true] {
+            let mut state = snapshot("fixture", &device_state(), &full, false).unwrap();
+            state["device_delete_intent"] = json!("board-one");
+            if !legacy {
+                state["device_delete_revision"] = json!(5);
+                let result = reconcile_delete_intent("fixture", "board-one", &mut state,
+                    |_| Ok(json!({"accounts":[{"id":"fixture","revision":4}]})), |_| panic!());
+                assert_eq!(result.unwrap_err(), "REVISION_CONFLICT");
+            }
+            let removed = reconcile_delete_intent("fixture", "board-one", &mut state,
+                |_| Ok(json!({"accounts":[{"id":"fixture","revision":6}]})), |_| panic!()).unwrap();
+            assert!(!removed);
+            let mut wrong = full.clone();
+            wrong["transfer_id"] = json!("other");
+            assert_eq!(synchronize_bound("fixture", state.clone(), false,
+                |_| Ok(wrong.clone()), |_| panic!()).unwrap_err(), "CREDENTIAL_BINDING_MISMATCH");
+            assert_eq!(synchronize_bound("fixture", state.clone(), false,
+                |_| Ok(full.clone()), |_| Err("SAVE_FAILED".into())).unwrap_err(), "SAVE_FAILED");
+            let mut durable = state.clone();
+            synchronize_bound("fixture", state, false, |q| {
+                assert_eq!(q["check_backup"], true);
+                assert!(q.get("known_tag").is_none());
+                Ok(full.clone())
+            }, |s| { durable = s.clone(); Ok(()) }).unwrap();
+            assert!(durable.get("device_delete_intent").is_none());
+            assert!(durable.get("device_delete_revision").is_none());
+            synchronize_bound("fixture", durable, false, |q| {
+                assert_eq!(q["known_tag"], tag);
+                assert_eq!(q["known_revision"], 7);
+                Ok(json!({"id":"fixture","device_id":"board-one","transfer_id":"lease-one",
+                    "frozen":false,"revision":7,"backup_tag":tag,"unchanged":true}))
+            }, |_| panic!()).unwrap();
+        }
     }
 
     #[test]
@@ -916,6 +1069,54 @@ mod tests {
         let frozen = snapshot("fixture", &old, &packet(8, true, "latest"), true).unwrap();
         assert!(finish_reclaim("fixture", &frozen, &bad_ack).is_err());
     }
+    #[test]
+    fn conditional_backup_requires_a_verified_copy_and_exact_binding() {
+        let tag = "a".repeat(64);
+        let mut full = packet(7, false, "latest");
+        full["backup_tag"] = json!(tag);
+        let mut durable = device_state();
+        synchronize_bound("fixture", durable.clone(), false, |q| {
+            assert_eq!(q["check_backup"], true);
+            assert!(q.get("known_tag").is_none());
+            Ok(full.clone())
+        }, |s| { durable = s.clone(); Ok(()) }).unwrap();
+        let unchanged = json!({"id":"fixture","transfer_id":"lease-one","device_id":"board-one",
+            "frozen":false,"revision":7,"backup_tag":tag,"unchanged":true});
+        let check = |state: &Value, reply: Value| {
+            synchronize_bound("fixture", state.clone(), false, |q| {
+                assert_eq!(q["known_tag"], tag);
+                assert_eq!(q["known_revision"], 7);
+                Ok(reply.clone())
+            }, |_| panic!("unexpected write"))
+        };
+        let result = check(&durable, unchanged.clone()).unwrap();
+        assert_eq!(result, json!({"owner":"device","backup_revision":7}));
+        for (key, value) in [("id", json!("other")), ("device_id", json!("board-two")),
+            ("transfer_id", json!("other")), ("frozen", json!(true)), ("revision", json!(6)),
+            ("revision", json!(8)), ("backup_tag", json!("b".repeat(64))), ("credentials", json!({}))]
+        {
+            let mut invalid = unchanged.clone();
+            invalid[key] = value;
+            assert!(check(&durable, invalid).is_err(), "{key}");
+        }
+        for invalid in [packet(6, false, "latest"), packet(7, false, "fork")] {
+            assert_eq!(check(&durable, invalid).unwrap_err(), "CREDENTIAL_VERSION_CONFLICT");
+        }
+        let mut damaged = durable.clone();
+        damaged["credentials"]["refresh_token"] = json!("local-change");
+        assert!(known_backup(&damaged).is_none());
+        let mut pending = durable.clone();
+        pending["owner"] = json!("transfer_pending");
+        assert!(known_backup(&pending).is_none());
+        let mut deletion = durable.clone();
+        deletion["device_delete_intent"] = json!("board-one");
+        assert!(known_backup(&deletion).is_none());
+        // An old peer can always answer with the full payload.
+        synchronize_bound("fixture", durable.clone(), false, |_| Ok(packet(7, false, "latest")),
+            |s| { durable = s.clone(); Ok(()) }).unwrap();
+        assert!(durable.get("backup_tag").is_none());
+    }
+
     #[test]
     fn backup_is_idempotent_leaves_refresh_on_device_and_never_exposes_tokens() {
         let mut durable = device_state();

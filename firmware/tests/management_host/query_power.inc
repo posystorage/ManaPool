@@ -165,10 +165,19 @@ static void query_power_cases(void)
                              "\"headers\":{\"Authorization\":\"Bearer one\",\"X-Secret\":\"new\"},\"body\":{}}";
     const char grant[] = "{\"method\":\"POST\",\"url\":\"https://a.example/exchange\","
                          "\"headers\":{\"Authorization\":\"Bearer one\"},\"body\":{\"grant_type\":\"refresh_token\"}}";
+    const char client[] = "{\"method\":\"POST\",\"url\":\"https://a.example/second\","
+                          "\"headers\":{\"Authorization\":\"Bearer one\",\"X-Private-Api-Client\":\"other\"},\"body\":{}}";
+    const char camel[] = "{\"method\":\"POST\",\"url\":\"https://a.example/exchange\","
+                         "\"headers\":{\"Authorization\":\"Bearer one\"},\"body\":{\"refreshToken\":\"synthetic\"}}";
+    const char refresh[] = "{\"method\":\"POST\",\"url\":\"https://a.example/exchange\","
+                           "\"headers\":{\"Authorization\":\"Bearer one\",\"X-Refresh-Token\":\"synthetic\"},\"body\":{}}";
     fixture_query_request(&query, generic, true, false, true, true);
     fixture_query_request(&query, metadata, true, true, true, true);
+    fixture_query_request(&query, client, true, false, true, true);
     fixture_query_request(&query, sensitive, true, false, true, true);
     fixture_query_request(&query, grant, false, false, false, true);
+    fixture_query_request(&query, camel, false, false, false, true);
+    fixture_query_request(&query, refresh, false, false, false, true);
     unsigned detached = http_fixture.detached;
     fixture_query_request(&query, load, true, false, true, true);
     fixture_query_request(&query, models, true, true, true, true);

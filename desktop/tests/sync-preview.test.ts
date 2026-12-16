@@ -67,3 +67,21 @@ test('both directions reuse successful reads only for one pass and one account',
   assert.equal(await reads.read({ ...a, id: 'b' }, read), 2);
   assert.equal(await new PreviewReads().read(a, read), 3);
 });
+
+test('identity is reusable only while the same preview uses already checked records', async () => {
+  const reads = new PreviewReads();
+  let checks = 0;
+  const check = async () => { checks++; };
+  await reads.read({ op: 'hello' }, async () => 'A');
+  await reads.verify(check);
+  await reads.read({ op: 'hello' }, async () => assert.fail('duplicate hello'));
+  await reads.verify(check);
+  assert.equal(checks, 1);
+  await reads.read({ op: 'display.get' }, async () => ({}));
+  await reads.verify(check);
+  assert.equal(checks, 2);
+  await assert.rejects(reads.read({ op: 'cards.get' }, async () => { throw Error('busy'); }));
+  await assert.rejects(reads.verify(async () => { throw Error('DEVICE_ID_MISMATCH'); }));
+  await reads.verify(check);
+  assert.equal(checks, 3);
+});

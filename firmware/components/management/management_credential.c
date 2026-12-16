@@ -435,6 +435,61 @@ static const char *credential_reclaim_commit(unsigned id, const char *account_id
   return NULL;
 }
 
+/* Only an authenticated, bound backup can request this comparison. Hash the
+ * actual record so falling back to another storage slot cannot hide a fork. */
+static cJSON *conditional_backup(const char *account, const char *transfer, uint32_t rev,
+                                 const cJSON *request, const cJSON *value)
+{
+  char *plain = cJSON_PrintUnformatted(value);
+  if (!plain)
+  {
+    return NULL;
+  }
+  size_t size = strlen(plain);
+  uint8_t digest[32];
+  bool hashed = management_hash(plain, size, digest);
+  volatile char *wipe = plain;
+  for (size_t i = 0; i < size; ++i)
+  {
+    wipe[i] = 0;
+  }
+  cJSON_free(plain);
+  if (!hashed)
+  {
+    cJSON *full = credential_snapshot(account, transfer, rev, value, false);
+    return full;
+  }
+  char tag[65];
+  management_hex(digest, sizeof(digest), tag);
+  const char *known = management_json_string(request, "known_tag");
+  const cJSON *revision = cJSON_GetObjectItemCaseSensitive(request, "known_revision");
+  bool number = cJSON_IsNumber(revision);
+  int match = strcmp(known, tag);
+  cJSON *reply = NULL;
+  if (number && revision->valuedouble == rev && match == 0)
+  {
+    reply = credential_identity(account, transfer, rev);
+    cJSON *frozen = cJSON_AddBoolToObject(reply, "frozen", false);
+    cJSON *unchanged = cJSON_AddBoolToObject(reply, "unchanged", true);
+    if (!frozen || !unchanged)
+    {
+      cJSON_Delete(reply);
+      return NULL;
+    }
+  }
+  else
+  {
+    reply = credential_snapshot(account, transfer, rev, value, false);
+  }
+  cJSON *added = cJSON_AddStringToObject(reply, "backup_tag", tag);
+  if (!added)
+  {
+    cJSON_Delete(reply);
+    return NULL;
+  }
+  return reply;
+}
+
 const char *management_credential_handoff(unsigned id, const char *account_id, const char *op,
                                            const cJSON *request, const cJSON *value, uint32_t rev,
                                            cJSON **result)
@@ -473,7 +528,17 @@ const char *management_credential_handoff(unsigned id, const char *account_id, c
     const char *error = credential_reclaim_begin(id, account_id, transfer, rev, value, result);
     return error;
   }
-  *result = credential_snapshot(account_id, transfer, rev, value, state == CREDENTIAL_FROZEN);
+  const cJSON *check = cJSON_GetObjectItemCaseSensitive(request, "check_backup");
+  bool conditional = cJSON_IsTrue(check);
+  int backup = strcmp(op, "credential.backup");
+  if (backup == 0 && conditional && state == CREDENTIAL_ACTIVE)
+  {
+    *result = conditional_backup(account_id, transfer, rev, request, value);
+  }
+  else
+  {
+    *result = credential_snapshot(account_id, transfer, rev, value, state == CREDENTIAL_FROZEN);
+  }
   return *result ? NULL : "OUT_OF_MEMORY";
 }
 

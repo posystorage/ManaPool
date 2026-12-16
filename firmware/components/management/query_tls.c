@@ -34,14 +34,30 @@ void query_tls_drop(query_tls_entry_t **entry)
     }
 }
 
-void query_tls_expire(query_tls_entry_t **entry, int64_t now, uint32_t network)
+void query_tls_set_route(query_tls_scope_t *scope, bool proxied, uint32_t revision)
+{
+    scope->proxied = proxied;
+    scope->key.proxy_revision = revision;
+    if (proxied || (scope->entry && scope->entry->key.proxy_revision != revision))
+    {
+        query_tls_drop(&scope->entry);
+    }
+}
+
+int64_t query_tls_expire(query_tls_entry_t **entry, int64_t now, uint32_t network)
 {
     query_tls_entry_t *saved = *entry;
-    if (saved && (now < saved->created || now - saved->created > SESSION_AGE_US ||
-                  saved->offers >= SESSION_OFFERS || saved->key.network != network))
+    if (!saved)
+    {
+        return INT64_MAX;
+    }
+    if (now < saved->created || now - saved->created >= SESSION_AGE_US ||
+        saved->offers >= SESSION_OFFERS || saved->key.network != network)
     {
         query_tls_drop(entry);
+        return INT64_MAX;
     }
+    return (saved->created + SESSION_AGE_US + 999) / 1000;
 }
 
 void query_tls_enter(query_tls_scope_t *scope)
@@ -73,9 +89,9 @@ void query_tls_leave(void)
 static int offer(query_tls_scope_t *scope, mbedtls_ssl_context *ssl)
 {
     int64_t now = esp_timer_get_time();
-    query_tls_expire(&scope->entry, now, scope->key.network);
+    int64_t deadline = query_tls_expire(&scope->entry, now, scope->key.network);
     query_tls_entry_t *entry = scope->entry;
-    if (!entry)
+    if (deadline == INT64_MAX)
     {
         return 0;
     }

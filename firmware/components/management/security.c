@@ -363,30 +363,50 @@ management_unseal_status_t management_storage_decrypt(const char *aad, const uin
   return status == PSA_ERROR_INVALID_SIGNATURE ? MANAGEMENT_UNSEAL_CORRUPT : MANAGEMENT_UNSEAL_UNAVAILABLE;
 }
 
-cJSON *management_seal(const cJSON *value, const char *aad) {
+cJSON *management_seal(const cJSON *value, const char *aad)
+{
   if (!s_ready)
+  {
     return NULL;
+  }
   char *p = cJSON_PrintUnformatted(value);
   if (!p)
+  {
     return NULL;
+  }
   size_t n = strlen(p), written = 0;
   uint8_t nonce[12];
-  if(!nonce_next(nonce)){memset(p,0,n);free(p);return NULL;}
   uint8_t *cipher = malloc(n + 16);
   char *hex = malloc(2 * (n + 16) + 1);
   cJSON *o = NULL;
-  if (cipher && hex &&
-      management_aead(true, s_key, nonce, aad, (uint8_t *)p, n, cipher, n + 16,
-                      &written)) {
+  bool encrypted = false;
+  if (cipher && hex)
+  {
+    encrypted = management_storage_encrypt(aad, nonce, (uint8_t *)p, n, cipher, n + 16, &written);
+  }
+  volatile char *plain = p;
+  for (size_t i = 0; i < n; ++i)
+  {
+    plain[i] = 0;
+  }
+  cJSON_free(p);
+  if (encrypted)
+  {
     char nh[25];
     management_hex(nonce, 12, nh);
     management_hex(cipher, written, hex);
     o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "nonce", nh);
-    cJSON_AddStringToObject(o, "ciphertext", hex);
+    if (o)
+    {
+      cJSON *iv = cJSON_AddStringToObject(o, "nonce", nh);
+      cJSON *data = cJSON_AddStringToObject(o, "ciphertext", hex);
+      if (!iv || !data)
+      {
+        cJSON_Delete(o);
+        o = NULL;
+      }
+    }
   }
-  memset(p, 0, n);
-  free(p);
   free(cipher);
   free(hex);
   return o;

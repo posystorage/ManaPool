@@ -6,6 +6,7 @@ static bool stored, writing, fail_commit, busy, upgrading, bus_held;
 static uint16_t staged_seconds, saved_seconds;
 static uint32_t elapsed_ms;
 static unsigned resets, redraws;
+static bool reset_error, bus_error;
 
 static esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *handle)
 {
@@ -74,6 +75,10 @@ static void st7305_set_standby(bool enabled)
 static esp_err_t i2c_bus_pause(void)
 {
     assert(s_pause && !host.irq_enabled && !bus_held);
+    if (bus_error)
+    {
+        return ESP_ERR_TIMEOUT;
+    }
     bus_held = true;
     return ESP_OK;
 }
@@ -87,7 +92,12 @@ static void i2c_bus_resume(void)
 static esp_err_t st7305_reset_shared_panel(void)
 {
     assert(bus_held && s_pause && !host.irq_enabled);
+    assert(!s_power.deep_ack && s_power.reset_pending);
     resets++;
+    if (reset_error)
+    {
+        return ESP_ERR_TIMEOUT;
+    }
     return ESP_OK;
 }
 
@@ -110,6 +120,108 @@ static void lv_obj_invalidate(lv_obj_t *screen)
 #define UI_EVENT_DATA UI_EVENT_INPUT
 /* INSERT_POLICY */
 #undef TAG
+
+static void test_reset_failure_before_shutdown(bool rollback)
+{
+    start_in_gesture();
+    elapsed_ms = 30000;
+    uint32_t delay = touch_sleep_update(true, 30);
+    assert(delay == UINT32_MAX && s_power.deep_ack && s_pause);
+    reset_error = true;
+    if (rollback)
+    {
+        busy = true;
+        esp_err_t result = i2c_bus_pause();
+        assert(result == ESP_OK);
+        touch_begin_shutdown_rollback();
+        touch_panel_reset_begin();
+        result = st7305_reset_shared_panel();
+        assert(result != ESP_OK);
+        i2c_bus_resume();
+        busy = false;
+    }
+    else
+    {
+        delay = touch_sleep_update(false, 30);
+        assert(delay == 1000);
+    }
+    reset_error = false;
+    assert(!s_power.deep_ack && s_power.reset_pending && s_pause);
+    size_t before = host.count;
+    esp_err_t result = touch_pause();
+    assert(result == ESP_OK);
+    result = touch_enter_deep_sleep();
+    assert(result == ESP_OK && host.count == before + 1 && s_power.deep_ack);
+    assert_write(before, 0xA5, 3);
+    touch_begin_shutdown_rollback();
+    delay = touch_sleep_update(true, 30);
+    assert(delay == UINT32_MAX && !s_pause && !s_power.reset_pending);
+}
+
+static void test_failure_latch_after_cancel(bool observed_wake)
+{
+    start_in_gesture();
+    elapsed_ms = 30000;
+    host.sleep_result = ESP_ERR_TIMEOUT;
+    uint32_t delay = touch_sleep_update(true, 30);
+    assert(delay == UINT32_MAX && s_failed && !s_pause);
+    SwitchToFiber(host.worker);
+    size_t before = host.count;
+    busy = true;
+    if (observed_wake)
+    {
+        elapsed_ms = 0;
+        delay = touch_sleep_update(false, 30);
+        assert(delay == UINT32_MAX && host.count == before);
+    }
+    busy = false;
+    if (!observed_wake)
+    {
+        elapsed_ms = 6000;
+        delay = touch_sleep_update(true, 30);
+        assert(delay == 24000 && host.count == before);
+    }
+    host.sleep_result = ESP_OK;
+    elapsed_ms = 31000;
+    delay = touch_sleep_update(true, 30);
+    assert(delay == UINT32_MAX && s_power.deep_ack && s_pause);
+}
+
+static void test_failure_latch_after_rollback(void)
+{
+    start_in_gesture();
+    elapsed_ms = 30000;
+    host.sleep_result = ESP_ERR_TIMEOUT;
+    uint32_t delay = touch_sleep_update(true, 30);
+    assert(delay == UINT32_MAX && !s_pause);
+    SwitchToFiber(host.worker);
+    size_t before = host.count;
+    delay = touch_sleep_update(true, 30);
+    assert(delay == UINT32_MAX && host.count == before);
+
+    busy = true;
+    touch_set_idle(false);
+    /* No UI tick during the awake interval or before the next deadline. */
+    esp_err_t result = touch_pause();
+    assert(result == ESP_OK);
+    host.sleep_result = ESP_OK;
+    result = touch_enter_deep_sleep();
+    assert(result == ESP_OK && s_power.deep_ack);
+    result = i2c_bus_pause();
+    assert(result == ESP_OK);
+    touch_begin_shutdown_rollback();
+    touch_panel_reset_begin();
+    result = st7305_reset_shared_panel();
+    assert(result == ESP_OK);
+    i2c_bus_resume();
+    result = touch_resume();
+    assert(result == ESP_OK);
+    SwitchToFiber(host.worker);
+    busy = false;
+    elapsed_ms = 31000;
+    delay = touch_sleep_update(true, 30);
+    assert(delay == UINT32_MAX && s_power.deep_ack && s_pause);
+}
 
 static void test_sleep_policy(void)
 {
@@ -174,5 +286,53 @@ static void test_sleep_policy(void)
     assert(!s_pause && !s_power.deep_ack && resets == 4 && delay == UINT32_MAX);
     delay = touch_sleep_update(true, 30);
     assert(resets == 4 && delay == UINT32_MAX);
+    start_in_gesture();
+    delay = touch_sleep_update(false, 30);
+    elapsed_ms = 30000;
+    host.sleep_result = ESP_ERR_TIMEOUT;
+    bus_error = true;
+    delay = touch_sleep_update(true, 30);
+    assert(delay == 1000 && s_pause && !host.irq_enabled && !bus_held);
+    bus_error = false;
+    reset_error = true;
+    host.ms += 999;
+    delay = touch_sleep_update(true, 30);
+    assert(delay == 1 && resets == 4);
+    host.ms++;
+    delay = touch_sleep_update(true, 30);
+    assert(delay == 1000 && resets == 5 && !bus_held && s_pause);
+    reset_error = false;
+    host.irq_error = true;
+    host.ms += 1000;
+    delay = touch_sleep_update(false, 30);
+    assert(delay == 1000 && resets == 6 && s_power.resume_pending && s_pause);
+    host.irq_error = false;
+    host.ms += 1000;
+    delay = touch_sleep_update(true, 30);
+    assert(delay == UINT32_MAX && resets == 6 && host.irq_enabled && !s_pause);
+
+    start_in_gesture();
+    delay = touch_sleep_update(true, 30);
+    assert(s_power.deep_ack && s_pause);
+    busy = true;
+    touch_set_idle(false);
+    result = touch_resume();
+    assert(result == ESP_OK && !s_pause);
+    busy = false;
+    elapsed_ms = 6000;
+    delay = touch_sleep_update(true, 30);
+    assert(delay == 24000 && resets == 6);
+    SwitchToFiber(host.worker);
+    elapsed_ms = 30000;
+    delay = touch_sleep_update(true, 30);
+    assert(delay == UINT32_MAX && s_power.deep_ack && s_pause);
+    touch_begin_shutdown_rollback();
+    delay = touch_sleep_update(true, 30);
+    assert(delay == UINT32_MAX && resets == 7 && !s_pause && !s_power.reset_pending);
+    test_reset_failure_before_shutdown(false);
+    test_reset_failure_before_shutdown(true);
+    test_failure_latch_after_cancel(false);
+    test_failure_latch_after_cancel(true);
+    test_failure_latch_after_rollback();
     puts("PASS: touch timeout persistence, default, deadlines, D0 to A5, key recovery and shutdown");
 }

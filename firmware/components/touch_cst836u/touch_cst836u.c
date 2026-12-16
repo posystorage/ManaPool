@@ -180,6 +180,7 @@ touch_power_stats_t touch_power_stats(void)
 {
     portENTER_CRITICAL(&s_lock);
     touch_power_stats_t stats = s_power;
+    stats.pause_requested = s_pause;
     portEXIT_CRITICAL(&s_lock);
     return stats;
 }
@@ -538,13 +539,20 @@ static esp_err_t resume_touch_input(bool retry_init)
 {
     esp_err_t result = gpio_intr_enable(BOARD_TOUCH_INT_GPIO);
     portENTER_CRITICAL(&s_lock);
+    s_power.resume_pending = result != ESP_OK;
+    if (result != ESP_OK)
+    {
+        portEXIT_CRITICAL(&s_lock);
+        return result;
+    }
     if (retry_init)
     {
         s_recover = true;
     }
     s_pause = false;
     portEXIT_CRITICAL(&s_lock);
-    xSemaphoreGive(s_irq);
+    BaseType_t notified = xSemaphoreGive(s_irq);
+    (void)notified;
     return result;
 }
 
@@ -626,15 +634,35 @@ esp_err_t touch_enter_deep_sleep(void)
     return result;
 }
 
+void touch_begin_shutdown_rollback(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    ++s_power.rollback_generation;
+    s_power.reset_pending = true;
+    s_power.resume_pending = false;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+void touch_panel_reset_begin(void)
+{
+    /* A reset pulse can wake the controller before the LCD reports failure. */
+    portENTER_CRITICAL(&s_lock);
+    s_power.deep_ack = false;
+    s_power.reset_pending = true;
+    s_power.resume_pending = false;
+    portEXIT_CRITICAL(&s_lock);
+}
+
 esp_err_t touch_resume(void)
 {
+    portENTER_CRITICAL(&s_lock);
+    s_power.reset_pending = false;
+    s_power.deep_ack = false;
+    portEXIT_CRITICAL(&s_lock);
     if (!s_started)
     {
         return ESP_OK;
     }
-    portENTER_CRITICAL(&s_lock);
-    s_power.deep_ack = false;
-    portEXIT_CRITICAL(&s_lock);
     esp_err_t result = resume_touch_input(true);
     return result;
 }

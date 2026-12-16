@@ -75,6 +75,138 @@ test("LAN discovery retries after offline startup, prefers a remembered identity
   assert.deepEqual(connections, ["lan://B@192.0.2.2"]);
 });
 
+test("verified LAN unicast precedes broadcast and never publishes a stale or wrong identity", async () => {
+  const direct = "lan://A@192.168.1.2", moved = "lan://A@192.168.1.3";
+  for (const mode of ["ok", "offline", "wrong", "cancel", "mismatched-cache", "same-address"]) {
+    const events: string[] = [];
+    let generation = 0;
+    const monitor = new HidMonitor({
+      target: () => ({ path: "", generation }), paused: () => false, discover: async () => [],
+      preferredLanId: () => "A", preferredLanPath: () => mode === "mismatched-cache" ? "lan://B@192.168.1.2" : direct,
+      discoverLan: async () => {
+        events.push("broadcast");
+        return [{ device_id: "A", host: mode === "same-address" ? "192.168.1.2" : "192.168.1.3" }];
+      },
+      devices: () => {}, disconnect: () => {},
+      hello: async path => {
+        events.push(path);
+        if (path === direct) {
+          if (mode === "cancel") generation++;
+          if (mode === "offline" || mode === "same-address") throw Error("LAN_OFFLINE");
+          if (mode === "wrong") return hello("B");
+        }
+        return hello("A");
+      },
+      connect: path => { events.push("connected " + path); },
+    });
+    await monitor.tick(0);
+    const fallback = ["broadcast", moved, "connected " + moved];
+    assert.deepEqual(events, mode === "ok" ? [direct, "connected " + direct] :
+      mode === "cancel" ? [direct] : mode === "mismatched-cache" ? fallback :
+      mode === "same-address" ? [direct, "broadcast"] : [direct, ...fallback], mode);
+  }
+});
+
+test("a pending LAN probe cannot starve a manual USB lease or publish its late result", async () => {
+  let generation = 0, path = "", scans = 0, connects = 0;
+  const probes: boolean[] = [], beats: number[] = [];
+  let now = 0;
+  let finish!: (reply: DeviceHello) => void;
+  const pending = new Promise<DeviceHello>(resolve => { finish = resolve; });
+  const monitor = new HidMonitor({
+    target: () => ({ path, generation, presenceDeviceId: path ? a.serial : undefined }),
+    paused: () => false, discover: async () => path ? [a] : [],
+    preferredLanId: () => "B", preferredLanPath: () => "lan://B@192.168.1.2",
+    discoverLan: async () => { scans++; return []; },
+    devices: () => {}, disconnect: () => { path = ""; },
+    hello: async (_, probe) => { probes.push(!!probe); return pending; },
+    presence: async () => { beats.push(now); },
+    connect: () => { connects++; },
+  });
+  const old = monitor.tick(0);
+  await monitor.tick(0);
+  assert.deepEqual(probes, [true]);
+  path = a.path;
+  generation++;
+  for (now = 500; now <= 18_500; now += 500) await monitor.tick(now);
+  finish(hello("B"));
+  await old;
+  assert.deepEqual(beats, [500, 3500, 6500, 9500, 12500, 15500, 18500]);
+  assert.deepEqual([scans, connects, path], [0, 0, a.path]);
+});
+
+test("a stale heartbeat cannot release the in-flight guard for another generation", async () => {
+  let generation = 1, calls = 0;
+  const release: (() => void)[] = [];
+  const monitor = new HidMonitor({
+    target: () => ({ path: a.path, generation, presenceDeviceId: a.serial }),
+    paused: () => true, discover: async () => [], devices: () => {},
+    hello: async () => hello(a.serial), disconnect: () => {}, connect: () => {},
+    presence: () => new Promise<void>(done => { calls++; release.push(done); }),
+  });
+  const first = monitor.tick(0);
+  generation++;
+  const second = monitor.tick(500);
+  assert.equal(calls, 2);
+  release[0]();
+  await first;
+  const duplicate = monitor.tick(1000);
+  assert.equal(calls, 2);
+  release[1]();
+  await Promise.all([second, duplicate]);
+});
+
+test("LAN backoff starts after the last failed probe or discovery exception", async () => {
+  let now = 0, scans = 0;
+  const probes: number[] = [];
+  const monitor = new HidMonitor({
+    clock: () => now, target: () => ({ path: "", generation: 0 }),
+    paused: () => false, discover: async () => [], devices: () => {},
+    preferredLanId: () => "A", preferredLanPath: () => "lan://A@192.168.1.2",
+    hello: async () => { probes.push(now); now += 3000; throw Error("LAN_OFFLINE"); },
+    discoverLan: async () => {
+      now += 1250;
+      if (++scans === 2) throw Error("LAN_DISCOVERY");
+      return [{ device_id: "A", host: "192.168.1.3" }];
+    },
+    disconnect: () => {}, connect: () => {},
+  });
+  await monitor.tick();
+  assert.equal(now, 7250);
+  now += 4999;
+  await monitor.tick();
+  assert.equal(scans, 1);
+  now++;
+  await monitor.tick();
+  assert.equal(now, 16500);
+  now += 9999;
+  await monitor.tick();
+  assert.equal(scans, 2);
+  now++;
+  await monitor.tick();
+  assert.deepEqual(probes, [0, 4250, 12250, 26500, 30750]);
+});
+
+test("offline LAN discovery backs off to one minute and resets on a new connection generation", async () => {
+  let scans = 0, generation = 0;
+  const monitor = new HidMonitor({
+    target: () => ({ path: "", generation }), paused: () => false, discover: async () => [],
+    discoverLan: async () => { scans++; if (scans % 2) throw Error("LAN_OFFLINE"); return []; },
+    devices: () => {}, disconnect: () => {}, hello: async path => hello(path), connect: () => {},
+  });
+  for (const due of [0, 5000, 15000, 35000, 75000, 135000, 195000]) {
+    const before = scans;
+    if (due) await monitor.tick(due - 1);
+    assert.equal(scans, before);
+    await monitor.tick(due);
+    assert.equal(scans, before + 1);
+  }
+  generation++;
+  await monitor.tick(196000);
+  await monitor.tick(201000);
+  assert.equal(scans, 9);
+});
+
 test("an old HID device stays listed without blocking a compatible HID or claiming the LAN", async () => {
   const { f, monitor } = fixture();
   f.reply = async path => path === a.path ? { ...hello(path), capabilities: { records: true } } : hello(path);

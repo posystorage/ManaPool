@@ -65,71 +65,85 @@ esp_err_t touch_sleep_save(uint16_t seconds)
 }
 
 /* UI task only. Neither background refresh nor an LCD rate change ends A5. */
-static bool s_paused;
 static bool s_failed;
 static int64_t s_retry_at;
+static uint32_t s_rollback_generation;
 
-static void resume_panel(void)
+static uint32_t resume_panel(bool reset)
 {
-    touch_snapshot_t state = touch_snapshot();
-    if (!state.paused)
-    {
-        /* Shutdown rollback already restored the shared panel. */
-        s_paused = false;
-        return;
-    }
     int64_t now = esp_timer_get_time();
     if (now < s_retry_at)
     {
-        return;
+        return (uint32_t)((s_retry_at - now + 999) / 1000);
     }
-    board_cpu_set_standby(false);
-    st7305_set_standby(false);
-    esp_err_t result = i2c_bus_pause();
+    esp_err_t result = ESP_OK;
+    if (reset)
+    {
+        board_cpu_set_standby(false);
+        st7305_set_standby(false);
+        result = i2c_bus_pause();
+        if (result == ESP_OK)
+        {
+            touch_panel_reset_begin();
+            result = st7305_reset_shared_panel();
+            i2c_bus_resume();
+        }
+        if (result == ESP_OK)
+        {
+            lv_obj_t *screen = lv_screen_active();
+            lv_obj_invalidate(screen);
+            ui_events_post(UI_EVENT_DATA);
+        }
+    }
     if (result == ESP_OK)
     {
-        result = st7305_reset_shared_panel();
-        i2c_bus_resume();
+        result = touch_resume();
     }
     if (result != ESP_OK)
     {
-        ESP_LOGW(TAG, "Shared reset failed: %d", (int)result);
+        ESP_LOGW(TAG, "Panel recovery pending: %d", (int)result);
+        now = esp_timer_get_time();
         s_retry_at = now + 1000000;
-        return;
+        return 1000;
     }
     s_retry_at = 0;
-    s_paused = false;
-    result = touch_resume();
-    if (result != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Touch restart failed: %d", (int)result);
-    }
-    lv_obj_t *screen = lv_screen_active();
-    lv_obj_invalidate(screen);
-    ui_events_post(UI_EVENT_DATA);
+    return UINT32_MAX;
 }
 
 uint32_t touch_sleep_update(bool standby, uint16_t seconds)
 {
-    if (seconds == 0 && !s_paused)
+    /* A cancelled shutdown can end before touch_pause(). Observe the wake
+     * even while the power task has exclusive access to the panel. */
+    bool wake = !standby || seconds == 0;
+    if (wake)
     {
-        return UINT32_MAX;
+        s_failed = false;
     }
     bool shutdown = power_control_busy();
     if (shutdown)
     {
         return UINT32_MAX;
     }
-    if (!standby || seconds == 0)
+    /* Shutdown rollback can resume the driver before its worker publishes
+     * a new snapshot. Use the synchronous pause request as the authority. */
+    touch_power_stats_t power = touch_power_stats();
+    /* The whole awake interval can elapse while shutdown owns the panel. */
+    if (s_rollback_generation != power.rollback_generation)
     {
+        s_rollback_generation = power.rollback_generation;
         s_failed = false;
-        if (s_paused)
-        {
-            resume_panel();
-        }
-        return UINT32_MAX;
+        s_retry_at = 0;
     }
-    if (s_paused || s_failed)
+    if (!power.pause_requested && !power.reset_pending)
+    {
+        s_retry_at = 0;
+    }
+    if (power.reset_pending || power.resume_pending || (power.pause_requested && (wake || s_retry_at)))
+    {
+        uint32_t delay = resume_panel(!power.resume_pending);
+        return delay;
+    }
+    if (wake || power.pause_requested)
     {
         return UINT32_MAX;
     }
@@ -137,7 +151,12 @@ uint32_t touch_sleep_update(bool standby, uint16_t seconds)
     uint32_t timeout = seconds * 1000U;
     if (elapsed < timeout)
     {
+        s_failed = false;
         return timeout - elapsed;
+    }
+    if (s_failed)
+    {
+        return UINT32_MAX;
     }
     bool updating = ota_service_busy();
     touch_snapshot_t state = touch_snapshot();
@@ -148,24 +167,32 @@ uint32_t touch_sleep_update(bool standby, uint16_t seconds)
     esp_err_t result = touch_pause();
     if (result == ESP_OK)
     {
-        s_paused = true;
         /* A key may have arrived while waiting for the touch worker. */
         elapsed = board_idle_ms();
         if (elapsed < timeout)
         {
-            resume_panel();
-            return UINT32_MAX;
+            uint32_t delay = resume_panel(true);
+            return delay;
         }
         result = touch_enter_deep_sleep();
-        touch_power_stats_t power = touch_power_stats();
+        power = touch_power_stats();
         if (result == ESP_OK && power.deep_ack)
         {
             return UINT32_MAX;
         }
         /* A failed write may have reached the chip. Recover before reading. */
-        resume_panel();
+        s_failed = true;
+        ESP_LOGW(TAG, "Touch sleep not confirmed: %d", (int)result);
+        uint32_t delay = resume_panel(true);
+        return delay;
     }
-    ESP_LOGW(TAG, "Touch sleep not confirmed: %d", (int)result);
+    ESP_LOGW(TAG, "Touch pause failed: %d", (int)result);
     s_failed = true;
+    power = touch_power_stats();
+    if (power.resume_pending)
+    {
+        uint32_t delay = resume_panel(false);
+        return delay;
+    }
     return UINT32_MAX;
 }

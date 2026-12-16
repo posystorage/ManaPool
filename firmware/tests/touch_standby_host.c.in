@@ -51,6 +51,7 @@ typedef struct
     bool paused_acknowledged;
     esp_err_t identity_result, init_result, report_result, enter_result, exit_result;
     esp_err_t sleep_result;
+    bool irq_error;
 } host_t;
 static host_t host;
 
@@ -166,6 +167,10 @@ static esp_err_t gpio_intr_disable(int gpio)
 static esp_err_t gpio_intr_enable(int gpio)
 {
     assert(gpio == BOARD_TOUCH_INT_GPIO);
+    if (host.irq_error)
+    {
+        return ESP_ERR_TIMEOUT;
+    }
     host.irq_enabled = true;
     host.paused_acknowledged = false;
     return ESP_OK;

@@ -2,13 +2,23 @@
 // No cached record survives the pass or enters an actual sync operation.
 export class PreviewReads {
   private readonly values = new Map<string, unknown>();
+  private verified = false;
 
   async read<T>(operation: Record<string, unknown>, fetch: () => Promise<T>): Promise<T> {
     const key = JSON.stringify(operation);
     if (this.values.has(key)) return this.values.get(key) as T;
+    this.verified = false;
     const value = await fetch();
     this.values.set(key, value);
     return value;
+  }
+
+  // Push and pull run sequentially for one connection generation. A new
+  // wire read, including a failed one, requires another identity check.
+  async verify(check: () => Promise<void>) {
+    if (this.verified) return;
+    await check();
+    this.verified = true;
   }
 }
 

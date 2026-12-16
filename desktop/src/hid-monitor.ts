@@ -13,6 +13,7 @@ function supportsSession(hello: DeviceHello): boolean {
 }
 
 type MonitorHooks = {
+  clock?: () => number;
   target: () => Target;
   paused: () => boolean;
   wirePaused?: () => boolean;
@@ -20,7 +21,8 @@ type MonitorHooks = {
   discover: () => Promise<Device[]>;
   discoverLan?: () => Promise<LanCandidate[]>;
   preferredLanId?: () => string | null;
-  hello: (path: string) => Promise<DeviceHello>;
+  preferredLanPath?: () => string | null;
+  hello: (path: string, probe?: boolean) => Promise<DeviceHello>;
   presence?: (path: string, deviceId: string) => Promise<void>;
   devices: (devices: Device[]) => void;
   connect: (path: string, hello: DeviceHello) => void | Promise<void>;
@@ -29,8 +31,9 @@ type MonitorHooks = {
 
 export class HidMonitor {
   private readonly hooks: MonitorHooks;
-  private running = false;
-  private nextLanDiscovery = 0;
+  private discovering = false;
+  private checkingGeneration?: number;
+  private lanRetry = { generation: -1, preferred: "", due: 0, delay: 5_000 };
   private usbRetry = new Map<string, { serial: string; due: number }>();
   private health = { generation: -1, due: 0, failures: 0 };
   private missing = { generation: -1, count: 0 };
@@ -39,15 +42,21 @@ export class HidMonitor {
     this.hooks = hooks;
   }
 
-  async tick(now = Date.now()) {
+  async tick(at?: number) {
     const h = this.hooks;
-    if (this.running || h.wirePaused?.()) return;
+    if (h.wirePaused?.()) return;
     const target = h.target();
+    // A stale discovery may still be waiting for a LAN response when a
+    // manual USB connection starts its lease. Never block that heartbeat.
+    if (target.path ? this.checkingGeneration === target.generation : this.discovering) return;
+    const clock = h.clock ?? (() => at ?? performance.now());
+    const now = clock();
     const lan = target.path.startsWith("lan://");
     const deviceId = target.presenceDeviceId;
     const presence = deviceId ? h.presence : undefined;
     const current = () => !h.wirePaused?.() && h.target().generation === target.generation;
-    this.running = true;
+    if (target.path) this.checkingGeneration = target.generation;
+    else this.discovering = true;
     try {
       let devices: Device[] = [];
       let enumerated = false;
@@ -89,17 +98,44 @@ export class HidMonitor {
             this.usbRetry.set(path, { serial, due: now + 2_000 });
           }
         }
-        if (h.discoverLan && now >= this.nextLanDiscovery) {
-          this.nextLanDiscovery = now + 5_000;
+        if (!h.discoverLan) return;
+        const preferred = h.preferredLanId?.() ?? "";
+        if (this.lanRetry.generation !== target.generation || this.lanRetry.preferred !== preferred) {
+          this.lanRetry = { generation: target.generation, preferred, due: 0, delay: 5_000 };
+        }
+        const retry = this.lanRetry;
+        if (now < retry.due) return;
+        const tryLan = async (path: string, id: string) => {
+          try {
+            // Rust requires a local IPv4 address and a pairing key. Always
+            // authenticate again, even if this was the last working address.
+            const hello = await h.hello(path, true);
+            if (!available() || hello.device_id !== id || !supportsSession(hello)) return false;
+            await h.connect(path, hello);
+            retry.delay = 5_000;
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        let connected = false;
+        try {
+          const remembered = h.preferredLanPath?.();
+          const address = remembered?.match(/^lan:\/\/([\w-]+)@(\d{1,3}(?:\.\d{1,3}){3})$/);
+          const direct = address && address[1] === preferred ? address[0] : undefined;
+          if (direct) connected = await tryLan(direct, preferred);
+          if (connected || !available()) return;
           const candidates = await h.discoverLan();
           if (!available()) return;
-          const preferred = h.preferredLanId?.();
           const candidate = candidates.find(device => device.device_id === preferred)
             ?? (candidates.length === 1 ? candidates[0] : undefined);
-          if (!candidate) return;
-          const path = `lan://${candidate.device_id}@${candidate.host}`;
-          const hello = await h.hello(path);
-          if (available() && hello.device_id === candidate.device_id && supportsSession(hello)) await h.connect(path, hello);
+          if (candidate) {
+            const path = `lan://${candidate.device_id}@${candidate.host}`;
+            if (path !== direct) connected = await tryLan(path, candidate.device_id);
+          }
+        } finally {
+          retry.due = clock() + retry.delay;
+          if (!connected) retry.delay = Math.min(60_000, retry.delay * 2);
         }
         return;
       }
@@ -137,7 +173,8 @@ export class HidMonitor {
     } catch {
       // Failed enumeration is different from a successful empty device list.
     } finally {
-      this.running = false;
+      if (!target.path) this.discovering = false;
+      else if (this.checkingGeneration === target.generation) this.checkingGeneration = undefined;
     }
   }
 }

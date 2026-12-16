@@ -1,0 +1,184 @@
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+typedef int mbedtls_ssl_session;
+typedef int mbedtls_ssl_context;
+typedef int mbedtls_ssl_protocol_version;
+typedef int esp_tls_t;
+typedef int esp_tls_cfg_t;
+#define MBEDTLS_SSL_VERSION_TLS1_2 12
+#define MALLOC_CAP_SPIRAM 1
+#define MALLOC_CAP_8BIT 2
+static int64_t now;
+static unsigned begins, ends, loads, saves, live;
+static int flags, load_error, handshake_result, calls;
+static bool low_memory;
+
+static int64_t esp_timer_get_time(void)
+{
+    return now;
+}
+
+static void *heap_caps_calloc(size_t count, size_t size, int caps)
+{
+    assert(caps == 3);
+    if (low_memory)
+    {
+        return NULL;
+    }
+    void *entry = calloc(count, size);
+    return entry;
+}
+
+static mbedtls_ssl_context *esp_tls_get_ssl_context(esp_tls_t *tls)
+{
+    return tls;
+}
+
+static void mbedtls_ssl_session_init(mbedtls_ssl_session *s)
+{
+    ++live;
+    *s = 0;
+}
+
+static void mbedtls_ssl_session_free(mbedtls_ssl_session *s)
+{
+    assert(live);
+    --live;
+    *s = 0;
+}
+
+static int mbedtls_ssl_get_session(const int *ssl, int *s)
+{
+    ++saves;
+    *s = *ssl;
+    return 0;
+}
+
+static int mbedtls_ssl_set_session(int *ssl, const int *s)
+{
+    assert(*ssl == *s);
+    ++loads;
+    return load_error;
+}
+
+static uint32_t mbedtls_ssl_get_verify_result(const int *ssl)
+{
+    (void)ssl;
+    return flags;
+}
+
+static int mbedtls_ssl_get_version_number(const int *ssl)
+{
+    (void)ssl;
+    return MBEDTLS_SSL_VERSION_TLS1_2;
+}
+
+int __real_esp_mbedtls_handshake(esp_tls_t *tls, const esp_tls_cfg_t *cfg)
+{
+    (void)tls;
+    (void)cfg;
+    ++calls;
+    errno = EAGAIN;
+    return handshake_result;
+}
+
+/* PRODUCTION */
+
+static int socket_id = 123;
+
+static void power(void *user, bool begin)
+{
+    assert(user == &socket_id);
+    if (begin)
+    {
+        ++begins;
+    }
+    else
+    {
+        ++ends;
+    }
+    errno = 0;
+}
+
+static int step(query_tls_scope_t *s, int result)
+{
+    s->cacheable = true;
+    query_tls_enter(s);
+    handshake_result = result;
+    int rc = __wrap_esp_mbedtls_handshake(&socket_id, NULL);
+    query_tls_leave();
+    assert(begins == ends);
+    return rc;
+}
+
+int main(void)
+{
+    query_tls_scope_t s = {.power = power, .user = &socket_id,
+                           .key = {.host = "unit.test", .identity = "A", .network = 1}};
+    handshake_result = 1;
+    int rc = __wrap_esp_mbedtls_handshake(&socket_id, NULL);
+    assert(rc == 1 && !begins && !saves);
+    rc = step(&s, 1);
+    assert(rc == 1 && saves == 1 && live == 1 && errno == EAGAIN);
+    now += 300000000;
+    query_tls_enter(&s);
+    handshake_result = 0;
+    for (int i = 0; i < 30; i++)
+    {
+        rc = __wrap_esp_mbedtls_handshake(&socket_id, NULL);
+        assert(!rc && loads == 1 && begins == ends + 1);
+    }
+    handshake_result = 1;
+    rc = __wrap_esp_mbedtls_handshake(&socket_id, NULL);
+    query_tls_leave();
+    assert(rc == 1 && begins == ends && live == 1 && saves == 1);
+    now += 300000000;
+    rc = step(&s, 1);
+    assert(rc == 1 && loads == 2 && !live && saves == 1);
+
+    rc = step(&s, 1);
+    assert(rc == 1 && live == 1);
+    s.key.identity[0]++;
+    rc = step(&s, 1);
+    s.key.host[0]++;
+    rc = step(&s, 1);
+    s.key.auth++;
+    rc = step(&s, 1);
+    s.key.bundle++;
+    rc = step(&s, 1);
+    s.key.headers[0]++;
+    rc = step(&s, 1);
+    s.key.network++;
+    rc = step(&s, 1);
+    s.key.post = true;
+    rc = step(&s, 1);
+    now += SESSION_AGE_US + 1;
+    rc = step(&s, 1);
+    assert(rc == 1 && loads == 2 && live == 1 && saves == 10);
+    load_error = -1;
+    int previous = calls;
+    rc = step(&s, 1);
+    assert(rc == -1 && !live && calls == previous);
+    load_error = 0;
+    flags = 1;
+    rc = step(&s, 1);
+    assert(rc == 1 && !live);
+    flags = 0;
+    low_memory = true;
+    rc = step(&s, 1);
+    assert(rc == 1 && !live);
+    low_memory = false;
+    rc = step(&s, 0);
+    assert(!rc && !live);
+    rc = step(&s, 1);
+    rc = step(&s, -1);
+    assert(rc == -1 && !live);
+    int printed = puts("PASS TLS offer bounds, async callbacks, timeout cleanup, verification, identity and network isolation");
+    assert(printed >= 0);
+    return 0;
+}

@@ -265,8 +265,17 @@ typedef enum
 {
     CPU_INTERACTIVE,
     CPU_STANDBY,
-    CPU_QUERY_IDLE
+    CPU_QUERY_IDLE,
+    CPU_QUERY_BULK
 } cpu_policy_t;
+
+static atomic_bool s_query_bulk;
+
+void board_cpu_request_bulk(bool enabled)
+{
+    /* The UI remains the sole owner of esp_pm_configure(). */
+    atomic_store(&s_query_bulk, enabled);
+}
 
 static void apply_cpu_policy(cpu_policy_t policy)
 {
@@ -313,6 +322,10 @@ static void apply_cpu_policy(cpu_policy_t policy)
     {
         maximum_mhz = 160;
     }
+    else if (policy == CPU_QUERY_BULK)
+    {
+        maximum_mhz = 240;
+    }
     esp_pm_config_t config = {
         .max_freq_mhz = maximum_mhz,
         .min_freq_mhz = idle ? 40 : active_mhz,
@@ -349,5 +362,7 @@ void board_cpu_set_standby(bool standby)
 
 void board_cpu_set_query_idle(void)
 {
-    apply_cpu_policy(CPU_QUERY_IDLE);
+    bool bulk = atomic_load(&s_query_bulk);
+    cpu_policy_t policy = bulk ? CPU_QUERY_BULK : CPU_QUERY_IDLE;
+    apply_cpu_policy(policy);
 }

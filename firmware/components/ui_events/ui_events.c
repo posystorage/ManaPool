@@ -5,16 +5,22 @@ typedef void (*wake_handler_t)(void);
 static _Atomic(wake_handler_t) s_wake;
 static atomic_uint s_pending;
 
+void ui_events_wake(void)
+{
+    /* A policy-only wake does not enqueue an LVGL data event. */
+    wake_handler_t wake = atomic_load(&s_wake);
+    if (wake)
+    {
+        wake();
+    }
+}
+
 void ui_events_post(unsigned flags)
 {
     unsigned previous = atomic_fetch_or(&s_pending, flags);
     if ((previous & flags) != flags)
     {
-        wake_handler_t wake = atomic_load(&s_wake);
-        if (wake)
-        {
-            wake();
-        }
+        ui_events_wake();
     }
 }
 

@@ -317,16 +317,22 @@ static void test_cpu_policy(void)
            last_pm_config.max_freq_mhz == 160 && last_pm_config.light_sleep_enable);
     update_cpu_policy();
     assert(pm_config_calls == 6);
+    board_cpu_request_bulk(true);
+    update_cpu_policy();
+    assert(last_pm_config.max_freq_mhz == 240 && last_pm_config.light_sleep_enable);
+    board_cpu_request_bulk(false);
+    update_cpu_policy();
+    assert(last_pm_config.max_freq_mhz == 160 && last_pm_config.light_sleep_enable);
     querying_account = false;
     update_cpu_policy();
-    assert(pm_config_calls == 7 && last_pm_config.min_freq_mhz == 40 &&
+    assert(pm_config_calls == 9 && last_pm_config.min_freq_mhz == 40 &&
            last_pm_config.max_freq_mhz == 80 && last_pm_config.light_sleep_enable);
     bool standby = board_online_standby();
     assert(standby);
     board_note_activity();
     querying_account = true;
     update_cpu_policy();
-    assert(pm_config_calls == 8 && last_pm_config.min_freq_mhz == 160 &&
+    assert(pm_config_calls == 10 && last_pm_config.min_freq_mhz == 160 &&
            last_pm_config.max_freq_mhz == 160 && !last_pm_config.light_sleep_enable);
     querying_account = false;
 }

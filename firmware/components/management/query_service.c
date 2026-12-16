@@ -10,6 +10,8 @@
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #ifdef ESP_PLATFORM
+#include "board_cpu.h"
+#include "query_tls.h"
 #include "device_proxy.h"
 #include "esp_log.h"
 #include "esp_pm.h"
@@ -31,6 +33,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _MSC_VER
+#define strcasecmp _stricmp
+#else
+#include <strings.h>
+#endif
 #include <time.h>
 #define QUERY_CACHE_RETRY_MS 5000
 #define QUERY_BOOT_CACHE_WAIT_MS 150
@@ -67,6 +74,9 @@ typedef struct
   cJSON *report;
   char *report_json;
   card_compact_t card;
+#ifdef ESP_PLATFORM
+  query_tls_entry_t *session;
+#endif
 } slot_t;
 static slot_t *s_slots;
 typedef struct
@@ -153,11 +163,14 @@ typedef struct {
   unsigned max_http_requests;
   unsigned http_attempts;
   bool optimize, may_wait, waiting, conservative;
-  bool antigravity, wait_for_body;
+  bool wait_for_body;
   int64_t wait_start;
   query_power_stats_t power;
   query_connection_t connection;
 #ifdef ESP_PLATFORM
+  query_tls_scope_t tls;
+  bool bulk;
+  uint32_t context_generation, account_generation;
   device_proxy_config_t proxy;
   bool http_connected;
   bool http_headers_sent;
@@ -556,6 +569,34 @@ static void begin_response_wait(context_t *c)
   c->power.wait_count++;
 }
 
+#ifdef ESP_PLATFORM
+static void handshake_power(void *user, bool begin)
+{
+  context_t *c = user;
+  if (begin)
+  {
+    /* The network task owns radio mode. Use its battery, OTA, interaction
+     * and link gates. Preserve eligibility for the separate response wait. */
+    begin_response_wait(c);
+    c->may_wait = !c->conservative;
+  }
+  else
+  {
+    finish_response_wait(c);
+  }
+}
+
+static void request_bulk(context_t *c, bool enabled)
+{
+  if (c->bulk != enabled)
+  {
+    c->bulk = enabled;
+    board_cpu_request_bulk(enabled);
+    ui_events_wake();
+  }
+}
+#endif
+
 static esp_err_t event(esp_http_client_event_t *e)
 {
   context_t *c = e->user_data;
@@ -584,6 +625,10 @@ static esp_err_t event(esp_http_client_event_t *e)
     if (received <= UINT32_MAX - c->http_bytes_rx)
     {
       c->http_bytes_rx += received;
+      if (c->http_bytes_rx >= 4096 && c->optimize && !c->conservative && !c->proxy.enabled)
+      {
+        request_bulk(c, true);
+      }
     }
     else
     {
@@ -651,26 +696,34 @@ void manapool_http_body_sent(http_event_handle_cb handler, void *user_data)
   }
 }
 
-static bool quota_post_url(const char *url)
+/* Only a direct authenticated JSON POST can share the quota transport.
+ * Keep token exchange, form data and credential updates on the normal path. */
+static bool quota_post_eligible(const char *url, const cJSON *headers, const cJSON *body)
 {
-  static const char *const origins[] = {
-    "https://daily-cloudcode-pa.googleapis.com/v1internal:",
-    "https://cloudcode-pa.googleapis.com/v1internal:"
-  };
-  for (size_t i = 0; i < sizeof(origins) / sizeof(origins[0]); i++)
+  bool object = cJSON_IsObject(body);
+  const char *auth = text(headers, "Authorization");
+  const char *key = text(headers, "X-Api-Key");
+  if (!object || (!*auth && !*key))
   {
-    size_t length = strlen(origins[i]);
-    int matches = strncmp(url, origins[i], length);
-    if (matches == 0)
+    return false;
+  }
+  const char *token = strstr(url, "/token");
+  const char *refresh = strstr(url, "/refresh");
+  const char *oauth = strstr(url, "/oauth");
+  if (token || refresh || oauth)
+  {
+    return false;
+  }
+  const char *const secrets[] = {"grant_type", "client_secret", "refresh_token", "code_verifier"};
+  for (size_t i = 0; i < sizeof(secrets) / sizeof(secrets[0]); i++)
+  {
+    const cJSON *secret = cJSON_GetObjectItem(body, secrets[i]);
+    if (secret)
     {
-      const char *method = url + length;
-      int load = strcmp(method, "loadCodeAssist");
-      int models = strcmp(method, "fetchAvailableModels");
-      int summary = strcmp(method, "retrieveUserQuotaSummary");
-      return load == 0 || models == 0 || summary == 0;
+      return false;
     }
   }
-  return false;
+  return true;
 }
 
 /* IDF can paginate headers, but it must fit one whole header line. Include
@@ -695,7 +748,8 @@ static int request_tx_buffer_size(const char *url, const cJSON *headers)
   }
   size_t url_length = strlen(url);
   size_t needed = sizeof("POST  HTTP/1.1\r\n") + url_length + longest_header + 3;
-  return needed > 2048 ? (int)needed : 2048;
+  size_t rounded = (needed + 255) & ~(size_t)255;
+  return rounded > 2048 ? (int)rounded : 2048;
 }
 
 static void discard_connection(context_t *context)
@@ -725,14 +779,74 @@ static bool connection_identity(const char *url, const cJSON *headers, query_con
   {
     return false;
   }
-  char *serialized = cJSON_PrintUnformatted(headers);
+  /* Lua object order is not stable. Preserve unknown authentication
+   * fields. Client software metadata is rebuilt with every request. */
+  const cJSON *sorted[32];
+  size_t used = 0;
+  const cJSON *field;
+  cJSON_ArrayForEach(field, headers)
+  {
+    if (!field->string || !field->valuestring || used == 32)
+    {
+      return false;
+    }
+    int host_header = strcasecmp(field->string, "Host");
+    if (host_header == 0)
+    {
+      return false;
+    }
+    size_t pos = used;
+    while (pos > 0)
+    {
+      int order = strcasecmp(sorted[pos - 1]->string, field->string);
+      if (order == 0)
+      {
+        return false;
+      }
+      if (order < 0)
+      {
+        break;
+      }
+      sorted[pos] = sorted[pos - 1];
+      pos--;
+    }
+    sorted[pos] = field;
+    used++;
+  }
+  cJSON *canonical = cJSON_CreateObject();
+  if (!canonical)
+  {
+    return false;
+  }
+  for (size_t i = 0; i < used; i++)
+  {
+    const char *name = sorted[i]->string;
+    size_t n = strlen(name);
+    int agent = strcasecmp(name, "User-Agent");
+    int client = 1;
+    if (n > 11)
+    {
+      client = strcasecmp(name + n - 11, "-api-client");
+    }
+    if (!agent || !client)
+    {
+      continue;
+    }
+    bool added = cJSON_AddItemReferenceToObject(canonical, name, (cJSON *)sorted[i]);
+    if (!added)
+    {
+      cJSON_Delete(canonical);
+      return false;
+    }
+  }
+  char *serialized = cJSON_PrintUnformatted(canonical);
+  cJSON_Delete(canonical);
   if (!serialized)
   {
     return false;
   }
   size_t bytes = strlen(serialized);
   bool hashed = management_hash(serialized, bytes, next->headers_digest);
-  /* The digest covers ALL fields, including provider-specific auth headers. */
   volatile char *sensitive = serialized;
   for (size_t i = 0; i < bytes; ++i)
   {
@@ -900,12 +1014,9 @@ static int platform_io(void *p, const char *request, char *out, size_t cap)
   bool null_body = cJSON_IsNull(b);
   bool direct_get = c->optimize && !c->conservative && get == 0 && (!b || null_body);
   bool quota_post = false;
-  if (c->antigravity && c->optimize && !c->conservative && post == 0 && b && !null_body)
+  if (c->optimize && !c->conservative && post == 0 && b && !null_body)
   {
-    bool json_body = cJSON_IsObject(b);
-    bool endpoint = quota_post_url(url);
-    const char *authorization = text(headers, "Authorization");
-    quota_post = json_body && endpoint && authorization[0] != 0;
+    quota_post = quota_post_eligible(url, headers, b);
   }
   int tx_buffer_size = request_tx_buffer_size(url, headers);
   next.tx_capacity = tx_buffer_size;
@@ -1037,6 +1148,27 @@ static int platform_io(void *p, const char *request, char *out, size_t cap)
       c->power.reuse_count++;
     }
     c->http_attempts++;
+#ifdef ESP_PLATFORM
+    if (c->may_wait)
+    {
+      query_tls_scope_t *tls = &c->tls;
+      tls->power = handshake_power;
+      tls->user = c;
+      tls->cacheable = reusable && !reused && c->http_attempts == 1 && tls->key.identity[0];
+      if (tls->cacheable)
+      {
+        memcpy(tls->key.host, next.host, sizeof(next.host));
+        memcpy(tls->key.headers, next.headers_digest, sizeof(next.headers_digest));
+        tls->key.auth = next.auth;
+        tls->key.post = next.quota_post;
+      }
+      else if (c->http_attempts == 1)
+      {
+        query_tls_drop(&tls->entry);
+      }
+      query_tls_enter(tls);
+    }
+#endif
     while (true)
     {
       e = esp_http_client_perform(h);
@@ -1062,6 +1194,9 @@ static int platform_io(void *p, const char *request, char *out, size_t cap)
       TickType_t delay = pdMS_TO_TICKS(10);
       vTaskDelay(delay);
     }
+#ifdef ESP_PLATFORM
+    query_tls_leave();
+#endif
     finish_response_wait(c);
     c->may_wait = false;
     int status = esp_http_client_get_status_code(h);
@@ -1194,6 +1329,13 @@ static int platform_io(void *p, const char *request, char *out, size_t cap)
     }
   }
 cleanup:
+#ifdef ESP_PLATFORM
+  request_bulk(c, false);
+  if (ret || c->headers_status < 200 || c->headers_status >= 300)
+  {
+    query_tls_drop(&c->tls.entry);
+  }
+#endif
   finish_response_wait(c);
   c->may_wait = false;
   c->wait_for_body = false;
@@ -1826,14 +1968,23 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
   }
   context_t c = {.id = id, .auth = auth, .transport_diagnostic = transport_diagnostic,
                  .max_http_requests = max_http_requests};
-  int antigravity = strcmp(account.provider, "antigravity");
-  c.antigravity = antigravity == 0;
   if (automatic && !candidate && !capture && transport_diagnostic == QUERY_TRANSPORT_DIAGNOSTIC_NONE)
   {
     BaseType_t locked = xSemaphoreTake(s_mutex, portMAX_DELAY);
     if (locked == pdTRUE)
     {
       c.optimize = !s_slots[id].retry_full_power && !s_slots[id].failures;
+#ifdef ESP_PLATFORM
+      /* Move, never borrow, the slot's session while the scheduler mutex
+       * is released. A concurrent edit invalidates the return path. */
+      c.tls.entry = s_slots[id].session;
+      s_slots[id].session = NULL;
+      c.context_generation = s_slots[id].query_context_generation;
+      c.account_generation = s_slots[id].account_update_generation;
+      c.tls.key.network = s_network_generation;
+      c.tls.key.bundle = rev;
+      memcpy(c.tls.key.identity, credential_identity, sizeof(credential_identity));
+#endif
       BaseType_t unlocked = xSemaphoreGive(s_mutex);
       (void)unlocked;
     }
@@ -2154,6 +2305,17 @@ static void run(unsigned id, bool candidate, bool capture, uint32_t job, bool au
     s->due = 0;
   if (!candidate && had_credentials && s->auth_revision && s->auth_revision != c.auth)
     s->due = 0;
+#ifdef ESP_PLATFORM
+  if (c.tls.entry && ok && c.optimize && !c.conservative && !c.proxy.enabled &&
+      c.http_attempts && auth == c.auth && c.context_generation == s->query_context_generation &&
+      c.account_generation == s->account_update_generation && c.tls.key.network == s_network_generation &&
+      (!s->auth_revision || s->auth_revision == auth))
+  {
+    s->session = c.tls.entry;
+    c.tls.entry = NULL;
+  }
+  query_tls_drop(&c.tls.entry);
+#endif
   store_query_report(s, report);
   xSemaphoreGive(s_mutex);
 }
@@ -2425,6 +2587,13 @@ static void worker(void *p)
     int64_t next_deadline = INT64_MAX;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     uint32_t network_generation = s_network_generation;
+#ifdef ESP_PLATFORM
+    int64_t now_us = esp_timer_get_time();
+    for (unsigned i = 0; i < limit; i++)
+    {
+      query_tls_expire(&s_slots[i].session, now_us, network_generation);
+    }
+#endif
     if (!ready)
     {
       s_auto_served = 0;
@@ -2995,6 +3164,9 @@ void query_activated(unsigned id, uint32_t revision)
     return;
   }
   xSemaphoreTake(s_mutex, portMAX_DELAY);
+#ifdef ESP_PLATFORM
+  query_tls_drop(&s_slots[id].session);
+#endif
   slot_t *s = &s_slots[id];
   s->query_context_generation++;
   clear_query_report(s);
@@ -3034,6 +3206,9 @@ bool query_offline_activation_begin(unsigned id)
 void query_offline_activation_finish(unsigned id, uint32_t revision)
 {
   xSemaphoreTake(s_mutex, portMAX_DELAY);
+#ifdef ESP_PLATFORM
+  query_tls_drop(&s_slots[id].session);
+#endif
   slot_t *s = &s_slots[id];
   if (revision)
   {
@@ -3096,6 +3271,9 @@ void query_auth_changed(unsigned id, uint32_t revision)
     return;
   }
   xSemaphoreTake(s_mutex, portMAX_DELAY);
+#ifdef ESP_PLATFORM
+  query_tls_drop(&s_slots[id].session);
+#endif
   s_slots[id].auth_revision = revision;
   s_slots[id].auth_blocked = false;
   s_slots[id].failures = 0;
@@ -3113,6 +3291,9 @@ void query_auth_replaced(unsigned id, uint32_t revision)
     return;
   }
   xSemaphoreTake(s_mutex, portMAX_DELAY);
+#ifdef ESP_PLATFORM
+  query_tls_drop(&s_slots[id].session);
+#endif
   slot_t *slot = &s_slots[id];
   slot->query_context_generation++;
   slot->cache_queried_at = 0;
@@ -3141,6 +3322,9 @@ bool query_forget(unsigned id)
     return true;
   }
   xSemaphoreTake(s_mutex, portMAX_DELAY);
+#ifdef ESP_PLATFORM
+  query_tls_drop(&s_slots[id].session);
+#endif
   slot_t *s = &s_slots[id];
   bool ok = !s->running;
   if (ok)
@@ -3179,6 +3363,9 @@ void query_account_changed(unsigned id, bool enabled, const char *account_id, bo
     return;
   }
   xSemaphoreTake(s_mutex, portMAX_DELAY);
+#ifdef ESP_PLATFORM
+  query_tls_drop(&s_slots[id].session);
+#endif
   slot_t *slot = &s_slots[id];
   slot->enabled = enabled;
   slot->snapshot_only = snapshot_only;

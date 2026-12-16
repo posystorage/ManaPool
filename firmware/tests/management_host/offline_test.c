@@ -1899,7 +1899,7 @@ static void antigravity_download_budget(void)
     assert(match == 0);
     cJSON_Delete(active);
     /* Run the real three-request provider script with a persistent peer.
-     * The first call has an additional header. Only calls 2 and 3 match. */
+     * Client metadata changes, but all three share the same authorization. */
     http_fixture.observe_power = true;
     http_fixture.permitted = true;
     http_fixture.persistent = true;
@@ -1909,14 +1909,14 @@ static void antigravity_download_budget(void)
     query_power_stats_t before = query_power_stats();
     run_antigravity_query(id, false, 400 * 1024, 0);
     query_power_stats_t after = query_power_stats();
-    assert(http_fixture.clients == clients_before + 2 && http_fixture.detached == detached_before + 3);
-    assert(after.reuse_count == before.reuse_count + 1 && after.wait_count == before.wait_count + 3);
+    assert(http_fixture.clients == clients_before + 1 && http_fixture.detached == detached_before + 3);
+    assert(after.reuse_count == before.reuse_count + 2 && after.wait_count == before.wait_count + 3);
     assert(!http_fixture.post_body && !fixture_query_guard && !http_fixture.low_power);
     http_fixture.observe_power = false;
     http_fixture.permitted = false;
     http_fixture.persistent = false;
     http_fixture.expect_wait = false;
-    int logged = puts("PASS provider Lua: three completed POST bodies, three waits, two clients, one reuse");
+    int logged = puts("PASS provider Lua: three completed POST bodies, three waits, one client, two reuses");
     assert(logged >= 0);
     unsigned full_count = s_slots[id].card.data.metric_count;
     assert(full_count >= 2);

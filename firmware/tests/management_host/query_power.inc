@@ -157,13 +157,24 @@ static void query_power_cases(void)
                            "\"headers\":{\"Authorization\":\"Bearer two\"},\"body\":{}}";
     const char token[] = "{\"method\":\"POST\",\"url\":\"https://oauth2.googleapis.com/token\","
                          "\"headers\":{\"Authorization\":\"Bearer one\"},\"body\":{}}";
-    fixture_query_request(&query, models, false, false, false, true);
-    query.antigravity = true;
+    const char generic[] = "{\"method\":\"POST\",\"url\":\"https://a.example/quota\","
+                           "\"headers\":{\"Authorization\":\"Bearer one\"},\"body\":{}}";
+    const char metadata[] = "{\"method\":\"POST\",\"url\":\"https://a.example/second\","
+                            "\"headers\":{\"User-Agent\":\"new\",\"Authorization\":\"Bearer one\"},\"body\":{}}";
+    const char sensitive[] = "{\"method\":\"POST\",\"url\":\"https://a.example/second\","
+                             "\"headers\":{\"Authorization\":\"Bearer one\",\"X-Secret\":\"new\"},\"body\":{}}";
+    const char grant[] = "{\"method\":\"POST\",\"url\":\"https://a.example/exchange\","
+                         "\"headers\":{\"Authorization\":\"Bearer one\"},\"body\":{\"grant_type\":\"refresh_token\"}}";
+    fixture_query_request(&query, generic, true, false, true, true);
+    fixture_query_request(&query, metadata, true, true, true, true);
+    fixture_query_request(&query, sensitive, true, false, true, true);
+    fixture_query_request(&query, grant, false, false, false, true);
+    unsigned detached = http_fixture.detached;
     fixture_query_request(&query, load, true, false, true, true);
-    fixture_query_request(&query, models, true, false, true, true);
+    fixture_query_request(&query, models, true, true, true, true);
     fixture_query_request(&query, summary, true, true, true, true);
     fixture_query_request(&query, renewed, true, false, true, true);
-    assert(http_fixture.detached == 4 && !http_fixture.post_body);
+    assert(http_fixture.detached == detached + 4 && !http_fixture.post_body);
     fixture_query_request(&query, token, false, false, false, true);
     fixture_query_request(&query, models, true, false, true, true);
     http_fixture.fail_body_write = true;
@@ -172,7 +183,6 @@ static void query_power_cases(void)
     http_fixture.fail_body_write = false;
     fixture_query_request(&query, summary, false, false, false, true);
     query.conservative = false;
-    query.antigravity = false;
     http_fixture.persistent = false;
     fixture_query_request(&query, first, true, false, false, true);
     http_fixture.persistent = true;

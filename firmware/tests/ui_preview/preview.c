@@ -370,12 +370,21 @@ static void exercise_power_history(void)
     data.battery_mv = 3821;
     data.vbus_mv = 0;
     data.boot_battery_mv = 4200;
+    data.previous_seconds = 7503 * 60 + 12;
+    data.previous_start_mv = 4180;
+    data.previous_end_mv = 3098;
+    data.previous_tail_seconds = 25 * 3600 + 42;
     data.battery_since_us = 0;
     data.uptime_minutes = 123;
     update_fixture();
     bool uptime = label_contains(screen, "已开机  2小时03分");
     bool boot = label_contains(screen, "开机电压 4200mV (100%)");
-    assert(uptime && boot);
+    bool previous_run = label_contains(screen, "上次离电  125小时03分12秒");
+    bool range = label_contains(screen, "4180 -> 3098 mV");
+    bool tail = label_contains(screen, "3.67 V 后  25小时00分42秒");
+    bool ratio = label_contains(screen, "占上次离电 20%");
+    assert(ratio);
+    assert(uptime && boot && previous_run && range && tail);
     save("power-boot");
     data.battery_since_us = -1;
     data.vbus_mv = 5000;
@@ -386,9 +395,9 @@ static void exercise_power_history(void)
     uptime = label_contains(screen, "已开机  2小时03分");
     assert(!unplugged && boot && uptime);
     save("power-external");
-    data.boot_battery_mv = 3945;
+    data.boot_battery_mv = 3920;
     update_fixture();
-    boot = label_contains(screen, "开机电压 3945mV (70%)");
+    boot = label_contains(screen, "开机电压 3920mV (70%)");
     assert(boot);
     data.charging = false;
     data.boot_battery_mv = -1;
@@ -411,12 +420,14 @@ static void exercise_power_history(void)
     uptime = label_contains(screen, "已开机  127小时06分");
     assert(!unplugged && !boot && uptime);
     save("power-recharging");
+    data.previous_tail_seconds = 0;
     data.battery_since_us = -1;
     data.charging = false;
     update_fixture();
     unplugged = label_contains(screen, "离电时间");
     boot = label_contains(screen, "开机电压");
-    assert(!unplugged && !boot);
+    bool no_tail = label_contains(screen, "3.67 V 后  --");
+    assert(!unplugged && !boot && no_tail);
     data = saved;
     update_fixture();
     puts("PASS: boot voltage, uptime, external power and three-digit unplug hours");
@@ -571,6 +582,209 @@ static void exercise_sd_controls(void)
     update_fixture();
     save("device-sd-error");
     puts("PASS: SD detection, mount, eject, busy gating and failure states");
+}
+
+static void check_touch_upgrade(bool expected)
+{
+    lv_obj_t *control = aqm_ui_find_control("touch_upgrade");
+    bool shown = control != NULL;
+    assert(shown == expected);
+    bool valid = aqm_ui_validate_layout();
+    assert(valid);
+}
+
+static void touch_key_step(aqm_key_t key, aqm_page_t expected_page, const char *expected_focus)
+{
+    aqm_ui_key(key);
+    aqm_ui_process();
+    service(3);
+    aqm_page_t page = aqm_ui_page();
+    assert(page == expected_page);
+    bool valid = aqm_ui_validate_layout();
+    assert(valid);
+    lv_obj_t *target = aqm_ui_find_control(expected_focus);
+    assert(target);
+    if (key == AQM_LEFT || key == AQM_RIGHT)
+    {
+        int32_t outline = lv_obj_get_style_outline_width(target, LV_PART_MAIN);
+        assert(outline > 0);
+    }
+#ifdef MANAPOOL_TOUCH_MENU_TEST
+    const char *focus = aqm_ui_focus_id();
+    int same = strcmp(focus, expected_focus);
+    assert(same == 0);
+#endif
+}
+
+static void open_touch_by_keys(void)
+{
+    aqm_ui_open(AQM_HOME);
+    touch_key_step(AQM_SELECT, AQM_SETTINGS, "back");
+    touch_key_step(AQM_LEFT, AQM_SETTINGS, "device");
+    touch_key_step(AQM_SELECT, AQM_INFO, "back");
+    touch_key_step(AQM_LEFT, AQM_INFO, "diagnostics");
+    touch_key_step(AQM_SELECT, AQM_DIAGNOSTICS, "back");
+    touch_key_step(AQM_RIGHT, AQM_DIAGNOSTICS, "retry_touch");
+    touch_key_step(AQM_RIGHT, AQM_DIAGNOSTICS, "touch_firmware");
+    touch_key_step(AQM_SELECT, AQM_TOUCH_FW, "back");
+}
+
+static void exercise_touch_keys(void)
+{
+    unsigned before = requests;
+    open_touch_by_keys();
+    check_touch_upgrade(true);
+    touch_key_step(AQM_RIGHT, AQM_TOUCH_FW, "touch_upgrade");
+    save("touch-firmware-key-action");
+    touch_key_step(AQM_SELECT, AQM_DIALOG, "cancel");
+    touch_key_step(AQM_RIGHT, AQM_DIALOG, "confirm");
+    save("touch-firmware-key-confirm");
+    assert(requests == before);
+    touch_key_step(AQM_SELECT, AQM_TOUCH_FW, "touch_upgrade");
+    assert(requests == before + 1 && last_command == AQM_TOUCH_UPGRADE);
+    data.touch_upgrade_busy = true;
+    update_fixture();
+#ifdef MANAPOOL_TOUCH_MENU_TEST
+    const char *focus = aqm_ui_focus_id();
+    assert(focus[0] == '\0');
+#endif
+    data.touch_upgrade_busy = false;
+    data.touch_fw_version = 0x0016;
+    data.touch_fw_checksum = 0xF4B1;
+    data.touch_upgrade_allowed = false;
+    update_fixture();
+    aqm_ui_message("触摸固件升级成功", "已验证 0016 / F4B1 和 Boot。\n触摸正在重新初始化。");
+    touch_key_step(AQM_SELECT, AQM_TOUCH_FW, "back");
+    check_touch_upgrade(false);
+    touch_key_step(AQM_POWER_LONG, AQM_DIAGNOSTICS, "touch_firmware");
+    touch_key_step(AQM_POWER_LONG, AQM_INFO, "diagnostics");
+    touch_key_step(AQM_POWER_LONG, AQM_SETTINGS, "device");
+    open_touch_by_keys();
+    check_touch_upgrade(false);
+    touch_key_step(AQM_RIGHT, AQM_TOUCH_FW, "back");
+    touch_key_step(AQM_SELECT, AQM_DIAGNOSTICS, "touch_firmware");
+    touch_key_step(AQM_POWER_LONG, AQM_INFO, "diagnostics");
+    touch_key_step(AQM_POWER_LONG, AQM_SETTINGS, "device");
+    assert(requests == before + 1);
+    int result = puts("PASS: touch APP from home by 12 keys, explicit confirm, focus restoration, upgraded device has no action");
+    assert(result >= 0);
+}
+
+static void exercise_touch_firmware(void)
+{
+    aqm_snapshot_t previous = data;
+    unsigned before = requests;
+    data.touch_online = true;
+    data.touch_initializing = false;
+    data.touch_id_valid = true;
+    data.touch_fw_version = 0x0015;
+    data.touch_fw_checksum = 0xF0B5;
+    data.touch_upgrade_allowed = true;
+    update_fixture();
+    click("device");
+    lv_obj_t *entry = aqm_ui_find_control("touch_firmware");
+    assert(!entry);
+    click("diagnostics");
+    lv_obj_t *retry = aqm_ui_find_control("retry_touch");
+    entry = aqm_ui_find_control("touch_firmware");
+    lv_obj_t *raw = aqm_ui_find_control("raw_test");
+    assert(retry && entry && raw);
+    save("touch-firmware-entry");
+    click("touch_firmware");
+    aqm_page_t page = aqm_ui_page();
+    assert(page == AQM_TOUCH_FW);
+    check_touch_upgrade(true);
+    lv_obj_t *screen = lv_screen_active();
+    bool shown = label_contains(screen, "0015 / F0B5");
+    assert(shown);
+    shown = label_contains(screen, "0016 / F4B1");
+    assert(shown);
+    save("touch-firmware-stock");
+
+    click("touch_upgrade");
+    page = aqm_ui_page();
+    assert(page == AQM_DIALOG && requests == before);
+    save("touch-firmware-confirm");
+    aqm_ui_key(AQM_SELECT);
+    aqm_ui_process();
+    page = aqm_ui_page();
+    assert(page == AQM_TOUCH_FW && requests == before);
+    click("touch_upgrade");
+    click("cancel");
+    assert(requests == before);
+
+    /* Identity and policy must still match at confirmation time. */
+    click("touch_upgrade");
+    data.touch_fw_checksum ^= 1;
+    update_fixture();
+    page = aqm_ui_page();
+    assert(page == AQM_TOUCH_FW && requests == before);
+    check_touch_upgrade(false);
+    save("touch-firmware-mismatch");
+    data.touch_fw_checksum = 0xF0B5;
+    data.touch_id_valid = false;
+    update_fixture();
+    check_touch_upgrade(false);
+    data.touch_id_valid = true;
+    data.touch_online = false;
+    update_fixture();
+    check_touch_upgrade(false);
+    data.touch_online = true;
+    data.ota_busy = true;
+    update_fixture();
+    check_touch_upgrade(false);
+    data.ota_busy = false;
+    data.touch_upgrade_allowed = false;
+    int length = snprintf(data.touch_upgrade_status, sizeof(data.touch_upgrade_status), "请先接入 USB 供电");
+    assert(length > 0);
+    update_fixture();
+    check_touch_upgrade(false);
+    shown = label_contains(screen, data.touch_upgrade_status);
+    assert(shown);
+
+    data.touch_upgrade_status[0] = '\0';
+    data.touch_upgrade_allowed = true;
+    update_fixture();
+    click("touch_upgrade");
+    click("confirm");
+    page = aqm_ui_page();
+    assert(page == AQM_TOUCH_FW && requests == before + 1 && last_command == AQM_TOUCH_UPGRADE);
+    data.touch_upgrade_busy = true;
+    update_fixture();
+    check_touch_upgrade(false);
+    lv_obj_t *back = aqm_ui_find_control("back");
+    assert(!back);
+    save("touch-firmware-busy");
+    aqm_ui_key(AQM_POWER_LONG);
+    aqm_ui_process();
+    aqm_ui_key(AQM_SELECT);
+    aqm_ui_process();
+    page = aqm_ui_page();
+    assert(page == AQM_TOUCH_FW && requests == before + 1);
+
+    data.touch_upgrade_busy = false;
+    data.touch_fw_version = 0x0016;
+    data.touch_fw_checksum = 0xF4B1;
+    update_fixture();
+    check_touch_upgrade(false);
+    save("touch-firmware-current");
+    click("back");
+    page = aqm_ui_page();
+    assert(page == AQM_DIAGNOSTICS);
+    click("back");
+    page = aqm_ui_page();
+    assert(page == AQM_INFO);
+    click("back");
+    page = aqm_ui_page();
+    assert(page == AQM_SETTINGS);
+    data.touch_fw_version = 0x0015;
+    data.touch_fw_checksum = 0xF0B5;
+    update_fixture();
+    exercise_touch_keys();
+    data = previous;
+    update_fixture();
+    int result = puts("PASS: touch APP identity and eligibility, cancel default, changed checksum, explicit confirmation and busy keys");
+    assert(result >= 0);
 }
 
 static void exercise_proxy_controls(void)
@@ -1694,6 +1908,7 @@ int main(void)
  click("display");assert(aqm_ui_page()==AQM_DISPLAY);save("display-layout");
  click("stack");assert(aqm_ui_vertical());aqm_ui_open(AQM_DISPLAY);click("side");aqm_ui_open(AQM_SETTINGS);click("display");click("back");assert(aqm_ui_page()==AQM_SETTINGS);
  click("device");assert(aqm_ui_page()==AQM_INFO);save("device-info");assert(!aqm_ui_find_control("upgrade"));click("storage");save("device-storage");exercise_storage_snapshot();exercise_sd_controls();click("back");click("diagnostics");assert(aqm_ui_page()==AQM_DIAGNOSTICS);save("device-diagnostics");click("back");assert(aqm_ui_page()==AQM_INFO);click("back");assert(aqm_ui_page()==AQM_SETTINGS);
+ exercise_touch_firmware();
  click("power");
  save("power");
  exercise_power_history();

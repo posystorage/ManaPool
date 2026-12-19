@@ -1,7 +1,7 @@
 /* Add the production timeout policy to the simulated CST836U worker. */
 typedef int nvs_handle_t;
 typedef int lv_obj_t;
-enum { NVS_READONLY, NVS_READWRITE, ESP_ERR_NVS_NOT_FOUND, ESP_ERR_INVALID_ARG };
+enum { NVS_READONLY, NVS_READWRITE, ESP_ERR_NVS_NOT_FOUND };
 static bool stored, writing, fail_commit, busy, upgrading, bus_held;
 static uint16_t staged_seconds, saved_seconds;
 static uint32_t elapsed_ms;

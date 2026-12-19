@@ -65,6 +65,8 @@ typedef enum {
     OPEN_DISPLAY,
     OPEN_INFO,
     OPEN_STORAGE,
+    OPEN_TOUCH_FW,
+    ASK_TOUCH_UPGRADE,
     SD_ACTION,
     OPEN_AUDIO,
     OPEN_DIAG,
@@ -153,7 +155,8 @@ static struct {
     lv_obj_t *proxy_state, *proxy_address, *proxy_toggle, *proxy_toggle_label;
     lv_obj_t *storage_flash, *storage_cfg, *storage_sd, *storage_sd_capacity, *storage_slot;
     lv_obj_t *storage_button, *storage_button_label, *power_level;
-    lv_obj_t *power_time, *power_history;
+    lv_obj_t *touch_fw_current, *touch_fw_note;
+    lv_obj_t *power_time, *power_history, *power_previous, *power_range;
     lv_obj_t *battery_level, *battery_icon, *battery_bolt, *desktop_transport, *power_status;
     lv_obj_t *wifi_icon, *wifi_warning, *standby_icon, *ota_status;
     int battery_fill_width;
@@ -251,8 +254,10 @@ static void focus_style(void) {
     }
 }
 static void queue(action_t a) {
-    if (v.pending == NONE && !v.snapshot[0].power_busy)
+    if (v.pending == NONE && !v.snapshot[0].power_busy && !v.snapshot[0].touch_upgrade_busy)
+    {
         v.pending = a;
+    }
 }
 static void event(lv_event_t *e)
 {
@@ -704,6 +709,7 @@ static void page_header(lv_obj_t *root)
         [AQM_SETTINGS] = "设置",
         [AQM_DISPLAY] = "显示与阅读",
         [AQM_STORAGE] = "存储状态",
+        [AQM_TOUCH_FW] = "触摸固件",
         [AQM_POWER] = "电源管理",
         [AQM_INFO] = "设备信息",
         [AQM_AUDIO] = "声音与录音",
@@ -714,7 +720,11 @@ static void page_header(lv_obj_t *root)
     };
     if (v.page != AQM_HOME && v.page != AQM_DIALOG)
     {
-        button(root, "back", "<", BACK, STATUS_EDGE_INSET, 2, 44, false);
+        if (!v.snapshot[0].touch_upgrade_busy)
+        {
+            lv_obj_t *back_button = button(root, "back", "<", BACK, STATUS_EDGE_INSET, 2, 44, false);
+            (void)back_button;
+        }
         text(root, titles[v.page], 62, 5, 126, &ui_font_24, false);
         line(root, 16, 49, 368);
     }
@@ -1482,9 +1492,10 @@ static void display_page(lv_obj_t *root) {
     lv_obj_t *hint = text(root, "在电脑的主页布局中调整卡片顺序。", 16, 249, 368, &ui_font_14, false);
     (void)hint;
 }
-static lv_obj_t *storage_row(lv_obj_t *root, const char *label, int y)
+static lv_obj_t *detail_row(lv_obj_t *root, const char *label, int y)
 {
-    text(root, label, 16, y, 164, &ui_font_18, false);
+    lv_obj_t *name = text(root, label, 16, y, 164, &ui_font_18, false);
+    (void)name;
     lv_obj_t *value = text(root, "", 180, y, 204, &ui_font_18, false);
     lv_obj_set_style_text_align(value, LV_TEXT_ALIGN_RIGHT, 0);
     return value;
@@ -1492,18 +1503,92 @@ static lv_obj_t *storage_row(lv_obj_t *root, const char *label, int y)
 
 static void storage_page(lv_obj_t *root)
 {
-    v.storage_flash = storage_row(root, "Flash 模式", 66);
+    v.storage_flash = detail_row(root, "Flash 模式", 66);
     line(root, 16, 96, 368);
-    v.storage_cfg = storage_row(root, "/cfg 可用 / 总量", 104);
+    v.storage_cfg = detail_row(root, "/cfg 可用 / 总量", 104);
     line(root, 16, 134, 368);
-    v.storage_sd = storage_row(root, "SD 卡", 142);
+    v.storage_sd = detail_row(root, "SD 卡", 142);
     v.storage_sd_capacity = text(root, "", 103, 168, 281, &ui_font_14, false);
     lv_obj_set_style_text_align(v.storage_sd_capacity, LV_TEXT_ALIGN_RIGHT, 0);
     line(root, 16, 194, 368);
-    v.storage_slot = storage_row(root, "运行 OTA 槽位", 202);
+    v.storage_slot = detail_row(root, "运行 OTA 槽位", 202);
     v.storage_button = control(root, "sd_action", SD_ACTION, 16, 242, 368, 44, true, 0, 6);
     v.storage_button_label = text(v.storage_button, "", 4, 10, 360, &ui_font_18, true);
     lv_obj_set_style_text_align(v.storage_button_label, LV_TEXT_ALIGN_CENTER, 0);
+}
+
+static bool touch_upgrade_available(const aqm_snapshot_t *s)
+{
+    return s->touch_id_valid && s->touch_fw_version == 0x0015 && s->touch_fw_checksum == 0xF0B5 &&
+           s->touch_online && !s->touch_initializing && s->touch_upgrade_allowed &&
+           !s->touch_upgrade_busy && !s->ota_busy && !s->power_busy;
+}
+
+static void touch_firmware_page(lv_obj_t *root)
+{
+    lv_obj_t *model = detail_row(root, "触摸芯片", 66);
+    set_text(model, "CST836U");
+    line(root, 16, 96, 368);
+    v.touch_fw_current = detail_row(root, "当前版本 / 校验", 104);
+    line(root, 16, 134, 368);
+    lv_obj_t *target = detail_row(root, "目标版本 / 校验", 142);
+    set_text(target, "0016 / F4B1");
+    line(root, 16, 172, 368);
+    v.touch_fw_note = text(root, "", 16, 182, 368, &ui_font_18, false);
+    lv_obj_set_style_text_align(v.touch_fw_note, LV_TEXT_ALIGN_CENTER, 0);
+    bool available = touch_upgrade_available(v.snapshot);
+    if (available)
+    {
+        lv_obj_t *upgrade = button(root, "touch_upgrade", "升级触摸固件", ASK_TOUCH_UPGRADE, 16, 242, 368, true);
+        (void)upgrade;
+    }
+}
+
+static void refresh_touch_firmware(void)
+{
+    const aqm_snapshot_t *s = v.snapshot;
+    char identity[20];
+    const char *current = "-- / --";
+    if (s->touch_id_valid)
+    {
+        int written = snprintf(identity, sizeof(identity), "%04X / %04X",
+                               (unsigned)s->touch_fw_version, (unsigned)s->touch_fw_checksum);
+        if (written > 0 && (size_t)written < sizeof(identity))
+        {
+            current = identity;
+        }
+    }
+    set_text(v.touch_fw_current, current);
+    const char *note = s->touch_upgrade_status;
+    if (!note[0])
+    {
+        bool available = touch_upgrade_available(s);
+        if (s->touch_upgrade_busy)
+        {
+            note = "正在升级触摸固件\n屏幕会暂时熄灭，请勿断电";
+        }
+        else if (!s->touch_id_valid || !s->touch_online || s->touch_initializing)
+        {
+            note = "暂时无法读取触摸固件";
+        }
+        else if (s->touch_fw_version == 0x0016 && s->touch_fw_checksum == 0xF4B1)
+        {
+            note = "已是目标版本，无需升级";
+        }
+        else if (s->touch_fw_version != 0x0015 || s->touch_fw_checksum != 0xF0B5)
+        {
+            note = "仅支持原版 0015 / F0B5 升级";
+        }
+        else if (available)
+        {
+            note = "升级前将校验原版程序和 Boot";
+        }
+        else
+        {
+            note = "暂时无法升级";
+        }
+    }
+    set_text(v.touch_fw_note, note);
 }
 
 static bool storage_sd_mounted(aqm_sd_status_t status)
@@ -1681,8 +1766,10 @@ static void diagnostic_page(lv_obj_t *root)
         lv_obj_set_style_text_align(author, LV_TEXT_ALIGN_CENTER, 0);
         v.dynamic = text(root, "", 16, 177, 368, &ui_font_18, false);
         lv_obj_set_style_text_align(v.dynamic, LV_TEXT_ALIGN_CENTER, 0);
-        button(root, "storage", "存储状态", OPEN_STORAGE, 16, 242, 180, false);
-        button(root, "diagnostics", "工程诊断", OPEN_DIAG, 204, 242, 180, false);
+        lv_obj_t *storage = button(root, "storage", "存储状态", OPEN_STORAGE, 16, 242, 180, false);
+        lv_obj_t *diagnostics = button(root, "diagnostics", "工程诊断", OPEN_DIAG, 204, 242, 180, false);
+        (void)storage;
+        (void)diagnostics;
     } else if (v.page == AQM_AUDIO) {
         v.dynamic = text(root, "", 16, 68, 368, &ui_font_18, false);
         button(root, "record", "录音两秒", RECORD, 16, 192, 180, true);
@@ -1691,8 +1778,12 @@ static void diagnostic_page(lv_obj_t *root)
         button(root, "stop", "停止", STOP, 204, 242, 180, false);
     } else {
         v.dynamic = text(root, "", 16, 68, 368, &ui_font_14, false);
-        button(root, "retry_touch", "恢复触摸", RETRY, 16, 242, 180, false);
-        button(root, "raw_test", "裸屏测试", RAW, 204, 242, 180, false);
+        lv_obj_t *retry = button(root, "retry_touch", "恢复触摸", RETRY, 16, 242, 118, false);
+        lv_obj_t *touch = button(root, "touch_firmware", "触摸固件", OPEN_TOUCH_FW, 141, 242, 118, false);
+        lv_obj_t *raw = button(root, "raw_test", "裸屏测试", RAW, 266, 242, 118, false);
+        (void)retry;
+        (void)touch;
+        (void)raw;
     }
 }
 static const struct
@@ -1713,23 +1804,25 @@ static void power_page(lv_obj_t *root)
 {
     v.dynamic = text(root, "", 16, 53, 184, &ui_font_18, false);
     v.power_level = text(root, "", 218, 53, 166, &ui_font_18, false);
-    v.power_time = text(root, "", 16, 106, 196, &ui_font_14, false);
-    v.power_history = text(root, "", 218, 106, 166, &ui_font_14, false);
-    line(root, 16, 130, 368);
-    lv_obj_t *title = text(root, "触摸深睡延时", 16, 134, 368, &ui_font_18, false);
+    v.power_time = text(root, "", 16, 102, 196, &ui_font_14, false);
+    v.power_history = text(root, "", 218, 102, 166, &ui_font_14, false);
+    v.power_previous = text(root, "", 16, 122, 198, &ui_font_14, false);
+    v.power_range = text(root, "", 218, 122, 166, &ui_font_14, false);
+    line(root, 16, 163, 368);
+    lv_obj_t *title = text(root, "触摸深睡延时", 16, 164, 368, &ui_font_18, false);
     (void)title;
     int x = 16;
     for (unsigned i = 0; i < sizeof(touch_options) / sizeof(touch_options[0]); i++)
     {
         bool selected = v.snapshot[0].touch_sleep_seconds == touch_options[i].seconds;
         lv_obj_t *option = button(root, touch_options[i].id, touch_options[i].label,
-                                  touch_options[i].action, x, 163, touch_options[i].width, selected);
+                                  touch_options[i].action, x, 188, touch_options[i].width, selected);
         (void)option;
         x += touch_options[i].width + 8;
     }
-    lv_obj_t *hint = text(root, "深睡后需按实体键唤醒，屏幕会短暂闪烁。", 16, 214, 368, &ui_font_14, false);
+    lv_obj_t *hint = text(root, "深睡后需按实体键唤醒，屏幕会短暂闪烁。", 16, 231, 368, &ui_font_14, false);
     (void)hint;
-    button(root, "shutdown", "关机", SHUTDOWN, 16, 242, 368, false);
+    button(root, "shutdown", "关机", SHUTDOWN, 16, 253, 368, false);
 }
 static void dialog(lv_obj_t *root)
 {
@@ -1745,13 +1838,15 @@ static void dialog(lv_obj_t *root)
     line(root, 24, 107, 352);
     text(root, v.dialog_text, 24, 128, 352, &ui_font_18, false);
     bool shutdown = v.confirm && v.confirm_command == AQM_SHUTDOWN;
+    bool upgrade = v.confirm && v.confirm_command == AQM_TOUCH_UPGRADE;
+    bool prefer_cancel = shutdown || upgrade;
     lv_obj_t *cancel = button(root, "cancel", v.confirm ? "取消" : "知道了", CANCEL,
-                              24, 238, v.confirm ? 168 : 352, shutdown);
+                              24, 238, v.confirm ? 168 : 352, prefer_cancel);
     (void)cancel;
     if (v.confirm)
     {
-        const char *label = shutdown ? "确认关机" : "确认";
-        lv_obj_t *proceed = button(root, "confirm", label, CONFIRM, 208, 238, 168, !shutdown);
+        const char *label = shutdown ? "确认关机" : upgrade ? "确认升级" : "确认";
+        lv_obj_t *proceed = button(root, "confirm", label, CONFIRM, 208, 238, 168, !prefer_cancel);
         (void)proceed;
     }
 }
@@ -1780,6 +1875,10 @@ static void refresh_data(void) {
     else if (v.page == AQM_PROXY)
     {
         refresh_proxy();
+    }
+    else if (v.page == AQM_TOUCH_FW)
+    {
+        refresh_touch_firmware();
     }
     else if (v.page == AQM_HOME)
     {
@@ -1866,8 +1965,40 @@ static void refresh_data(void) {
                 length = snprintf(status, sizeof(status), "开机电压 %dmV (--)", boot_mv);
             }
         }
-        (void)length;
         set_text(v.power_history, status);
+        unsigned seconds = v.snapshot[0].previous_seconds;
+        if (seconds > 0)
+        {
+            char range[36] = "--";
+            unsigned start_mv = v.snapshot[0].previous_start_mv;
+            unsigned end_mv = v.snapshot[0].previous_end_mv;
+            if (start_mv && end_mv)
+            {
+                length = snprintf(range, sizeof(range), "%u -> %u mV", start_mv, end_mv);
+            }
+            char tail[64] = "3.67 V 后  --";
+            char ratio[40] = "--";
+            unsigned remaining = v.snapshot[0].previous_tail_seconds;
+            if (remaining && remaining <= seconds)
+            {
+                unsigned share = (unsigned)(((uint64_t)remaining * 100 + seconds / 2) / seconds);
+                length = snprintf(tail, sizeof(tail), "3.67 V 后  %u小时%02u分%02u秒",
+                                  remaining / 3600, remaining / 60 % 60, remaining % 60);
+                length = snprintf(ratio, sizeof(ratio), "占上次离电 %u%%", share);
+            }
+            char history[192];
+            length = snprintf(history, sizeof(history), "上次离电  %u小时%02u分%02u秒\n%s",
+                              seconds / 3600, seconds / 60 % 60, seconds % 60, tail);
+            set_text(v.power_previous, history);
+            length = snprintf(history, sizeof(history), "%s\n%s", range, ratio);
+            set_text(v.power_range, history);
+        }
+        else
+        {
+            set_text(v.power_previous, "");
+            set_text(v.power_range, "");
+        }
+        (void)length;
         snprintf(s, sizeof(s), "电池   %s\nVBUS   %s", battery, vbus);
     }
     else if (v.page == AQM_STORAGE)
@@ -1921,6 +2052,8 @@ static void build(void) {
     v.power_level = NULL;
     v.power_time = NULL;
     v.power_history = NULL;
+    v.power_previous = NULL;
+    v.power_range = NULL;
     v.wifi_setting = v.battery_level = NULL;
     v.standby_icon = NULL;
     v.ota_status = NULL;
@@ -1956,6 +2089,9 @@ static void build(void) {
         break;
     case AQM_STORAGE:
         storage_page(root);
+        break;
+    case AQM_TOUCH_FW:
+        touch_firmware_page(root);
         break;
     case AQM_POWER:
         power_page(root);
@@ -2057,7 +2193,7 @@ void aqm_ui_low_battery(void)
 void aqm_ui_process(void) {
     action_t a = v.pending;
     v.pending = NONE;
-    if (v.snapshot[0].power_busy)
+    if (v.snapshot[0].power_busy || v.snapshot[0].touch_upgrade_busy)
     {
         return;
     }
@@ -2123,6 +2259,21 @@ void aqm_ui_process(void) {
     case OPEN_STORAGE:
         push(AQM_STORAGE);
         break;
+    case OPEN_TOUCH_FW:
+        push(AQM_TOUCH_FW);
+        break;
+    case ASK_TOUCH_UPGRADE:
+    {
+        bool available = touch_upgrade_available(v.snapshot);
+        if (v.page == AQM_TOUCH_FW && available)
+        {
+            confirm("确认升级触摸固件？",
+                    "校验通过后写入 0016 / F4B1。\n"
+                    "升级约需 20 秒。\n"
+                    "屏幕会暂时熄灭，请勿断电。", AQM_TOUCH_UPGRADE);
+        }
+        break;
+    }
     case SD_ACTION:
     {
         if (v.page == AQM_STORAGE)
@@ -2215,6 +2366,14 @@ void aqm_ui_process(void) {
         {
             aqm_command_t cmd = v.confirm_command;
             back();
+            if (cmd == AQM_TOUCH_UPGRADE)
+            {
+                bool available = touch_upgrade_available(v.snapshot);
+                if (v.page != AQM_TOUCH_FW || !available)
+                {
+                    break;
+                }
+            }
             command(cmd);
         }
         break;
@@ -2225,7 +2384,7 @@ void aqm_ui_process(void) {
 }
 void aqm_ui_key(aqm_key_t key)
 {
-    if (v.snapshot[0].power_busy)
+    if (v.snapshot[0].power_busy || v.snapshot[0].touch_upgrade_busy)
     {
         return;
     }
@@ -2372,6 +2531,10 @@ void aqm_ui_update(const aqm_snapshot_t *s)
     bool wifi_change = v.snapshot[0].wifi_status != s->wifi_status;
     bool ota_visibility = v.snapshot[0].ota_busy != s->ota_busy;
     bool touch_change = v.snapshot[0].touch_sleep_seconds != s->touch_sleep_seconds;
+    bool was_available = touch_upgrade_available(v.snapshot);
+    bool available = touch_upgrade_available(s);
+    bool firmware_change = v.snapshot[0].touch_upgrade_busy != s->touch_upgrade_busy ||
+                           (v.page == AQM_TOUCH_FW && was_available != available);
     int ota_state_change = strcmp(v.snapshot[0].ota_state, s->ota_state);
     bool ota_change = ota_state_change != 0 || ota_visibility ||
                       v.snapshot[0].ota_can_cancel != s->ota_can_cancel;
@@ -2386,7 +2549,13 @@ void aqm_ui_update(const aqm_snapshot_t *s)
         v.home_page = pages - 1;
     }
     notify_home_page();
-    if (ota_visibility || (ota_change && v.page == AQM_OTA_PAGE) || (touch_change && v.page == AQM_POWER))
+    if (v.page == AQM_DIALOG && v.confirm_command == AQM_TOUCH_UPGRADE && !available)
+    {
+        v.pending = NONE;
+        back();
+    }
+    else if (firmware_change || ota_visibility || (ota_change && v.page == AQM_OTA_PAGE) ||
+             (touch_change && v.page == AQM_POWER))
     {
         build();
     }
@@ -2442,6 +2611,16 @@ void aqm_ui_cancel_touch(void)
     }
 }
 aqm_page_t aqm_ui_page(void) { return v.page; }
+#ifdef MANAPOOL_TOUCH_MENU_TEST
+const char *aqm_ui_focus_id(void)
+{
+    if (v.focus < v.count && v.controls[v.focus].id)
+    {
+        return v.controls[v.focus].id;
+    }
+    return "";
+}
+#endif
 uint32_t aqm_ui_generation(void) { return v.generation; }
 bool aqm_ui_vertical(void) { return v.vertical; }
 bool aqm_ui_home_moving(void)

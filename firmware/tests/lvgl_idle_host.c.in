@@ -25,6 +25,10 @@ static unsigned s_dirty_count;
 static bool s_repaint_requested, s_bitmap_pending;
 static int64_t s_retry_publish_at;
 static bool fake_standby = true, fake_busy, fake_query, fake_animation, flip_ota;
+static struct
+{
+    bool touch_upgrade_busy;
+} s_data;
 static bool fake_fault, inject_fault, fake_moving, fake_shutdown, icon;
 static unsigned calls, handlers, updates, input_ready, wait_count, wake_events, posted;
 static unsigned waits[2], network_notifications;

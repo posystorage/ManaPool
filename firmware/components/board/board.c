@@ -8,6 +8,7 @@
 #include "esp_efuse_table.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
+#include "esp_attr.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -30,6 +31,12 @@ static bool s_vbus_present, s_started;
 static int s_boot_battery_mv = -1;
 static bool s_history_external;
 static int64_t s_last_unplug_us;
+static bool s_battery_boot;
+static RTC_DATA_ATTR battery_run_t s_previous_run;
+static battery_run_t s_current_run;
+static int64_t s_tail_candidate_us;
+static unsigned s_tail_samples;
+static bool s_tail_confirmed;
 static bool s_boot_from_deep_sleep, s_boot_from_power_key;
 static bool s_usb_probe_parked;
 /* Keep startup active until the input task publishes its first key sample. */
@@ -81,34 +88,85 @@ static esp_err_t adc_init(gpio_num_t pin, voltage_adc_t *adc) {
         ESP_LOGW(TAG, "GPIO%d ADC calibration unavailable: %s", pin, esp_err_to_name(ret));
     return ESP_OK; /* Raw samples remain diagnostic; uncalibrated VBUS never enables USB. */
 }
-static board_voltage_t sample(voltage_adc_t *adc, int num, int den, int gain, int offset) {
+/* Only VBAT gets a burst. VBUS keeps its single conversion and deadlines. */
+static esp_err_t read_battery_raw(voltage_adc_t *adc, int *raw)
+{
+    int values[16];
+    for (int i = 0; i < 16; ++i)
+    {
+        int value;
+        esp_err_t result = adc_oneshot_read(adc->unit, adc->channel, &value);
+        if (result != ESP_OK)
+        {
+            return result;
+        }
+        if (value >= 4095 || value < 0)
+        {
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        int j = i;
+        while (j > 0 && values[j - 1] > value)
+        {
+            values[j] = values[j - 1];
+            --j;
+        }
+        values[j] = value;
+    }
+    int sum = 0;
+    for (int i = 3; i < 13; ++i)
+    {
+        sum += values[i];
+    }
+    *raw = (sum + 5) / 10;
+    return ESP_OK;
+}
+
+static board_voltage_t sample(voltage_adc_t *adc, int num, int den, int gain, int offset)
+{
     board_voltage_t out = {.raw = -1,
                            .pin_mv = -1,
                            .input_mv = -1,
                            .sampled_us = esp_timer_get_time(),
                            .error = ESP_ERR_INVALID_STATE};
     if (!adc->unit)
+    {
         return out;
-    out.error = adc_oneshot_read(adc->unit, adc->channel, &out.raw);
+    }
+    if (adc == &s_battery_adc)
+    {
+        out.error = read_battery_raw(adc, &out.raw);
+    }
+    else
+    {
+        out.error = adc_oneshot_read(adc->unit, adc->channel, &out.raw);
+    }
     if (out.error != ESP_OK)
+    {
         return out;
-    if (!adc->cali) {
+    }
+    if (!adc->cali)
+    {
         out.error = ESP_ERR_NOT_SUPPORTED;
         return out;
     }
     out.error = adc_cali_raw_to_voltage(adc->cali, out.raw, &out.pin_mv);
     if (out.error != ESP_OK)
+    {
         return out;
+    }
     out.calibrated = true;
     /* Saturation is not a valid measurement, including for USB presence. */
-    if (out.raw >= 4095) {
+    if (out.raw >= 4095)
+    {
         out.error = ESP_ERR_INVALID_RESPONSE;
         return out;
     }
     out.input_mv = board_scaled_mv(out.pin_mv, num, den, gain, offset);
     out.valid = out.input_mv >= 0;
     if (!out.valid)
+    {
         out.error = ESP_ERR_INVALID_RESPONSE;
+    }
     return out;
 }
 /* These helpers require s_lock. GPIO3 supplies both the divider and amplifier. */
@@ -196,6 +254,41 @@ static bool battery_conversion_due_locked(int64_t now)
     return s_battery_sampling && now >= s_bat_rail_ready_us;
 }
 
+/* Track only readings taken with VBUS absent. Timestamp the first low
+ * reading once three samples spanning at least 30 s confirm the crossing. */
+static void track_battery_locked(board_voltage_t reading)
+{
+    if (s_history_external || (!s_last_unplug_us && !s_battery_boot) ||
+        !s_vbus.valid || s_vbus.error != ESP_OK || s_vbus.input_mv >= CONFIG_BOARD_VBUS_ABSENT_MV ||
+        reading.sampled_us < s_last_unplug_us || reading.input_mv < 2800 || reading.input_mv > 4500)
+    {
+        return;
+    }
+    if (!s_current_run.start_mv)
+    {
+        s_current_run.start_mv = (uint16_t)reading.input_mv;
+    }
+    s_current_run.end_mv = (uint16_t)reading.input_mv;
+    if (s_tail_confirmed || s_current_run.start_mv <= 3670)
+    {
+        return;
+    }
+    if (reading.input_mv > 3670)
+    {
+        s_tail_samples = 0;
+        return;
+    }
+    if (s_tail_samples == 0)
+    {
+        s_tail_candidate_us = reading.sampled_us;
+    }
+    ++s_tail_samples;
+    if (s_tail_samples >= 3 && reading.sampled_us - s_tail_candidate_us >= 30000000)
+    {
+        s_tail_confirmed = true;
+    }
+}
+
 static void read_battery(void)
 {
     board_voltage_t reading = sample(&s_battery_adc, CONFIG_BOARD_BATTERY_DIVIDER_NUM,
@@ -212,6 +305,7 @@ static void read_battery(void)
             {
                 s_boot_battery_mv = reading.input_mv;
             }
+            track_battery_locked(reading);
             s_battery = reading;
             updated = s_battery_callback;
         }
@@ -228,13 +322,42 @@ static void read_battery(void)
     }
 }
 
-/* Debug display only. Never change USB detection, ADC deadlines or wakeups.
+/* Keep the last completed interval across deep sleep. A brief low-voltage
+ * wake without an actual unplug must not replace the previous run. */
+static battery_run_t completed_run_locked(int64_t now)
+{
+    if (s_history_external || (!s_last_unplug_us && !s_battery_boot))
+    {
+        return s_previous_run;
+    }
+    int64_t elapsed = now - s_last_unplug_us;
+    if (elapsed < 1000000 || (s_battery_boot && elapsed < 60000000))
+    {
+        return s_previous_run;
+    }
+    battery_run_t result = s_current_run;
+    result.seconds = (uint32_t)(elapsed / 1000000);
+    if (s_tail_confirmed && now > s_tail_candidate_us)
+    {
+        result.tail_seconds = (uint32_t)((now - s_tail_candidate_us) / 1000000);
+    }
+    return result;
+}
+
+/* Request a fresh reading on unplug without changing USB detection.
  * Require consecutive valid samples spanning at least half a second. */
 static void track_supply_locked(bool external, bool on_battery, int64_t now)
 {
     static int64_t candidate_us = -1;
     /* Only the opposite of the confirmed state can start a transition. */
-    bool changing = s_history_external ? on_battery : external;
+    bool first_battery = !s_history_external && !s_last_unplug_us && !s_battery_boot && on_battery;
+    bool changing = s_history_external ? on_battery : (external || first_battery);
+    static bool candidate_external;
+    if (candidate_external != external)
+    {
+        candidate_us = -1;
+        candidate_external = external;
+    }
     if (!changing)
     {
         candidate_us = -1;
@@ -249,11 +372,43 @@ static void track_supply_locked(bool external, bool on_battery, int64_t now)
     {
         return;
     }
-    s_history_external = external;
-    if (on_battery)
+    if (external)
     {
-        s_last_unplug_us = candidate_us;
+        battery_run_t completed = completed_run_locked(candidate_us);
+        s_previous_run = completed;
     }
+    else
+    {
+        s_current_run = (battery_run_t){0};
+        s_tail_samples = 0;
+        s_tail_confirmed = false;
+        if (first_battery)
+        {
+            if (s_boot_battery_mv >= 2800 && s_boot_battery_mv <= 4500)
+            {
+                s_current_run.start_mv = (uint16_t)s_boot_battery_mv;
+            }
+        }
+        else
+        {
+            s_last_unplug_us = candidate_us;
+        }
+        if (s_battery.valid && s_battery.sampled_us >= candidate_us &&
+            s_battery.input_mv >= 2800 && s_battery.input_mv <= 4500)
+        {
+            s_current_run.end_mv = (uint16_t)s_battery.input_mv;
+            if (!s_current_run.start_mv)
+            {
+                s_current_run.start_mv = (uint16_t)s_battery.input_mv;
+            }
+        }
+        if (!first_battery && !s_battery_sampling && !s_current_run.end_mv)
+        {
+            s_battery_requested = true;
+        }
+    }
+    s_battery_boot = first_battery;
+    s_history_external = external;
     candidate_us = -1;
 }
 
@@ -271,7 +426,8 @@ static void voltage_task(void *arg)
         bool on_battery = false;
         /* This task is the sole writer. Once on battery, only a confirmed
          * rising VBUS can end the interval; no further GPIO reads are needed. */
-        if (s_history_external && v.valid && v.input_mv < CONFIG_BOARD_VBUS_ABSENT_MV)
+        if ((s_history_external || (!s_last_unplug_us && !s_battery_boot)) &&
+            v.valid && v.input_mv < CONFIG_BOARD_VBUS_ABSENT_MV)
         {
             bool charging = board_charger_active();
             on_battery = !charging;
@@ -478,11 +634,12 @@ board_voltage_t board_battery_voltage(void)
     return v;
 }
 
-void board_power_history(int *boot_mv, int64_t *battery_since_us)
+void board_power_history(int *boot_mv, int64_t *battery_since_us, battery_run_t *previous)
 {
     portENTER_CRITICAL(&s_lock);
     *boot_mv = s_last_unplug_us == 0 ? s_boot_battery_mv : -1;
     *battery_since_us = s_history_external ? -1 : s_last_unplug_us;
+    *previous = s_previous_run;
     portEXIT_CRITICAL(&s_lock);
 }
 
@@ -746,8 +903,20 @@ esp_err_t board_power_off(void)
     esp_err_t input_restore = ESP_OK;
     if (result == ESP_OK)
     {
+        int64_t now = esp_timer_get_time();
+        portENTER_CRITICAL(&s_lock);
+        battery_run_t previous = s_previous_run;
+        battery_run_t completed = completed_run_locked(now);
+        s_previous_run = completed;
+        portEXIT_CRITICAL(&s_lock);
         gpio_deep_sleep_hold_en();
         result = esp_deep_sleep_try_to_start();
+        portENTER_CRITICAL(&s_lock);
+        if (!s_history_external)
+        {
+            s_previous_run = previous;
+        }
+        portEXIT_CRITICAL(&s_lock);
         gpio_deep_sleep_hold_dis();
         /* A rejected sleep may leave GPIO4 routed to the RTC and held. */
         input_restore = rtc_gpio_hold_dis(BOARD_KEY_POWER_GPIO);

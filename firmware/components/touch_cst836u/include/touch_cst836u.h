@@ -9,15 +9,32 @@ typedef struct {
     int64_t updated_us;
 } touch_snapshot_t;
 esp_err_t touch_init(void);
+/* Identify the firmware using all eight bytes from A6..AD. */
+typedef enum
+{
+    TOUCH_FW_UNKNOWN,
+    TOUCH_FW_0015_F0B5,
+    TOUCH_FW_0016_F4B1
+} touch_firmware_kind_t;
+
 typedef struct
 {
     bool identity_valid, gesture_ack, disabled, deep_ack;
     bool pause_requested, resume_pending, reset_pending;
     uint32_t deep_entries, rollback_generation;
-    uint16_t firmware, chip;
+    touch_firmware_kind_t kind;
+    uint16_t firmware, chip, checksum;
     uint8_t module, project;
+    /* E0 snapshot, not a measurement of the actual scan interval. */
+    bool rate_valid;
+    uint8_t requested_ms, loaded_ms;
+    uint32_t rate_failures;
     uint32_t entered, exits, first_points, failures;
 } touch_power_stats_t;
+touch_firmware_kind_t touch_identify_firmware(const uint8_t raw[8]);
+/* Upgrade worker only. Read A6..AD directly while touch_pause() owns the panel.
+ * A known identity is only a hint. The updater must verify the full APP and Boot. */
+esp_err_t touch_read_paused_identity(uint8_t raw[8]);
 void touch_set_idle(bool idle);
 touch_power_stats_t touch_power_stats(void);
 touch_snapshot_t touch_snapshot(void);

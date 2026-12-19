@@ -29,6 +29,7 @@
 #include "query_service.h"
 #include "touch_cst836u.h"
 #include "touch_sleep.h"
+#include "touch_upgrade.h"
 #include "device_storage.h"
 #include "usb_device.h"
 #include "ota_service.h"
@@ -50,6 +51,7 @@ typedef struct
   bool proxy;
   bool enabled;
   bool touch_sleep;
+  bool touch_upgrade;
   uint16_t seconds;
   uint32_t revision;
 } settings_request_t;
@@ -57,6 +59,7 @@ typedef struct
 {
   settings_request_t request;
   esp_err_t status;
+  touch_upgrade_result_t upgrade_result;
 } settings_result_t;
 static bool s_settings_pending, s_saved_vertical;
 static atomic_bool s_ui_live;
@@ -72,7 +75,11 @@ static void settings_worker(void *arg)
     BaseType_t received = xQueueReceive(s_settings_requests, &result.request, portMAX_DELAY);
     if (received == pdTRUE)
     {
-      if (result.request.touch_sleep)
+      if (result.request.touch_upgrade)
+      {
+        result.upgrade_result = touch_upgrade_run();
+      }
+      else if (result.request.touch_sleep)
       {
         result.status = touch_sleep_save(result.request.seconds);
       }
@@ -255,7 +262,12 @@ static void collect_storage_status(void)
 static void collect_power_history(int64_t now)
 {
     int64_t since;
-    board_power_history(&s_data.boot_battery_mv, &since);
+    battery_run_t previous;
+    board_power_history(&s_data.boot_battery_mv, &since, &previous);
+    s_data.previous_seconds = previous.seconds;
+    s_data.previous_start_mv = previous.start_mv;
+    s_data.previous_end_mv = previous.end_mv;
+    s_data.previous_tail_seconds = previous.tail_seconds;
     /* Never repaint a sleeping screen just because another minute elapsed. */
     if (!s_data.online_standby || since != s_data.battery_since_us)
     {
@@ -263,6 +275,40 @@ static void collect_power_history(int64_t now)
         s_data.uptime_minutes = (uint32_t)(now / 60000000);
         s_data.unplugged_minutes = since > 0 && now > since ? (uint32_t)((now - since) / 60000000) : 0;
     }
+}
+
+static void collect_touch_upgrade(const touch_snapshot_t *state)
+{
+  touch_power_stats_t id = touch_power_stats();
+  s_data.touch_id_valid = id.identity_valid;
+  s_data.touch_fw_version = id.firmware;
+  s_data.touch_fw_checksum = id.checksum;
+  s_data.touch_upgrade_allowed = false;
+  s_data.touch_upgrade_status[0] = 0;
+  if (s_data.touch_upgrade_busy || !state->online || state->initializing || !id.identity_valid)
+  {
+    return;
+  }
+  if (id.kind == TOUCH_FW_UNKNOWN)
+  {
+    const char message[] = "版本或校验不匹配，无法升级";
+    memcpy(s_data.touch_upgrade_status, message, sizeof(message));
+    return;
+  }
+  if (id.kind != TOUCH_FW_0015_F0B5)
+  {
+    return;
+  }
+  bool supplied = touch_upgrade_supply_available();
+  if (!supplied)
+  {
+    const char message[] = "请接入电源或充电至 3.6 V";
+    memcpy(s_data.touch_upgrade_status, message, sizeof(message));
+    return;
+  }
+  s_data.touch_upgrade_allowed = !s_data.ota_busy && !state->paused && !id.pause_requested &&
+      !id.resume_pending && !id.reset_pending && !id.deep_ack && !s_settings_pending &&
+      !s_power_pending && s_settings_requests != NULL;
 }
 
 static void collect(uint32_t home_timeout_ms)
@@ -403,6 +449,7 @@ static void collect(uint32_t home_timeout_ms)
   s_data.touch_initializing = t.initializing;
   s_data.touch_errors = t.errors;
   s_data.touch_resets = t.resets;
+  collect_touch_upgrade(&t);
   s_data.raw_x = t.raw_x;
   s_data.raw_y = t.raw_y;
   s_data.audio_ready = a.ready;
@@ -493,8 +540,50 @@ static void failed(esp_err_t err, const char *title) {
   if (err != ESP_OK)
     aqm_ui_message(title, "设备忙或暂未就绪。\n请结束当前操作后再试。");
 }
+static void start_touch_upgrade(void)
+{
+  touch_snapshot_t state = touch_snapshot();
+  collect_touch_upgrade(&state);
+  aqm_page_t page = aqm_ui_page();
+  if (page != AQM_TOUCH_FW || !s_data.touch_upgrade_allowed)
+  {
+    aqm_ui_update(&s_data);
+    return;
+  }
+  bool pending = ota_service_pending_verify();
+  if (pending)
+  {
+    aqm_ui_message("暂时无法升级", "请等待主控固件启动自检完成。");
+    return;
+  }
+  bool reserved = ota_service_power_acquire();
+  if (!reserved)
+  {
+    aqm_ui_message("设备忙", "请结束固件升级或关机操作。");
+    return;
+  }
+  settings_request_t request = {.touch_upgrade = true};
+  s_settings_pending = true;
+  s_data.touch_upgrade_busy = true;
+  s_data.touch_upgrade_allowed = false;
+  BaseType_t sent = xQueueSend(s_settings_requests, &request, 0);
+  if (sent != pdTRUE)
+  {
+    s_settings_pending = false;
+    s_data.touch_upgrade_busy = false;
+    ota_service_power_release();
+    aqm_ui_message("暂时无法升级", "设置服务忙，请稍后重试。");
+    return;
+  }
+  aqm_ui_update(&s_data);
+}
+
 static void command(aqm_command_t cmd, unsigned argument, void *context) {
   (void)context;
+  if (s_data.touch_upgrade_busy)
+  {
+    return;
+  }
   if (power_control_busy())
     return;
   if(ota_service_busy() && cmd!=AQM_OTA && cmd!=AQM_OTA_CONFIRM && cmd!=AQM_OTA_CANCEL) {
@@ -505,6 +594,11 @@ static void command(aqm_command_t cmd, unsigned argument, void *context) {
     return;
   }
   switch (cmd) {
+  case AQM_TOUCH_UPGRADE:
+  {
+    start_touch_upgrade();
+    break;
+  }
   case AQM_SD_DETECT:
   case AQM_SD_EJECT:
   {
@@ -770,7 +864,7 @@ static bool refresh_battery(void)
     return false;
   }
   bool external = board_vbus_present();
-  bool querying = query_service_busy();
+  bool querying = query_battery_sample_loaded(battery.sampled_us);
   battery_estimate_update(&estimate, battery.input_mv, battery.sampled_us, external, querying);
   bool changed = !s_data.battery_estimated || s_data.battery_mv != battery.input_mv ||
                  s_data.battery_percent != estimate.percent;
@@ -862,7 +956,7 @@ esp_err_t ui_init(void)
   BaseType_t worker = pdFAIL;
   if (s_settings_requests && s_settings_results)
   {
-    worker = xTaskCreate(settings_worker, "ui_settings", 4096, NULL, 2, NULL);
+    worker = xTaskCreate(settings_worker, "ui_settings", 6144, NULL, 2, NULL);
   }
   if (worker != pdPASS)
   {
@@ -895,6 +989,11 @@ void ui_task_ready(void)
 
 uint32_t ui_touch_sleep_update(bool standby)
 {
+  /* The update worker owns the shared reset until restoration on exit. */
+  if (s_data.touch_upgrade_busy)
+  {
+    return UINT32_MAX;
+  }
   uint32_t delay = touch_sleep_update(standby, s_data.touch_sleep_seconds);
   return delay;
 }
@@ -909,10 +1008,38 @@ bool ui_lcd_idle_requested(bool standby)
     bool shutdown = power_control_busy();
     bool updating = ota_service_busy();
     bool available = st7305_idle_available();
-    idle = available && !moving && !animating && !shutdown && !updating;
+    idle = available && !moving && !animating && !shutdown && !updating && !s_data.touch_upgrade_busy;
   }
   aqm_ui_set_idle_scan(idle);
   return idle;
+}
+
+static void finish_touch_upgrade(touch_upgrade_result_t result)
+{
+  static const char *const results[] =
+  {
+    [TOUCH_UPGRADE_OK] = "已验证 0016 / F4B1 和 Boot。\n触摸正在重新初始化。",
+    [TOUCH_UPGRADE_BUSY] = "设备未就绪，未写入触摸固件。",
+    [TOUCH_UPGRADE_SUPPLY] = "供电不足，未写入触摸固件。",
+    [TOUCH_UPGRADE_IDENTITY] = "触摸身份不匹配，未写入。",
+    [TOUCH_UPGRADE_READ] = "未能进入升级模式，未写入。\n请检查 R21 和触摸连接。",
+    [TOUCH_UPGRADE_MISMATCH] = "原版程序、Boot 或目标校验失败。\n未写入触摸固件。",
+    [TOUCH_UPGRADE_PROGRAM] = "写入中断，触摸可能无法使用。\n请保持供电，使用按键操作。",
+    [TOUCH_UPGRADE_VERIFY] = "写入后校验失败，请保持供电。\n使用按键操作，检查触摸状态。",
+    [TOUCH_UPGRADE_RESTORE] = "面板恢复失败。请保持供电，\n检查触摸和显示状态。"
+  };
+  s_data.touch_upgrade_busy = false;
+  ota_service_power_release();
+  board_note_activity();
+  s_wait_release = true;
+  BaseType_t cleared = xQueueReset(s_keys);
+  (void)cleared;
+  lv_obj_t *screen = lv_screen_active();
+  lv_obj_invalidate(screen);
+  collect(0);
+  aqm_ui_update(&s_data);
+  const char *title = result == TOUCH_UPGRADE_OK ? "触摸固件升级成功" : "触摸固件升级未完成";
+  aqm_ui_message(title, results[result]);
 }
 
 void ui_tick(unsigned events) {
@@ -930,7 +1057,7 @@ void ui_tick(unsigned events) {
     }
   }
   bool power_busy = power_control_busy();
-  touch_set_idle(idle && !power_busy);
+  touch_set_idle(idle && !power_busy && !s_data.touch_upgrade_busy);
   bool warning = power_control_low_warning();
   if (warning)
   {
@@ -970,6 +1097,11 @@ void ui_tick(unsigned events) {
   if (received == pdTRUE)
   {
     s_settings_pending = false;
+    if (result.request.touch_upgrade)
+    {
+      finish_touch_upgrade(result.upgrade_result);
+      return;
+    }
     if (result.request.touch_sleep)
     {
       if (result.status == ESP_OK)
@@ -1052,7 +1184,7 @@ void ui_tick(unsigned events) {
   static aqm_page_t previous_page;
   aqm_page_t current_page = aqm_ui_page();
   bool entered_details = current_page != previous_page &&
-                         (current_page == AQM_STORAGE || current_page == AQM_POWER);
+                         (current_page == AQM_STORAGE || current_page == AQM_POWER || current_page == AQM_TOUCH_FW);
   previous_page = current_page;
   /* A nonblocking card read can miss the final worker notification. Keep
    * checking a visible spinner until the completed report replaces it. */

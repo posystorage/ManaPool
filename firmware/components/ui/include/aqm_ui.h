@@ -21,7 +21,8 @@ typedef enum {
     AQM_WIFI_GUIDE,
     AQM_OTA_PAGE,
     AQM_DIALOG,
-    AQM_PROXY
+    AQM_PROXY,
+    AQM_TOUCH_FW
 } aqm_page_t;
 typedef enum {
     AQM_NO_COMMAND,
@@ -43,7 +44,8 @@ typedef enum {
     AQM_SD_DETECT,
     AQM_SD_EJECT,
     AQM_PROXY_TOGGLE,
-    AQM_SAVE_TOUCH_SLEEP
+    AQM_SAVE_TOUCH_SLEEP,
+    AQM_TOUCH_UPGRADE
 } aqm_command_t;
 typedef enum
 {
@@ -73,6 +75,9 @@ typedef struct {
     bool demo, usb_connected, usb_present, charging, touch_online, touch_initializing, power_busy, audio_ready;
     bool desktop_usb, desktop_lan, online_standby;
     uint16_t touch_sleep_seconds;
+    bool touch_id_valid, touch_upgrade_allowed, touch_upgrade_busy;
+    uint16_t touch_fw_version, touch_fw_checksum;
+    char touch_upgrade_status[96];
     bool boot_from_deep_sleep, boot_from_power_key, light_sleep_enabled, light_sleep_usb_blocked;
     uint32_t light_sleep_count, light_sleep_seconds;
     int battery_mv, vbus_mv, audio_mode;
@@ -80,7 +85,9 @@ typedef struct {
     bool battery_estimated;
     int boot_battery_mv;
     int64_t battery_since_us;
-    uint32_t uptime_minutes, unplugged_minutes;
+    uint32_t uptime_minutes, unplugged_minutes, previous_seconds;
+    uint32_t previous_tail_seconds;
+    uint16_t previous_start_mv, previous_end_mv;
     uint32_t audio_samples, audio_peak, audio_errors, touch_errors, touch_resets, display_frames, te_timeouts;
     uint32_t bus_touch, bus_aux, bus_max_us;
     uint16_t raw_x, raw_y;
@@ -127,6 +134,10 @@ void aqm_ui_message(const char *title, const char *message);
 void aqm_ui_low_battery(void);
 void aqm_ui_cancel_touch(void);
 aqm_page_t aqm_ui_page(void);
+#ifdef MANAPOOL_TOUCH_MENU_TEST
+/* On the UI task only. Includes the implicit initial focus before any key. */
+const char *aqm_ui_focus_id(void);
+#endif
 uint32_t aqm_ui_generation(void);
 bool aqm_ui_vertical(void);
 bool aqm_ui_home_moving(void);

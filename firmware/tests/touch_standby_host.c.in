@@ -13,7 +13,7 @@ typedef int bus_device_t;
 typedef unsigned TickType_t;
 typedef int portMUX_TYPE;
 
-enum { ESP_OK = 0, ESP_ERR_INVALID_STATE = 259, ESP_ERR_TIMEOUT = 263, ESP_ERR_INVALID_RESPONSE = 264 };
+enum { ESP_OK = 0, ESP_ERR_INVALID_ARG = 258, ESP_ERR_INVALID_STATE = 259, ESP_ERR_TIMEOUT = 263, ESP_ERR_INVALID_RESPONSE = 264 };
 enum { BOARD_TOUCH_INT_GPIO = 17, UI_EVENT_INPUT = 1, pdFALSE = 0, pdTRUE = 1 };
 
 #define CONFIG_TOUCH_RAW_X_MAX 399
@@ -45,7 +45,12 @@ typedef struct
     bool pending, idle;
     bool blank_once;
     uint8_t contacts;
-    uint16_t chip;
+    uint8_t identity[8];
+    unsigned identity_timeouts;
+    uint8_t period, loaded;
+    unsigned reads, writes, torn;
+    bool missing_signature, ignore_write, torn_on_write, lose_write_reply;
+    esp_err_t rate_result;
     bool irq_enabled;
     bool allow_ack;
     bool paused_acknowledged;
@@ -79,6 +84,45 @@ static int gpio_get_level(int gpio)
 {
     assert(gpio == BOARD_TOUCH_INT_GPIO);
     return 1;
+}
+
+static esp_err_t i2c_bus_cst_rate(bus_device_t device, bool write, uint8_t ms, uint8_t status[8])
+{
+    assert(device == s_device && !s_pause && host.irq_enabled);
+    assert(host.identity[0] == 0x16);
+    assert(host.identity[6] == 0xB1 && host.identity[7] == 0xF4);
+    ++host.reads;
+    if (write)
+    {
+        ++host.writes;
+        assert(ms == 20 || ms == TOUCH_IDLE_MS_F4B1);
+        if (!host.ignore_write)
+        {
+            host.period = ms;
+        }
+        if (host.torn_on_write)
+        {
+            host.torn = 1;
+        }
+    }
+    status[0] = host.period;
+    status[1] = host.loaded;
+    status[2] = host.missing_signature ? 0 : 0xC8;
+    status[3] = 0x19;
+    status[4] = 2;
+    status[7] = 2;
+    if (host.torn)
+    {
+        --host.torn;
+        status[7] = 4;
+    }
+    host.loaded = host.period;
+    if (write && host.lose_write_reply)
+    {
+        host.lose_write_reply = false;
+        return ESP_ERR_TIMEOUT;
+    }
+    return host.rate_result;
 }
 
 static void i2c_bus_touch_irq_from_isr(void)
@@ -122,13 +166,16 @@ static esp_err_t i2c_bus_transfer(bus_device_t device, const uint8_t *tx, size_t
         assert(rx != NULL);
         if (tx[0] == 0xA6)
         {
-            assert(rx_len == 6);
-            rx[0] = 0x34;
-            rx[1] = 0x12;
-            rx[2] = 0x56;
-            rx[3] = 0x78;
-            rx[4] = (uint8_t)host.chip;
-            rx[5] = (uint8_t)(host.chip >> 8);
+            assert(rx_len == sizeof(host.identity));
+            for (size_t i = 0; i < rx_len; ++i)
+            {
+                rx[i] = host.identity[i];
+            }
+            if (host.identity_timeouts)
+            {
+                --host.identity_timeouts;
+                return ESP_ERR_TIMEOUT;
+            }
             return host.identity_result;
         }
         assert(tx[0] == 0x02 && rx_len == 5);
@@ -154,6 +201,11 @@ static esp_err_t i2c_bus_transfer(bus_device_t device, const uint8_t *tx, size_t
         return host.sleep_result;
     }
     assert(tx[0] == 0xAD || tx[0] == 0xAC);
+    if (tx[0] == 0xAC && host.init_result == ESP_OK)
+    {
+        /* Reproduce the observed AC 33 side effect on the A6..AD window. */
+        host.identity[7] = tx[1];
+    }
     return host.init_result;
 }
 
@@ -257,6 +309,17 @@ static void log_message(const char *tag, const char *format, ...)
 
 /* INSERT_TOUCH_FUNCTIONS */
 
+static const uint8_t original[8] = {0x15, 0, 1, 1, 0x13, 0, 0xB5, 0xF0};
+static const uint8_t updated[8] = {0x16, 0, 1, 1, 0x13, 0, 0xB1, 0xF4};
+
+static void host_identity(const uint8_t raw[8])
+{
+    for (size_t i = 0; i < sizeof(host.identity); ++i)
+    {
+        host.identity[i] = raw[i];
+    }
+}
+
 static void reset_host(void)
 {
     if (host.worker)
@@ -264,7 +327,10 @@ static void reset_host(void)
         DeleteFiber(host.worker);
     }
     host = (host_t){0};
-    host.chip = 0x13;
+    const uint8_t other[8] = {0x34, 0x12, 0x56, 0x78, 0x13, 0, 0xAB, 0xCD};
+    host_identity(other);
+    host.period = 20;
+    host.loaded = 20;
     host.irq_enabled = true;
     host.allow_ack = true;
     s_device = 1;
@@ -304,15 +370,28 @@ static VOID WINAPI run_worker(void *arg)
     assert(false);
 }
 
-static void start_worker(void)
+static void start_worker(unsigned probes, bool expect_legacy_init)
 {
     s_state.online = false;
     host.worker = CreateFiber(0, run_worker, NULL);
     assert(host.worker != NULL);
     SwitchToFiber(host.worker);
-    assert(host.count == 18 && host.wait == portMAX_DELAY);
-    assert_read(16, 0xA6, 6);
-    assert_read(17, 0x02, 5);
+    for (unsigned i = 0; i < probes; ++i)
+    {
+        assert_read(i, 0xA6, 8);
+        assert(host.transfers[i].ms == i * 20);
+    }
+    size_t next = probes;
+    if (expect_legacy_init)
+    {
+        assert_write(next, 0xAD, 0);
+        assert_write(next + 14, 0xAC, 0x33);
+        next += 16;
+        assert_read(next, 0xA6, 8);
+        ++next;
+    }
+    assert_read(next, 0x02, 5);
+    assert(host.count == next + 1 && host.wait == portMAX_DELAY);
     bool more = false;
     touch_snapshot_t state = touch_read_input(true, &more);
     assert(state.online && !state.pressed && !state.cancelled && !more);
@@ -330,13 +409,14 @@ static void request_idle(bool idle)
 static void start_in_gesture(void)
 {
     reset_host();
-    start_worker();
+    start_worker(1, true);
     request_idle(true);
     assert(host.count == 1 && host.wait == portMAX_DELAY);
     assert_write(0, 0xD0, 1);
     touch_power_stats_t stats = touch_power_stats();
     assert(stats.identity_valid && stats.chip == 0x13 && stats.firmware == 0x1234);
     assert(stats.module == 0x56 && stats.project == 0x78);
+    assert(stats.kind == TOUCH_FW_UNKNOWN && stats.checksum == 0x33AB);
     assert(stats.gesture_ack && stats.entered == 1 && !stats.disabled);
     touch_set_idle(true);
     assert(!host.pending);
@@ -392,7 +472,7 @@ static void test_replayed_irq(void)
 static void test_simultaneous_idle_and_irq(void)
 {
     reset_host();
-    start_worker();
+    start_worker(1, true);
     touch_isr(NULL);
     request_idle(true);
     assert(host.count == 2 && host.wait == portMAX_DELAY);
@@ -422,11 +502,13 @@ static void test_missing_identity(esp_err_t result, uint16_t chip)
 {
     reset_host();
     host.identity_result = result;
-    host.chip = chip;
-    start_worker();
+    host.identity[4] = (uint8_t)chip;
+    host.identity[5] = (uint8_t)(chip >> 8);
+    start_worker(3, true);
     request_idle(true);
     touch_power_stats_t stats = touch_power_stats();
     assert(!stats.identity_valid && stats.disabled && host.count == 0);
+    assert(stats.kind == TOUCH_FW_UNKNOWN);
     send_irq(1);
     touch_snapshot_t state = touch_snapshot();
     assert(state.pressed && state.online);
@@ -447,7 +529,7 @@ static void assert_disabled_until_restart(void)
 static void test_enter_failure(void)
 {
     reset_host();
-    start_worker();
+    start_worker(1, true);
     host.enter_result = ESP_ERR_TIMEOUT;
     request_idle(true);
     assert(host.count == 2 && host.wait == portMAX_DELAY);
@@ -478,8 +560,9 @@ static void test_manual_recovery(void)
     touch_request_recovery();
     SwitchToFiber(host.worker);
     assert_write(1, 0xD0, 0);
-    assert_write(2, 0xAD, 0);
-    assert(host.count == 20);
+    assert_read(2, 0xA6, 8);
+    assert_write(3, 0xAD, 0);
+    assert(host.count == 21);
     assert_disabled_until_restart();
 }
 
@@ -499,9 +582,10 @@ static void test_gesture_shutdown(esp_err_t exit_result)
         result = touch_resume();
         assert(result == ESP_OK);
         SwitchToFiber(host.worker);
-        assert_write(3, 0xAD, 0);
-        assert_read(20, 0x02, 5);
-        assert(host.count == 21 && host.irq_enabled && !s_state.paused && s_state.online);
+        assert_read(3, 0xA6, 8);
+        assert_write(4, 0xAD, 0);
+        assert_read(21, 0x02, 5);
+        assert(host.count == 22 && host.irq_enabled && !s_state.paused && s_state.online);
         send_irq(1);
         assert(s_state.pressed);
     }
@@ -605,11 +689,247 @@ static void test_cold_init(void)
     assert_write(0, 0xAD, 0x00);
 }
 
+static void test_known_identities(void)
+{
+    const uint8_t *known[] = {original, updated};
+    const touch_firmware_kind_t variants[] =
+    {
+        TOUCH_FW_0015_F0B5, TOUCH_FW_0016_F4B1
+    };
+    touch_firmware_kind_t absent = touch_identify_firmware(NULL);
+    assert(absent == TOUCH_FW_UNKNOWN);
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i)
+    {
+        reset_host();
+        host_identity(known[i]);
+        start_worker(1, false);
+        touch_power_stats_t power = touch_power_stats();
+        uint16_t sum = known[i][6] | ((uint16_t)known[i][7] << 8);
+        assert(power.identity_valid && power.kind == variants[i] && power.checksum == sum);
+        assert(power.firmware == known[i][0] && power.module == 1 && power.project == 1);
+        for (size_t j = 0; j < sizeof(host.identity); ++j)
+        {
+            host.identity[j] ^= 1;
+            touch_firmware_kind_t changed = touch_identify_firmware(host.identity);
+            assert(changed == TOUCH_FW_UNKNOWN);
+            host.identity[j] ^= 1;
+        }
+        esp_err_t rc = touch_pause();
+        assert(rc == ESP_OK);
+        touch_panel_reset_begin();
+        host_identity(known[i]);
+        rc = touch_resume();
+        assert(rc == ESP_OK);
+        SwitchToFiber(host.worker);
+        assert_read(0, 0xA6, 8);
+        assert_read(1, 0x02, 5);
+        assert(host.count == 2);
+        power = touch_power_stats();
+        assert(power.identity_valid && power.kind == variants[i] && power.checksum == sum);
+        rc = touch_pause();
+        assert(rc == ESP_OK);
+        uint8_t raw[8];
+        rc = touch_read_paused_identity(raw);
+        assert(rc == ESP_OK && host.count == 3);
+        assert_read(2, 0xA6, 8);
+        for (size_t j = 0; j < sizeof(raw); ++j)
+        {
+            assert(raw[j] == known[i][j]);
+        }
+    }
+}
+
+static void test_identity_retry(void)
+{
+    for (unsigned failures = 1; failures <= 2; ++failures)
+    {
+        reset_host();
+        host_identity(updated);
+        host.identity_timeouts = failures;
+        start_worker(failures + 1, false);
+        touch_power_stats_t power = touch_power_stats();
+        assert(power.kind == TOUCH_FW_0016_F4B1 && power.checksum == 0xF4B1);
+    }
+}
+
+static void test_overwritten_checksum(void)
+{
+    reset_host();
+    host_identity(updated);
+    esp_err_t rc = panel_init();
+    assert(rc == ESP_OK && host.identity[7] == 0x33);
+    host.ms = 0;
+    host.count = 0;
+    start_worker(1, true);
+    touch_power_stats_t power = touch_power_stats();
+    assert(power.identity_valid && power.firmware == 0x16 && power.checksum == 0x33B1);
+    assert(power.kind == TOUCH_FW_UNKNOWN && !power.rate_valid && !host.reads);
+    request_idle(true);
+    assert(!host.reads && !host.writes);
+}
+
+static void test_identity_reprobe(void)
+{
+    reset_host();
+    host_identity(original);
+    start_worker(1, false);
+    uint8_t raw[8];
+    esp_err_t rc = touch_read_paused_identity(raw);
+    assert(rc == ESP_ERR_INVALID_STATE && host.count == 0);
+    rc = touch_pause();
+    assert(rc == ESP_OK);
+    rc = touch_read_paused_identity(NULL);
+    assert(rc == ESP_ERR_INVALID_ARG && !host.count);
+    rc = touch_read_paused_identity(raw);
+    assert(rc == ESP_OK);
+    assert_read(0, 0xA6, 8);
+    touch_firmware_kind_t kind = touch_identify_firmware(raw);
+    assert(kind == TOUCH_FW_0015_F0B5);
+
+    touch_panel_reset_begin();
+    touch_power_stats_t power = touch_power_stats();
+    assert(!power.identity_valid && power.kind == TOUCH_FW_UNKNOWN && !power.checksum);
+    host_identity(updated);
+    rc = touch_read_paused_identity(raw);
+    assert(rc == ESP_OK);
+    kind = touch_identify_firmware(raw);
+    assert(kind == TOUCH_FW_0016_F4B1);
+    power = touch_power_stats();
+    assert(!power.identity_valid && power.reset_pending);
+    rc = touch_resume();
+    assert(rc == ESP_OK);
+    SwitchToFiber(host.worker);
+    power = touch_power_stats();
+    assert(power.identity_valid && power.kind == TOUCH_FW_0016_F4B1 && power.checksum == 0xF4B1);
+    rc = touch_pause();
+    assert(rc == ESP_OK);
+    host.identity_result = ESP_ERR_TIMEOUT;
+    rc = touch_read_paused_identity(raw);
+    assert(rc == ESP_ERR_TIMEOUT);
+    rc = touch_resume();
+    assert(rc == ESP_OK);
+    SwitchToFiber(host.worker);
+    power = touch_power_stats();
+    assert(!power.identity_valid && power.kind == TOUCH_FW_UNKNOWN && !power.checksum && !power.firmware);
+    send_irq(1);
+    assert(s_state.online && s_state.pressed);
+}
+
+static void test_rate_selection(void)
+{
+    reset_host();
+    host_identity(updated);
+    const uint8_t idle_ms = TOUCH_IDLE_MS_F4B1;
+    host.loaded = 11;
+    start_worker(1, false);
+    touch_power_stats_t power = touch_power_stats();
+    assert(power.rate_valid && power.loaded_ms == 20 && power.requested_ms == 20);
+    assert(!host.writes && host.reads == 2);
+    unsigned before = host.ms;
+    request_idle(true);
+    power = touch_power_stats();
+    assert(power.rate_valid && power.loaded_ms == idle_ms && power.requested_ms == idle_ms);
+    assert(host.ms == before + 120 && host.writes == 1 && !power.gesture_ack);
+    assert(!host.count && host.wait == portMAX_DELAY);
+    send_irq(1);
+    assert(s_state.pressed && host.count == 1 && host.writes == 1);
+    assert_read(0, 0x02, 5);
+    request_idle(false);
+    assert(host.writes == 1);
+    send_irq(0);
+    power = touch_power_stats();
+    assert(!s_state.pressed && power.rate_valid && host.writes == 2);
+    assert(power.requested_ms == 20 && power.loaded_ms == 20);
+    request_idle(true);
+    esp_err_t rc = touch_pause();
+    assert(rc == ESP_OK);
+    rc = touch_enter_deep_sleep();
+    assert(rc == ESP_OK && s_power.deep_ack);
+    assert_write(host.count - 1, 0xA5, 3);
+    uint8_t bytes[8];
+    rc = touch_read_paused_identity(bytes);
+    assert(rc == ESP_ERR_INVALID_STATE);
+    touch_panel_reset_begin();
+    assert(!s_power.rate_valid && s_power.kind == TOUCH_FW_UNKNOWN);
+    host.period = 20;
+    host.loaded = 11;
+    rc = touch_resume();
+    assert(rc == ESP_OK);
+    SwitchToFiber(host.worker);
+    power = touch_power_stats();
+    assert(power.rate_valid && power.requested_ms == idle_ms && power.loaded_ms == idle_ms);
+    assert(host.writes == 4);
+    request_idle(false);
+    assert(host.period == 20 && host.writes == 5);
+}
+
+static void test_bad_rate(bool missing, bool timed_out)
+{
+    reset_host();
+    host_identity(updated);
+    start_worker(1, false);
+    host.missing_signature = missing;
+    host.rate_result = timed_out ? ESP_ERR_TIMEOUT : ESP_OK;
+    host.torn = !missing && !timed_out ? 4 : 0;
+    request_idle(true);
+    touch_power_stats_t power = touch_power_stats();
+    assert(!power.rate_valid && power.rate_failures == 1 && !host.writes);
+    assert(!power.gesture_ack && !host.count && !host.torn);
+    send_irq(1);
+    assert(s_state.online && s_state.pressed);
+}
+
+static void test_rate_readback(void)
+{
+    reset_host();
+    host_identity(updated);
+    start_worker(1, false);
+    host.torn_on_write = true;
+    request_idle(true);
+    touch_power_stats_t power = touch_power_stats();
+    assert(power.rate_valid && !power.rate_failures && host.writes == 1);
+    assert(power.requested_ms == TOUCH_IDLE_MS_F4B1 && !host.torn);
+    host.ignore_write = true;
+    request_idle(false);
+    power = touch_power_stats();
+    assert(!power.rate_valid && power.rate_failures == 2 && host.writes == 3);
+    assert(host.wait == portMAX_DELAY);
+    assert(!host.count && !host.torn);
+    send_irq(1);
+    assert(s_state.online && s_state.pressed);
+}
+
+static void test_lost_rate_reply(void)
+{
+    reset_host();
+    host_identity(updated);
+    start_worker(1, false);
+    host.lose_write_reply = true;
+    request_idle(true);
+    touch_power_stats_t power = touch_power_stats();
+    assert(power.rate_valid && power.rate_failures == 1);
+    assert(host.writes == 2 && host.period == 20);
+    assert(power.requested_ms == 20 && power.loaded_ms == 20);
+    assert(!host.count && host.wait == portMAX_DELAY);
+    send_irq(1);
+    assert(s_state.online && s_state.pressed);
+}
+
 /* INSERT_SLEEP_TESTS */
 int main(void)
 {
     controller = ConvertThreadToFiber(NULL);
     assert(controller != NULL);
+    test_known_identities();
+    test_identity_retry();
+    test_overwritten_checksum();
+    test_identity_reprobe();
+    test_rate_selection();
+    test_bad_rate(false, false);
+    test_bad_rate(false, true);
+    test_bad_rate(true, false);
+    test_rate_readback();
+    test_lost_rate_reply();
     test_sleep_policy();
     test_first_point(false);
     test_first_point(true);
@@ -637,7 +957,7 @@ int main(void)
     test_cold_init();
     BOOL restored = ConvertFiberToThread();
     assert(restored);
-    int written = puts("PASS: CST836U worker, D0 first reports, IRQ ordering, failure fallback, A5 shutdown and recovery");
+    int written = puts("PASS: CST836U identities, E0 idle/restore, D0 first reports, IRQ ordering, failure fallback, A5 and R21");
     assert(written >= 0);
     return 0;
 }

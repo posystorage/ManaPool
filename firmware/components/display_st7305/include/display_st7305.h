@@ -105,3 +105,6 @@ esp_err_t st7305_set_sleep(bool asleep);
 /* Sole runtime owner of GPIO41. Caller must stop all transactions to the touch controller first.
    Restores LCD registers and latest framebuffer before returning. */
 esp_err_t st7305_reset_shared_panel(void);
+/* Local touch update only. The caller pauses the touch reader, puts the LCD
+ * to sleep and finishes with st7305_reset_shared_panel() on every exit. */
+esp_err_t st7305_touch_update_pulse(bool enter_boot);

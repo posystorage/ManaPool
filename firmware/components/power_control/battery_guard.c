@@ -13,8 +13,8 @@ static portMUX_TYPE s_guard_lock = portMUX_INITIALIZER_UNLOCKED;
 
 enum
 {
-    CUTOFF_MV = 3200,
-    RECOVERY_MV = 3300,
+    CUTOFF_MV = 3100,
+    RECOVERY_MV = 3200,
     FRESH_US = 150000,
     CONFIRM_COUNT = 3
 };

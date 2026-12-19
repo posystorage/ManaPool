@@ -19,7 +19,7 @@ scheduler = "\n".join(extract(name) for name in (
     "static const char *query_prerequisite(", "static const char *query_prerequisite_error(",
     "static void wake_query_worker(", "static void query_network_changed(", "static void query_time_synced(",
     "static void query_sync_network_clock(",
-    "static void release_query(", "static void clear_query_report(", "static void store_query_report(",
+    "bool query_battery_sample_loaded(", "static void release_query(", "static void clear_query_report(", "static void store_query_report(",
     "static void apply_cache_deadline(",
     "static esp_err_t query_power_acquire(", "static void query_power_release(",
     "static cJSON *query_unstarted_report(", "static void query_power_failed(",

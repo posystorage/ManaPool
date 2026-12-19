@@ -2,13 +2,29 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Display estimate only. Replace the 10% steps with this pack's measured
- * discharge curve when available. Zephyr's default Li-polymer OCV curve
- * (Analog Devices AN 4189, table 1), rounded to mV, with ManaPool endpoints.
- * https://docs.zephyrproject.org/latest/doxygen/html/group__devicetree-battery.html
- * Loaded and charging terminal voltages differ from open-circuit voltage. */
-static const int battery_curve_mv[11] = {
-    3200, 3687, 3741, 3775, 3793, 3821, 3884, 3945, 4008, 4086, 4200
+/* Provisional loaded-voltage estimate for low-current operation.
+ * Calibrate against remaining usable capacity on the actual pack. */
+enum
+{
+    BATTERY_EMPTY_MV = 3100,
+    BATTERY_FIVE_PERCENT_MV = 3550,
+    BATTERY_FULL_MV = 4200
+};
+
+typedef struct
+{
+    uint16_t mv;
+    uint8_t percent;
+} battery_point_t;
+
+static const battery_point_t battery_curve[] =
+{
+    {BATTERY_EMPTY_MV, 0}, {3320, 1}, {3400, 2}, {3470, 3},
+    {BATTERY_FIVE_PERCENT_MV, 5}, {3600, 7}, {3640, 10}, {3670, 15},
+    {3695, 20}, {3715, 25}, {3735, 30}, {3750, 35}, {3765, 40},
+    {3780, 45}, {3800, 50}, {3825, 55}, {3850, 60}, {3885, 65},
+    {3920, 70}, {3960, 75}, {4000, 80}, {4050, 85}, {4100, 90},
+    {4150, 95}, {BATTERY_FULL_MV, 100}
 };
 
 typedef struct
@@ -17,7 +33,7 @@ typedef struct
     int filtered_mv;
     int percent;
     bool external;
-    bool querying;
+    bool held;
 } battery_estimate_t;
 
 static inline int battery_percent_from_mv(int mv, int previous)
@@ -26,22 +42,24 @@ static inline int battery_percent_from_mv(int mv, int previous)
     {
         return -1;
     }
-    if (mv <= battery_curve_mv[0])
+    if (mv <= BATTERY_EMPTY_MV)
     {
         return 0;
     }
-    if (mv >= battery_curve_mv[10])
+    if (mv >= BATTERY_FULL_MV)
     {
         return 100;
     }
     int step = 0;
-    while (mv > battery_curve_mv[step + 1])
+    while (mv > battery_curve[step + 1].mv)
     {
         step++;
     }
-    int span = battery_curve_mv[step + 1] - battery_curve_mv[step];
-    int offset = mv - battery_curve_mv[step];
-    int tenths = step * 100 + (offset * 100 + span / 2) / span;
+    battery_point_t lo = battery_curve[step];
+    battery_point_t hi = battery_curve[step + 1];
+    int span = hi.mv - lo.mv;
+    int delta_tenths = (hi.percent - lo.percent) * 10;
+    int tenths = lo.percent * 10 + ((mv - lo.mv) * delta_tenths + span / 2) / span;
     /* Keep a 0.3 percentage point margin beyond each rounding boundary. */
     int delta = tenths - previous * 10;
     if (previous > 0 && previous < 100 && delta > -8 && delta < 8)
@@ -55,29 +73,24 @@ static inline int battery_percent_from_mv(int mv, int previous)
 static inline void battery_estimate_update(battery_estimate_t *state, int mv, int64_t sampled_us,
                                            bool external, bool querying)
 {
-    /* Avoid mixing voltages from opposite sides of a supply change. React
-     * immediately in the bottom 5% and after recovering from a query load. */
-    int low_mv = (battery_curve_mv[0] + battery_curve_mv[1]) / 2;
-    bool reset = !state->filtered_mv || state->external != external ||
-                 mv <= low_mv || state->filtered_mv <= low_mv ||
-                 mv >= battery_curve_mv[10] || (state->querying && !querying && mv > state->filtered_mv);
+    /* Only hold the displayed percentage. The guard uses fresh ADC readings. */
+    bool valid = mv >= 2800 && mv <= 4500;
+    if (querying && valid && state->filtered_mv && state->external == external && mv > BATTERY_EMPTY_MV)
+    {
+        state->sampled_us = sampled_us;
+        state->held = true;
+        return;
+    }
+    bool reset = !valid || !state->filtered_mv || state->external != external ||
+                 mv <= BATTERY_FIVE_PERCENT_MV || state->filtered_mv <= BATTERY_FIVE_PERCENT_MV ||
+                 mv >= BATTERY_FULL_MV || state->held;
     int filtered = mv;
     if (!reset)
     {
         int change = mv - state->filtered_mv;
-        if (querying && !state->querying && change < 0)
-        {
-            /* Suppress one transient dip. A sustained load still converges. */
-            filtered = state->filtered_mv;
-        }
-        else
-        {
-            /* Weight 30 s standby samples more heavily than 1 s active ones.
-             * Round toward the sample so repeated equal readings converge. */
-            int divisor = sampled_us - state->sampled_us >= 10000000 ? 2 : 4;
-            int bias = change < 0 ? 1 - divisor : divisor - 1;
-            filtered = state->filtered_mv + (change + bias) / divisor;
-        }
+        int divisor = sampled_us - state->sampled_us >= 10000000 ? 2 : 4;
+        int bias = change < 0 ? 1 - divisor : divisor - 1;
+        filtered = state->filtered_mv + (change + bias) / divisor;
     }
     int previous = reset ? -1 : state->percent;
     int percent = battery_percent_from_mv(filtered, previous);
@@ -85,5 +98,5 @@ static inline void battery_estimate_update(battery_estimate_t *state, int mv, in
     state->filtered_mv = percent < 0 ? 0 : filtered;
     state->percent = percent;
     state->external = external;
-    state->querying = querying;
+    state->held = querying;
 }

@@ -13,6 +13,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
+#include "esp_rom_sys.h"
 
 static const char *TAG = "st7305";
 static uint8_t *s_fb;
@@ -833,6 +834,41 @@ fail:
     ESP_LOGE(TAG, "initialization failed: %s", esp_err_to_name(ret));
     init_cleanup();
     return ret;
+}
+
+esp_err_t st7305_touch_update_pulse(bool enter_boot)
+{
+    if (!s_initialized)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    BaseType_t locked = xSemaphoreTake(s_refresh_mutex, pdMS_TO_TICKS(1000));
+    if (locked != pdTRUE)
+    {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t result = ESP_ERR_INVALID_STATE;
+    int64_t released = 0;
+    if (s_paused && s_sleeping)
+    {
+        esp_err_t low = gpio_set_level(BOARD_PANEL_RESET_GPIO, 0);
+        esp_rom_delay_us(enter_boot ? 10000 : 20000);
+        esp_err_t high = gpio_set_level(BOARD_PANEL_RESET_GPIO, 1);
+        released = esp_timer_get_time();
+        result = low != ESP_OK ? low : high;
+    }
+    BaseType_t unlocked = xSemaphoreGive(s_refresh_mutex);
+    if (unlocked != pdTRUE || result != ESP_OK)
+    {
+        return ESP_FAIL;
+    }
+    esp_rom_delay_us(enter_boot ? 10000 : 2400);
+    int64_t now = esp_timer_get_time();
+    if (!enter_boot && now - released > 3000)
+    {
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
 }
 
 esp_err_t st7305_reset_shared_panel(void)

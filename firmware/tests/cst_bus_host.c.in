@@ -1,0 +1,626 @@
+/* Offline wire and Boot model. The app image, factory data and events are synthetic. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "i2c_bus.h"
+#include "cst_program_io.h"
+
+typedef unsigned TickType_t;
+typedef void *i2c_master_dev_handle_t;
+typedef void *SemaphoreHandle_t;
+enum { ESP_ERR_INVALID_ARG = 258 };
+#define pdMS_TO_TICKS(value) (value)
+
+/* INSERT_BUS_TYPES */
+
+static int64_t esp_timer_get_time(void);
+static void esp_rom_delay_us(uint32_t us);
+static void vTaskDelay(TickType_t ticks);
+static int submit(request_t *req, bool touch);
+
+/* INSERT_BUS_FUNCTIONS */
+
+typedef enum
+{
+    ENTER,
+    HELLO,
+    TARGET,
+    CHECK_TARGET,
+    BUFFER,
+    CHECK_BUFFER,
+    RECHECK_TARGET,
+    READY,
+    COMMIT,
+    WAIT_PAGE,
+    CLEAR_FLAG,
+    SUM_READY,
+    SUM_REQUEST,
+    SUM_WAIT,
+    SUM_READ,
+    FINISH
+} phase_t;
+
+typedef enum
+{
+    CLEAN,
+    BAD_HELLO,
+    BAD_TARGET,
+    BAD_RECHECK,
+    BAD_BUFFER,
+    STALE_55,
+    STUCK_55,
+    PAGE_BUSY,
+    PAGE_FAULT,
+    STALE_SUM,
+    SUM_BUSY,
+    BAD_SUM,
+    SKIPPED_WRITE,
+    SLOW_SUCCESS
+} fault_t;
+
+typedef struct
+{
+    const uint8_t *app;
+    uint8_t flash[0x4000];
+    uint8_t staged[512];
+    uint8_t addr[2];
+    unsigned calls;
+    unsigned fail_at;
+    unsigned now;
+    unsigned not_before;
+    unsigned page;
+    unsigned commits;
+    unsigned page_polls;
+    unsigned sum_polls;
+    unsigned last_delay;
+    phase_t phase;
+    fault_t fault;
+    bool stopped;
+} mock_t;
+
+static mock_t sim;
+static uint8_t image[0x3C00];
+
+static uint16_t calculate(const uint8_t *bytes)
+{
+    unsigned accumulator = 0x55;
+    for (unsigned i = 0; i < 0x3BFE; ++i)
+    {
+        unsigned tmp = (accumulator + bytes[i]) & 65535u;
+        accumulator = ((tmp * 2u) & 65535u) + (tmp >= 32768u ? 1u : 0u);
+    }
+    return (uint16_t)accumulator;
+}
+
+static void reset_mock(fault_t fault, unsigned fail_at)
+{
+    sim = (mock_t){0};
+    sim.app = image;
+    sim.fault = fault;
+    sim.fail_at = fail_at;
+    for (size_t i = 0; i < sizeof(sim.flash); ++i)
+    {
+        sim.flash[i] = 0xCC;
+    }
+}
+
+static void wait_ms(void *ctx, uint32_t delay)
+{
+    mock_t *m = ctx;
+    assert(delay > 0);
+    m->now += delay;
+    m->last_delay = delay;
+}
+
+static int mock_xfer(void *ctx, const uint8_t *tx, size_t ntx, uint8_t *rx, size_t nrx)
+{
+    mock_t *m = ctx;
+    assert(!m->stopped);
+    assert(m->now >= m->not_before);
+    assert(tx != NULL && ntx >= 2 && tx[0] == 0xA0);
+    assert((rx == NULL) == (nrx == 0));
+    if (nrx > 0)
+    {
+        assert(ntx == 2);
+    }
+    m->calls++;
+    if (m->calls == m->fail_at)
+    {
+        m->stopped = true;
+        return 0x105;
+    }
+    bool inject = m->page == 13;
+    unsigned offset = m->page * 512;
+    m->not_before = m->now;
+    switch (m->phase)
+    {
+        case ENTER:
+        {
+            assert(ntx == 3 && nrx == 0 && tx[1] == 1 && tx[2] == 0xAA);
+            m->not_before += 2;
+            m->phase = HELLO;
+            break;
+        }
+        case HELLO:
+        {
+            assert(tx[1] == 3 && nrx == 1);
+            rx[0] = m->fault == BAD_HELLO ? 0xC1 : 0x55;
+            m->phase = TARGET;
+            break;
+        }
+        case TARGET:
+        {
+            assert(m->page < 30 && m->commits == m->page);
+            assert(ntx == 4 && nrx == 0 && tx[1] == 0x14);
+            assert(tx[2] == 0 && tx[3] == m->page * 2);
+            m->addr[0] = tx[2];
+            m->addr[1] = tx[3];
+            m->not_before += 2;
+            m->phase = CHECK_TARGET;
+            break;
+        }
+        case CHECK_TARGET:
+        case RECHECK_TARGET:
+        {
+            assert(tx[1] == 0x14 && nrx == 2);
+            rx[0] = m->addr[0];
+            rx[1] = m->addr[1];
+            bool first = m->phase == CHECK_TARGET;
+            if (inject && ((first && m->fault == BAD_TARGET) || (!first && m->fault == BAD_RECHECK)))
+            {
+                rx[1] = 0x3C;
+                m->stopped = true;
+            }
+            m->phase = first ? BUFFER : READY;
+            break;
+        }
+        case BUFFER:
+        {
+            assert(ntx == 514 && nrx == 0 && tx[1] == 0x18);
+            for (unsigned i = 0; i < 512; ++i)
+            {
+                assert(tx[2 + i] == m->app[offset + i]);
+                m->staged[i] = tx[2 + i];
+            }
+            m->not_before += 4;
+            m->phase = CHECK_BUFFER;
+            break;
+        }
+        case CHECK_BUFFER:
+        {
+            assert(tx[1] == 0x18 && nrx == 512);
+            for (unsigned i = 0; i < 512; ++i)
+            {
+                rx[i] = m->staged[i];
+            }
+            if (inject && m->fault == BAD_BUFFER)
+            {
+                rx[511] ^= 1;
+                m->stopped = true;
+            }
+            m->phase = RECHECK_TARGET;
+            break;
+        }
+        case READY:
+        {
+            assert(tx[1] == 5 && nrx == 1);
+            rx[0] = 0;
+            if (inject && m->fault == STALE_55)
+            {
+                rx[0] = 0x55;
+                m->stopped = true;
+            }
+            m->phase = COMMIT;
+            break;
+        }
+        case COMMIT:
+        {
+            assert(ntx == 3 && nrx == 0 && tx[1] == 4 && tx[2] == 0xEE);
+            assert(offset <= 0x3A00 && m->commits == m->page);
+            if (!(inject && m->fault == SKIPPED_WRITE))
+            {
+                for (unsigned i = 0; i < 512; ++i)
+                {
+                    m->flash[offset + i] = m->staged[i];
+                }
+            }
+            m->commits++;
+            m->page_polls = 0;
+            m->not_before += 100;
+            m->phase = WAIT_PAGE;
+            break;
+        }
+        case WAIT_PAGE:
+        {
+            assert(tx[1] == 5 && nrx == 1);
+            m->page_polls++;
+            assert(m->page_polls <= 50);
+            if (inject && m->fault == PAGE_FAULT)
+            {
+                rx[0] = 0xFF;
+                m->stopped = true;
+            }
+            else if ((inject && m->fault == PAGE_BUSY) ||
+                     (m->fault == SLOW_SUCCESS && m->page_polls < 50))
+            {
+                rx[0] = 0;
+                m->not_before += 10;
+            }
+            else
+            {
+                rx[0] = 0x55;
+                m->phase = CLEAR_FLAG;
+            }
+            break;
+        }
+        case CLEAR_FLAG:
+        {
+            assert(tx[1] == 5 && nrx == 1);
+            rx[0] = 0;
+            if (inject && m->fault == STUCK_55)
+            {
+                rx[0] = 0x55;
+                m->stopped = true;
+                break;
+            }
+            m->page++;
+            m->phase = m->page == 30 ? SUM_READY : TARGET;
+            break;
+        }
+        case SUM_READY:
+        {
+            assert(tx[1] == 0 && nrx == 1);
+            rx[0] = m->fault == STALE_SUM ? 1 : 0;
+            m->phase = SUM_REQUEST;
+            break;
+        }
+        case SUM_REQUEST:
+        {
+            assert(ntx == 3 && nrx == 0 && tx[1] == 3 && tx[2] == 0);
+            m->not_before += 500;
+            m->phase = SUM_WAIT;
+            break;
+        }
+        case SUM_WAIT:
+        {
+            assert(tx[1] == 0 && nrx == 1);
+            m->sum_polls++;
+            assert(m->sum_polls <= 50);
+            if (m->fault == SUM_BUSY || (m->fault == SLOW_SUCCESS && m->sum_polls < 50))
+            {
+                rx[0] = 0;
+                m->not_before += 10;
+            }
+            else
+            {
+                uint16_t value = calculate(m->flash);
+                uint16_t tail = (uint16_t)(m->flash[0x3BFE] | (m->flash[0x3BFF] << 8));
+                rx[0] = value == tail ? 1 : 2;
+                m->phase = SUM_READ;
+            }
+            break;
+        }
+        case SUM_READ:
+        {
+            assert(tx[1] == 8 && nrx == 2);
+            uint16_t value = calculate(m->flash);
+            rx[0] = (uint8_t)value;
+            rx[1] = (uint8_t)(value >> 8);
+            if (m->fault == BAD_SUM)
+            {
+                rx[1] ^= 1;
+            }
+            m->phase = FINISH;
+            break;
+        }
+        default:
+        {
+            assert(m->phase != FINISH);
+            return 0x106;
+        }
+    }
+    return 0;
+}
+
+static struct bus_device app = {.address = 0x15};
+static struct bus_device factory = {.address = 0x66};
+static struct bus_device loader = {.address = 0x6A};
+static uint8_t code[CST_CODE_BYTES];
+static unsigned calls, fail_at;
+static uint8_t setting;
+static bool write_request;
+static uint32_t entry_wait;
+
+static int64_t esp_timer_get_time(void)
+{
+    return 123456;
+}
+
+static void esp_rom_delay_us(uint32_t us)
+{
+    if (us == 200)
+    {
+        entry_wait += us;
+        return;
+    }
+    assert(us == 2000 || us == 4000);
+    wait_ms(&sim, us / 1000);
+}
+
+static void vTaskDelay(TickType_t ticks)
+{
+    assert(ticks == 11 || ticks == 301 || ticks == 501 || ticks == 1001);
+    wait_ms(&sim, ticks);
+}
+
+static int submit(request_t *req, bool touch)
+{
+    assert(touch);
+    if (req->device == &loader)
+    {
+        assert(req->deadline == 273456);
+        int rc = mock_xfer(&sim, req->tx, req->tx_len, req->rx, req->rx_len);
+        return rc;
+    }
+    if (req->device == &factory)
+    {
+        assert(calls < 65);
+        if (calls == 0)
+        {
+            const uint8_t expected[] = {0, 0xCA, 0xA5, 3};
+            assert(req->tx_len == 4 && req->tx && !req->rx && !req->rx_len);
+            assert(req->deadline == 153456 && !entry_wait);
+            int diff = memcmp(req->tx, expected, sizeof(expected));
+            assert(diff == 0);
+        }
+        else
+        {
+            assert(entry_wait == 200);
+            unsigned page = (calls - 1) / 2;
+            if (calls % 2)
+            {
+                assert(req->tx && req->tx_len == 4 && !req->rx_len && !req->rx);
+                assert(req->deadline == 153456);
+                assert(!req->tx[0] && req->tx[1] == page * 2 && !req->tx[2] && req->tx[3] == 2);
+            }
+            else
+            {
+                assert(!req->tx && !req->tx_len && req->rx && req->rx_len == 512);
+                assert(req->deadline == 273456);
+                for (unsigned i = 0; i < 512; ++i)
+                {
+                    req->rx[i] = (uint8_t)(page + i);
+                }
+            }
+        }
+    }
+    else
+    {
+        assert(req->device == &app && req->tx_len == 1 && req->tx);
+        unsigned step = write_request ? calls : 3;
+        uint8_t high = (uint8_t)(0x80 + setting / 16);
+        uint8_t low = (uint8_t)(0x90 + setting % 16);
+        const uint8_t expected[] = {0xE8, high, low, 0xE0};
+        assert(step < 4 && req->tx[0] == expected[step]);
+        assert(req->deadline == 153456);
+        assert((req->rx != NULL) == (step == 3));
+        assert(req->rx_len == (step == 3 ? 8u : 0u));
+        if (req->rx)
+        {
+            req->rx[0] = setting;
+        }
+    }
+    ++calls;
+    return calls == fail_at ? ESP_ERR_TIMEOUT : ESP_OK;
+}
+
+static void wire_tests(void)
+{
+    uint8_t data[8] = {0};
+    const uint8_t packet[] = {0xA0, 4, 0xEE};
+    int rc = i2c_bus_transfer(&loader, packet, 3, NULL, 0, 30);
+    assert(rc == ESP_ERR_INVALID_ARG);
+    rc = i2c_bus_transfer(&factory, packet, 3, NULL, 0, 30);
+    assert(rc == ESP_ERR_INVALID_ARG);
+    rc = i2c_bus_transfer(&app, packet, 3, code, 512, 30);
+    assert(rc == ESP_ERR_INVALID_ARG);
+    rc = i2c_bus_cst_read_code(&loader, code, sizeof(code));
+    assert(rc == ESP_ERR_INVALID_ARG);
+    rc = i2c_bus_cst_read_code(&factory, code, sizeof(code) - 1);
+    assert(rc == ESP_ERR_INVALID_ARG);
+    rc = i2c_bus_cst_read_code(&factory, NULL, sizeof(code));
+    assert(rc == ESP_ERR_INVALID_ARG);
+    rc = i2c_bus_cst_rate(&factory, true, 20, data);
+    assert(rc == ESP_ERR_INVALID_ARG);
+    rc = i2c_bus_cst_rate(&app, false, 0, NULL);
+    assert(rc == ESP_ERR_INVALID_ARG && !calls);
+    for (fail_at = 0; fail_at <= 65; ++fail_at)
+    {
+        calls = 0;
+        entry_wait = 0;
+        for (unsigned i = 0; i < CST_CODE_BYTES; ++i)
+        {
+            code[i] = 0xEE;
+        }
+        rc = i2c_bus_cst_read_code(&factory, code, sizeof(code));
+        assert(rc == (fail_at ? ESP_ERR_TIMEOUT : ESP_OK));
+        assert(calls == (fail_at ? fail_at : 65));
+        unsigned copied = fail_at ? (fail_at > 1 ? (fail_at - 2) / 2 : 0) : 32;
+        for (unsigned i = 0; i < CST_CODE_BYTES; ++i)
+        {
+            uint8_t want = i < copied * 512 ? (uint8_t)(i / 512 + i) : 0xEE;
+            assert(code[i] == want);
+        }
+    }
+
+    for (unsigned value = 0; value < 256; ++value)
+    {
+        setting = (uint8_t)value;
+        for (unsigned w = 0; w < 2; ++w)
+        {
+            write_request = w != 0;
+            unsigned count = write_request ? 4 : 1;
+            for (fail_at = 0; fail_at <= count; ++fail_at)
+            {
+                calls = 0;
+                data[0] = (uint8_t)~setting;
+                rc = i2c_bus_cst_rate(&app, write_request, setting, data);
+                int wanted = fail_at ? ESP_ERR_TIMEOUT : ESP_OK;
+                assert(rc == wanted);
+                assert(calls == (fail_at ? fail_at : count));
+                assert(rc != ESP_OK || data[0] == setting);
+            }
+        }
+    }
+}
+
+static unsigned exercise(fault_t fault, unsigned transfer, int expected_rc,
+                         unsigned expected_stage, unsigned completed)
+{
+    reset_mock(fault, transfer);
+    cst_program_result_t result;
+    int rc = i2c_bus_cst_program(&loader, image, sizeof(image), &result);
+    assert(rc == expected_rc);
+    assert(result.page < 30);
+    assert(result.pages_done == sim.page);
+    if (transfer != 0)
+    {
+        assert(sim.calls == transfer && sim.stopped && result.bus_rc == 0x105);
+        assert(result.commit_sent == (sim.commits != 0 || sim.phase == COMMIT));
+        if (sim.phase == COMMIT || sim.phase == WAIT_PAGE || sim.phase == CLEAR_FLAG)
+        {
+            assert(sim.last_delay >= 1000);
+        }
+    }
+    else
+    {
+        assert(result.stage == expected_stage && result.pages_done == completed);
+        assert(result.bus_rc == 0 && result.commit_sent == (sim.commits != 0));
+    }
+    for (size_t i = 0x3C00; i < sizeof(sim.flash); ++i)
+    {
+        assert(sim.flash[i] == 0xCC);
+    }
+    if (fault == PAGE_BUSY || fault == SLOW_SUCCESS)
+    {
+        assert(sim.page_polls == 50);
+    }
+    if (fault == SUM_BUSY || fault == SLOW_SUCCESS)
+    {
+        assert(sim.sum_polls == 50);
+    }
+    if (rc == CST_PROGRAM_OK)
+    {
+        assert(sim.phase == FINISH && result.checksum == CST_PROGRAM_CHECKSUM);
+        assert(sim.commits == 30 && result.pages_done == 30);
+        int diff = memcmp(sim.flash, image, sizeof(image));
+        assert(diff == 0);
+    }
+    return sim.calls;
+}
+
+static void gate_tests(void)
+{
+    reset_mock(CLEAN, 0);
+    cst_program_result_t result;
+    int rc = i2c_bus_cst_program(&factory, image, sizeof(image), &result);
+    assert(rc == CST_PROGRAM_ERR_INPUT && !result.commit_sent);
+    rc = i2c_bus_cst_program(&loader, image, sizeof(image) - 1, &result);
+    assert(rc == CST_PROGRAM_ERR_INPUT);
+    rc = i2c_bus_cst_program(&loader, image, sizeof(image) + 1, &result);
+    assert(rc == CST_PROGRAM_ERR_INPUT);
+    rc = i2c_bus_cst_program(NULL, image, sizeof(image), &result);
+    assert(rc == CST_PROGRAM_ERR_INPUT);
+    rc = i2c_bus_cst_program(&loader, NULL, sizeof(image), &result);
+    assert(rc == CST_PROGRAM_ERR_INPUT);
+    rc = i2c_bus_cst_program(&loader, image, sizeof(image), NULL);
+    assert(rc == CST_PROGRAM_ERR_INPUT);
+    rc = cst_program_validate(image, sizeof(image), 0xF0B5);
+    assert(rc == CST_PROGRAM_ERR_INPUT);
+    const size_t corrupt[] = {0, 1, 2, 0x3BF8, 0x3BF9, 0x3BFA, 0x3BFB, 0x3BFC, 0x3BFD, 0x3BFE, 0x3BFF, 456};
+    for (size_t i = 0; i < sizeof(corrupt) / sizeof(corrupt[0]); ++i)
+    {
+        image[corrupt[i]] ^= 1;
+        rc = i2c_bus_cst_program(&loader, image, sizeof(image), &result);
+        assert(rc == CST_PROGRAM_ERR_INPUT || rc == CST_PROGRAM_ERR_CHECKSUM);
+        assert(result.stage == CST_PROGRAM_VALIDATE && !result.commit_sent);
+        image[corrupt[i]] ^= 1;
+    }
+    assert(sim.calls == 0 && sim.now == 0);
+}
+
+static void protocol_tests(void)
+{
+    gate_tests();
+    unsigned transfers = exercise(CLEAN, 0, CST_PROGRAM_OK, CST_PROGRAM_DONE, 30);
+    assert(transfers == 276);
+    for (unsigned i = 1; i <= transfers; ++i)
+    {
+        unsigned seen = exercise(CLEAN, i, CST_PROGRAM_ERR_BUS, 0, 0);
+        assert(seen == i);
+    }
+    unsigned slow = exercise(SLOW_SUCCESS, 0, CST_PROGRAM_OK, CST_PROGRAM_DONE, 30);
+    assert(slow == transfers + 31 * 49);
+    const struct
+    {
+        fault_t fault;
+        int rc;
+        unsigned stage;
+        unsigned complete;
+    } failures[] =
+    {
+        {BAD_HELLO, CST_PROGRAM_ERR_STATUS, CST_PROGRAM_HANDSHAKE, 0},
+        {BAD_TARGET, CST_PROGRAM_ERR_ECHO, CST_PROGRAM_TARGET_CHECK, 13},
+        {BAD_RECHECK, CST_PROGRAM_ERR_ECHO, CST_PROGRAM_TARGET_RECHECK, 13},
+        {BAD_BUFFER, CST_PROGRAM_ERR_ECHO, CST_PROGRAM_DATA_CHECK, 13},
+        {STALE_55, CST_PROGRAM_ERR_STATUS, CST_PROGRAM_READY, 13},
+        {STUCK_55, CST_PROGRAM_ERR_STATUS, CST_PROGRAM_CLEAR_CHECK, 13},
+        {PAGE_BUSY, CST_PROGRAM_ERR_TIMEOUT, CST_PROGRAM_WAIT_PAGE, 13},
+        {PAGE_FAULT, CST_PROGRAM_ERR_STATUS, CST_PROGRAM_WAIT_PAGE, 13},
+        {STALE_SUM, CST_PROGRAM_ERR_STATUS, CST_PROGRAM_SUM_READY, 30},
+        {SUM_BUSY, CST_PROGRAM_ERR_TIMEOUT, CST_PROGRAM_SUM_WAIT, 30},
+        {BAD_SUM, CST_PROGRAM_ERR_CHECKSUM, CST_PROGRAM_SUM_READ, 30},
+        {SKIPPED_WRITE, CST_PROGRAM_ERR_CHECKSUM, CST_PROGRAM_SUM_WAIT, 30}
+    };
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i)
+    {
+        unsigned seen = exercise(failures[i].fault, 0, failures[i].rc,
+                                 failures[i].stage, failures[i].complete);
+        assert(seen > 0);
+    }
+}
+
+static void prepare_fixture(void)
+{
+    for (unsigned i = 0; i < sizeof(image); ++i)
+    {
+        image[i] = (uint8_t)(i * 47 + (i >> 9));
+    }
+    image[0] = 2;
+    image[1] = 4;
+    image[2] = 0xD0;
+    image[0x3BF8] = 0x13;
+    image[0x3BF9] = 0;
+    image[0x3BFA] = 1;
+    image[0x3BFB] = 1;
+    image[0x3BFC] = 0x16;
+    image[0x3BFD] = 0;
+    /* Keep this deterministic synthetic fixture distinct from the target binary. */
+    image[3] = 231;
+    image[11] = 131;
+    uint16_t checksum = calculate(image);
+    assert(checksum == CST_PROGRAM_CHECKSUM);
+    image[0x3BFE] = (uint8_t)checksum;
+    image[0x3BFF] = (uint8_t)(checksum >> 8);
+}
+
+int main(void)
+{
+    prepare_fixture();
+    wire_tests();
+    protocol_tests();
+    int rc = puts("PASS: CST836U F4B1 256 rates, 65 CODE and 276 Boot transfer faults, "
+                  "12 protocol faults, fixed APP target, Boot unchanged");
+    assert(rc >= 0);
+    return 0;
+}

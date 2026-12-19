@@ -1,7 +1,9 @@
 #include "i2c_bus.h"
 #include "i2c_bus_policy.h"
+#include "cst_program_io.h"
 #include "board_pins.h"
 #include "driver/i2c_master.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -190,10 +192,141 @@ static esp_err_t submit(request_t *r,bool touch)
 }
 esp_err_t i2c_bus_transfer(bus_device_t dev,const uint8_t *tx,size_t nt,uint8_t *rx,size_t nr,uint32_t ms)
 {
-    if(!dev || (!nt&&!nr) || nt>MAX_BYTES || nr>MAX_BYTES || (nt&&!tx) || (nr&&!rx) || !ms || ms>1000)
+    /* Neither maintenance address accepts raw commands through the ordinary bus API. */
+    if (!dev || dev->address == 0x66 || dev->address == 0x6A ||
+        (!nt && !nr) || nt > MAX_BYTES || nr > MAX_BYTES ||
+        (nt && !tx) || (nr && !rx) || !ms || ms > 1000)
+    {
         return ESP_ERR_INVALID_ARG;
-    request_t r={.device=dev,.tx=tx,.rx=rx,.tx_len=nt,.rx_len=nr,.deadline=esp_timer_get_time()+(int64_t)ms*1000};
-    return submit(&r,dev->address==0x15);
+    }
+    int64_t now = esp_timer_get_time();
+    request_t r =
+    {
+        .device = dev, .tx = tx, .rx = rx, .tx_len = nt, .rx_len = nr,
+        .deadline = now + (int64_t)ms * 1000
+    };
+    esp_err_t rc = submit(&r, dev->address == 0x15);
+    return rc;
+}
+
+esp_err_t i2c_bus_cst_rate(bus_device_t app, bool write, uint8_t ms, uint8_t status[8])
+{
+    if (!app || app->address != 0x15 || !status)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* F4B1 encodes each nibble as a separate register index. */
+    const uint8_t frame[] =
+    {
+        0xE8, (uint8_t)(0x80U | (ms >> 4)), (uint8_t)(0x90U | (ms & 15U)), 0xE0
+    };
+    for (unsigned i = write ? 0 : 3; i < 4; ++i)
+    {
+        uint8_t *rx = i == 3 ? status : NULL;
+        size_t length = i == 3 ? 8 : 0;
+        esp_err_t rc = i2c_bus_transfer(app, &frame[i], 1, rx, length, 30);
+        if (rc != ESP_OK)
+        {
+            return rc;
+        }
+    }
+    return ESP_OK;
+}
+
+/* Only used by the serialized updater while the regular reader is parked.
+ * Reuse the touch queue. AUX traffic can stall on an unserviced touch IRQ
+ * and its 5 ms cap cannot carry 512 bytes at 100 kHz. */
+static esp_err_t cst_maintenance(bus_device_t dev, const uint8_t *tx, size_t nt,
+                                 uint8_t *rx, size_t nr, unsigned timeout_us)
+{
+    int64_t now = esp_timer_get_time();
+    request_t req =
+    {
+        .device = dev, .tx = tx, .rx = rx, .tx_len = nt, .rx_len = nr,
+        .deadline = now + timeout_us
+    };
+    esp_err_t rc = submit(&req, true);
+    return rc;
+}
+
+esp_err_t i2c_bus_cst_read_code(bus_device_t factory, uint8_t *code, size_t length)
+{
+    if (!factory || factory->address != 0x66 || !code || length != CST_CODE_BYTES)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const uint8_t enter[] = {0, 0xCA, 0xA5, 3};
+    esp_err_t rc = cst_maintenance(factory, enter, sizeof(enter), NULL, 0, 30000);
+    if (rc != ESP_OK)
+    {
+        return rc;
+    }
+    esp_rom_delay_us(200);
+    /* Selector 02 reads CODE. The address write and receive each need STOP.
+     * Keep the on-wire buffer on the stack even if code is in PSRAM. */
+    uint8_t block[CST_PROGRAM_PAGE_BYTES];
+    for (size_t offset = 0; offset < length; offset += sizeof(block))
+    {
+        const uint8_t select[] = {0, (uint8_t)(offset >> 8), (uint8_t)offset, 2};
+        rc = cst_maintenance(factory, select, sizeof(select), NULL, 0, 30000);
+        if (rc != ESP_OK)
+        {
+            return rc;
+        }
+        rc = cst_maintenance(factory, NULL, 0, block, sizeof(block), 150000);
+        if (rc != ESP_OK)
+        {
+            return rc;
+        }
+        for (size_t i = 0; i < sizeof(block); ++i)
+        {
+            code[offset + i] = block[i];
+        }
+    }
+    return ESP_OK;
+}
+
+static int cst_boot_transfer(void *ctx, const uint8_t *tx, size_t nt, uint8_t *rx, size_t nr)
+{
+    bus_device_t loader = ctx;
+    if (!loader || loader->address != 0x6A || !tx || nt < 2 || nt > 2 + CST_PROGRAM_PAGE_BYTES ||
+        tx[0] != 0xA0 || nr > CST_PROGRAM_PAGE_BYTES || (nr && (!rx || nt != 2)))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t rc = cst_maintenance(loader, tx, nt, rx, nr, 150000);
+    return rc;
+}
+
+static void cst_boot_delay(void *ctx, uint32_t ms)
+{
+    (void)ctx;
+    if (ms < 10)
+    {
+        esp_rom_delay_us(ms * 1000U);
+    }
+    else
+    {
+        TickType_t ticks = pdMS_TO_TICKS(ms);
+        vTaskDelay(ticks + 1);
+    }
+}
+
+int i2c_bus_cst_program(bus_device_t loader, const uint8_t *image, size_t length,
+                        cst_program_result_t *out)
+{
+    if (!out)
+    {
+        return CST_PROGRAM_ERR_INPUT;
+    }
+    if (!loader || loader->address != 0x6A)
+    {
+        *out = (cst_program_result_t){0};
+        return CST_PROGRAM_ERR_INPUT;
+    }
+    const cst_program_io_t io = {.ctx = loader, .xfer = cst_boot_transfer, .delay_ms = cst_boot_delay};
+    int rc = cst_program_app(&io, image, length, out);
+    return rc;
 }
 esp_err_t i2c_bus_pause(void)
 {

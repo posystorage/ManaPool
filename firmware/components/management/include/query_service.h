@@ -37,6 +37,7 @@ void query_credential_transition_end(unsigned account);
 void query_auth_changed(unsigned account,uint32_t revision);
 void query_auth_replaced(unsigned account, uint32_t revision);
 bool query_service_busy(void);
+bool query_battery_sample_loaded(int64_t sampled_us);
 esp_err_t query_quiesce(void);
 void query_resume(void);
 bool query_forget(unsigned account);

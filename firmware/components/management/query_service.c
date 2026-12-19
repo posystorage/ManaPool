@@ -89,6 +89,7 @@ static _Atomic uint32_t s_cache_generation[AQM_ACCOUNT_MAX];
 static SemaphoreHandle_t s_mutex;
 static SemaphoreHandle_t s_wake;
 static bool s_paused, s_busy, s_low_battery;
+static uint64_t s_query_finished_ms;
 static portMUX_TYPE s_stats_lock = portMUX_INITIALIZER_UNLOCKED;
 static query_power_stats_t s_power_stats;
 static uint32_t s_jobs;
@@ -1467,6 +1468,8 @@ static void release_query(unsigned id)
 {
   xSemaphoreTake(s_mutex, portMAX_DELAY);
   s_slots[id].running = false;
+  uint64_t finished_ms = clock_ms(NULL);
+  s_query_finished_ms = finished_ms;
   s_busy = false;
   xSemaphoreGive(s_mutex);
   ui_events_post(UI_EVENT_DATA);
@@ -3100,6 +3103,24 @@ query_power_stats_t query_power_stats(void)
   query_power_stats_t result = s_power_stats;
   portEXIT_CRITICAL(&s_stats_lock);
   return result;
+}
+
+bool query_battery_sample_loaded(int64_t sampled_us)
+{
+    if (!s_mutex)
+    {
+        return false;
+    }
+    BaseType_t locked = xSemaphoreTake(s_mutex, 0);
+    if (locked != pdTRUE)
+    {
+        return true;
+    }
+    uint64_t finished = s_query_finished_ms;
+    bool busy = s_busy;
+    BaseType_t released = xSemaphoreGive(s_mutex);
+    (void)released;
+    return busy || (finished != 0 && (uint64_t)sampled_us < (finished + 3000) * 1000);
 }
 
 bool query_service_busy(void)

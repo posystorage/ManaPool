@@ -54,6 +54,7 @@ static void priority_exit(int *lock)
 static uint32_t s_jobs;
 static uint32_t s_network_generation;
 static bool s_paused, s_busy, network_ready, s_low_battery;
+static uint64_t s_query_finished_ms;
 static unsigned notifications, ui_events;
 static uint64_t monotonic_ms;
 static time_t wall_time;
@@ -451,6 +452,16 @@ static void home_priority_cases(void)
 
 int main(void)
 {
+    s_busy = true;
+    bool loaded = query_battery_sample_loaded(1000000);
+    assert(loaded);
+    s_busy = false;
+    s_query_finished_ms = 1000;
+    loaded = query_battery_sample_loaded(3999999);
+    assert(loaded);
+    loaded = query_battery_sample_loaded(4000000);
+    assert(!loaded);
+    s_query_finished_ms = 0;
     s_slots[0].enabled = true;
     step();
     assert(selected == -1 && waiting_ticks == portMAX_DELAY);

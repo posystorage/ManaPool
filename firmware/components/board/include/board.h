@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 #include "board_pins.h"
+#include "battery_run.h"
 typedef enum { BOARD_BUTTON_POWER, BOARD_BUTTON_LEFT, BOARD_BUTTON_RIGHT } board_button_t;
 typedef struct {
     int raw, pin_mv, input_mv;
@@ -30,7 +31,7 @@ bool board_battery_rail_enabled(void);
 board_voltage_t board_battery_voltage(void);
 /* Show boot voltage only until the first confirmed unplug of this boot.
  * Battery start is -1 on external power, 0 at boot or the latest unplug time. */
-void board_power_history(int *boot_mv, int64_t *battery_since_us);
+void board_power_history(int *boot_mv, int64_t *battery_since_us, battery_run_t *previous);
 /* Notifies from the board's task after publishing a successful measurement. */
 void board_set_battery_callback(void (*callback)(void));
 /* Returns the earliest timestamp that satisfies this new sampling request. */

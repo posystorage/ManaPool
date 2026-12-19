@@ -1947,6 +1947,45 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
             cJSON *chip = cJSON_AddStringToObject(power, "touch_identity", identity);
             (void)chip;
         }
+        /* Keep touch_identity stable for older desktop clients. These fields
+         * are snapshots from the touch worker; status never polls the bus. */
+        char checksum[5];
+        int count = snprintf(checksum, sizeof(checksum), "%04X", (unsigned)touch.checksum);
+        const char *kind = "unknown";
+        switch (touch.kind)
+        {
+            case TOUCH_FW_0015_F0B5:
+                kind = "0015/F0B5";
+                break;
+            case TOUCH_FW_0016_F4B1:
+                kind = "0016/F4B1";
+                break;
+            default:
+                break;
+        }
+        cJSON *sum = cJSON_AddStringToObject(power, "touch_checksum", checksum);
+        cJSON *revision = cJSON_AddStringToObject(power, "touch_kind", kind);
+        cJSON *rate = cJSON_AddBoolToObject(power, "touch_rate_valid", touch.rate_valid);
+        cJSON *failures = cJSON_AddNumberToObject(power, "touch_rate_errors", touch.rate_failures);
+        if (count != 4 || !sum || !revision || !rate || !failures)
+        {
+            cJSON_Delete(result);
+            result = NULL;
+            error = "OUT_OF_MEMORY";
+            goto done;
+        }
+        if (touch.rate_valid)
+        {
+            cJSON *requested = cJSON_AddNumberToObject(power, "touch_requested_ms", touch.requested_ms);
+            cJSON *loaded = cJSON_AddNumberToObject(power, "touch_loaded_ms", touch.loaded_ms);
+            if (!requested || !loaded)
+            {
+                cJSON_Delete(result);
+                result = NULL;
+                error = "OUT_OF_MEMORY";
+                goto done;
+            }
+        }
     }
 #if CONFIG_PM_ENABLE
     esp_pm_config_t cpu = {0};

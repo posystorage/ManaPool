@@ -10,6 +10,11 @@
 #include "freertos/semphr.h"
 #include "ui_events.h"
 #define CST836U_I2C_HZ 200000
+/* Zero leaves the F4B1 firmware in control of the interval. */
+#ifndef TOUCH_IDLE_MS_F4B1
+#define TOUCH_IDLE_MS_F4B1 63
+#endif
+enum { TOUCH_DEFAULT_MS = 20 };
 enum { TOUCH_INPUT_CAPACITY = 12 };
 static const char *TAG="cst836u";
 static portMUX_TYPE s_lock=portMUX_INITIALIZER_UNLOCKED;
@@ -199,30 +204,211 @@ void touch_set_idle(bool idle)
     }
 }
 
-static void read_identity(void)
+touch_firmware_kind_t touch_identify_firmware(const uint8_t raw[8])
 {
-    uint8_t reg = 0xA6;
-    uint8_t bytes[6];
-    esp_err_t result = i2c_bus_transfer(s_device, &reg, 1, bytes, sizeof(bytes), 20);
-    portENTER_CRITICAL(&s_lock);
-    s_power.identity_valid = result == ESP_OK;
-    if (result != ESP_OK)
+    if (!raw || raw[1] != 0 || raw[2] != 1 || raw[3] != 1 || raw[4] != 0x13 || raw[5] != 0)
     {
-        s_power.disabled = true;
+        return TOUCH_FW_UNKNOWN;
     }
+    if (raw[0] == 0x15 && raw[6] == 0xB5 && raw[7] == 0xF0)
+    {
+        return TOUCH_FW_0015_F0B5;
+    }
+    if (raw[0] == 0x16 && raw[6] == 0xB1 && raw[7] == 0xF4)
+    {
+        return TOUCH_FW_0016_F4B1;
+    }
+    return TOUCH_FW_UNKNOWN;
+}
+
+static esp_err_t read_identity_registers(uint8_t raw[8])
+{
+    const uint8_t reg = 0xA6;
+    esp_err_t result = i2c_bus_transfer(s_device, &reg, 1, raw, 8, 20);
+    return result;
+}
+
+esp_err_t touch_read_paused_identity(uint8_t raw[8])
+{
+    if (!raw)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    portENTER_CRITICAL(&s_lock);
+    bool paused = s_pause && s_state.paused && !s_power.deep_ack;
+    portEXIT_CRITICAL(&s_lock);
+    if (!paused || !s_started || !s_device)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t result = read_identity_registers(raw);
+    return result;
+}
+
+static void clear_identity_locked(void)
+{
+    s_power.identity_valid = false;
+    s_power.kind = TOUCH_FW_UNKNOWN;
+    s_power.firmware = 0;
+    s_power.module = 0;
+    s_power.project = 0;
+    s_power.chip = 0;
+    s_power.checksum = 0;
+    s_power.rate_valid = false;
+    s_power.requested_ms = 0;
+    s_power.loaded_ms = 0;
+}
+
+static void cache_identity(const uint8_t bytes[8], esp_err_t result)
+{
+    touch_firmware_kind_t kind = touch_identify_firmware(bytes);
+    portENTER_CRITICAL(&s_lock);
+    clear_identity_locked();
     if (result == ESP_OK)
     {
         s_power.firmware = bytes[0] | ((uint16_t)bytes[1] << 8);
         s_power.module = bytes[2];
         s_power.project = bytes[3];
         s_power.chip = bytes[4] | ((uint16_t)bytes[5] << 8);
-        if (s_power.chip == 0 || s_power.chip == UINT16_MAX)
+        s_power.checksum = bytes[6] | ((uint16_t)bytes[7] << 8);
+        s_power.identity_valid = s_power.chip != 0 && s_power.chip != UINT16_MAX;
+        s_power.kind = kind;
+        if (kind == TOUCH_FW_0016_F4B1)
         {
-            s_power.identity_valid = false;
-            s_power.disabled = true;
+            /* Re-evaluate the current UI mode after R21, even without a new
+             * idle transition. The first point read retains priority. */
+            s_mode_changed = true;
         }
     }
+    if (!s_power.identity_valid)
+    {
+        s_power.disabled = true;
+    }
     portEXIT_CRITICAL(&s_lock);
+}
+
+static esp_err_t initialize_controller(void)
+{
+    /* R21 already started the CST836U application. AC/AD are part of its
+     * identity window: the old AC 33 transaction leaves 33 in AD. A known
+     * part must keep the full checksum intact for a later paused recheck. */
+    uint8_t raw[8] = {0};
+    for (unsigned attempt = 0; attempt < 3; ++attempt)
+    {
+        bool paused = pause_requested();
+        if (paused)
+        {
+            return ESP_ERR_INVALID_STATE;
+        }
+        esp_err_t rc = read_identity_registers(raw);
+        if (rc == ESP_OK)
+        {
+            touch_firmware_kind_t kind = touch_identify_firmware(raw);
+            if (kind != TOUCH_FW_UNKNOWN)
+            {
+                cache_identity(raw, rc);
+                return ESP_OK;
+            }
+            uint16_t chip = raw[4] | ((uint16_t)raw[5] << 8);
+            if (chip != 0 && chip != UINT16_MAX)
+            {
+                break;
+            }
+        }
+        if (attempt < 2)
+        {
+            esp_err_t waited = delay_interruptible(20);
+            if (waited != ESP_OK)
+            {
+                return waited;
+            }
+        }
+    }
+    /* Preserve the previous startup sequence for unrecognized panels. */
+    esp_err_t initialized = panel_init();
+    if (initialized == ESP_OK)
+    {
+        esp_err_t result = read_identity_registers(raw);
+        cache_identity(raw, result);
+    }
+    return initialized;
+}
+
+/* E0 has a guarded 16-bit frame counter. Retry a torn read, never a write. */
+static bool sample_rate(bool write, uint8_t ms, uint8_t status[8])
+{
+    bool valid = false;
+    for (unsigned attempt = 0; attempt < 4; ++attempt)
+    {
+        bool send = write && attempt == 0;
+        esp_err_t result = i2c_bus_cst_rate(s_device, send, ms, status);
+        if (result != ESP_OK || status[2] != 0xC8 || status[3] != 0x19)
+        {
+            break;
+        }
+        if (status[4] != status[7] || (status[4] & 1))
+        {
+            continue;
+        }
+        valid = !write || status[0] == ms;
+        break;
+    }
+    portENTER_CRITICAL(&s_lock);
+    s_power.rate_valid = valid;
+    s_power.requested_ms = valid ? status[0] : 0;
+    s_power.loaded_ms = valid ? status[1] : 0;
+    if (!valid)
+    {
+        ++s_power.rate_failures;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return valid;
+}
+
+typedef enum
+{
+    RATE_DONE,
+    RATE_READ_RELOAD,
+    RATE_READ_AFTER_STARTUP,
+    RATE_RESTORE_DEFAULT
+} rate_followup_t;
+
+/* Only the worker uses E0. The controller handles fast scan during contact.
+ * A delayed, interruptible sample accounts for a reload lag or the startup
+ * run of 101 idle decisions. No periodic polling in steady standby. */
+static rate_followup_t apply_rate(bool enter, uint32_t serviced)
+{
+    const uint8_t configured = TOUCH_IDLE_MS_F4B1;
+    uint8_t status[8] = {0};
+    bool valid = sample_rate(false, 0, status);
+    if (!valid)
+    {
+        return !enter && configured ? RATE_RESTORE_DEFAULT : RATE_DONE;
+    }
+    bool standby = board_online_standby();
+    uint8_t target = enter && standby ? configured : TOUCH_DEFAULT_MS;
+    if (configured && target != status[0])
+    {
+        uint32_t pending = i2c_bus_touch_irq_sequence();
+        bool paused = pause_requested();
+        int level = gpio_get_level(BOARD_TOUCH_INT_GPIO);
+        if (paused || level == 0 || pending != serviced)
+        {
+            return paused || enter ? RATE_DONE : RATE_RESTORE_DEFAULT;
+        }
+        valid = sample_rate(true, target, status);
+        if (!valid)
+        {
+            /* A lost reply may hide a completed write. Read the request
+             * again before attempting a single return to the default. */
+            return RATE_RESTORE_DEFAULT;
+        }
+    }
+    if (status[0] == status[1])
+    {
+        return RATE_DONE;
+    }
+    return status[1] == 11 ? RATE_READ_AFTER_STARTUP : RATE_READ_RELOAD;
 }
 
 /* Only the touch worker owns D0. ACK is a bus result, not proof of 50 Hz. */
@@ -268,6 +454,7 @@ static void task(void *arg)
     bool contact_down = false;
     bool gesture = false;
     bool retry_point = false;
+    rate_followup_t followup = RATE_DONE;
     uint32_t serviced = 0;
     for (;;)
     {
@@ -307,20 +494,35 @@ static void task(void *arg)
             retry_point = false;
             state.online = false;
         }
-        if(!state.online) {
-            state.pressed=false;state.cancelled=true;
-            if(attempts>=3) {
-                i2c_bus_touch_serviced(i2c_bus_touch_irq_sequence(),false,false);
+        if (!state.online)
+        {
+            followup = RATE_DONE;
+            portENTER_CRITICAL(&s_lock);
+            clear_identity_locked();
+            portEXIT_CRITICAL(&s_lock);
+            state.pressed = false;
+            state.cancelled = true;
+            if (attempts >= 3)
+            {
+                uint32_t offline_sequence = i2c_bus_touch_irq_sequence();
+                i2c_bus_touch_serviced(offline_sequence, false, false);
                 publish(state);
                 BaseType_t woke = xSemaphoreTake(s_irq, portMAX_DELAY);
                 (void)woke;
                 continue;
             }
-            attempts++;state.attempts++;state.initializing=true;publish(state);
+            ++attempts;
+            ++state.attempts;
+            state.initializing = true;
+            publish(state);
             int64_t init_start_us = esp_timer_get_time();
-            esp_err_t ret = panel_init();
-            state.initializing=false;state.online=ret==ESP_OK;block=true;failures=0;
-            if(ret!=ESP_OK) {
+            esp_err_t ret = initialize_controller();
+            state.initializing = false;
+            state.online = ret == ESP_OK;
+            block = true;
+            failures = 0;
+            if (ret != ESP_OK)
+            {
                 state.errors++;
                 const char *error = esp_err_to_name(ret);
                 ESP_LOGW(TAG,"init attempt %u: %s",attempts,error);
@@ -340,7 +542,6 @@ static void task(void *arg)
                 continue;
             }
             attempts = 0;
-            read_identity();
             publish(state);
             sample_now = true;
             int64_t init_end_us = esp_timer_get_time();
@@ -353,17 +554,23 @@ static void task(void *arg)
              * A stable idle panel waits for its next report interrupt. */
             TickType_t wait_ticks = (contact_down || failures != 0) ?
                 pdMS_TO_TICKS(25) : portMAX_DELAY;
+            bool refresh = followup != RATE_DONE && !contact_down && !failures && !block;
+            if (refresh)
+            {
+                uint32_t delay_ms = followup == RATE_READ_AFTER_STARTUP ? 2200 : 120;
+                wait_ticks = pdMS_TO_TICKS(delay_ms);
+            }
             portENTER_CRITICAL(&s_lock);
             bool mode_pending = s_mode_changed && !contact_down && failures == 0 && !block;
             portEXIT_CRITICAL(&s_lock);
             BaseType_t wake = xSemaphoreTake(s_irq, mode_pending ? 0 : wait_ticks);
-            (void)wake;
             uint32_t pending = i2c_bus_touch_irq_sequence();
             portENTER_CRITICAL(&s_lock);
             bool control_requested = s_pause || s_recover;
             bool change = s_mode_changed && !control_requested && pending == serviced &&
                           !contact_down && failures == 0 && !block;
             bool enter = s_idle && s_power.identity_valid && !s_power.disabled;
+            touch_firmware_kind_t kind = s_power.kind;
             if (change)
             {
                 s_mode_changed = false;
@@ -372,6 +579,33 @@ static void task(void *arg)
             if (control_requested)
             {
                 continue;
+            }
+            if (kind == TOUCH_FW_0016_F4B1)
+            {
+                if (change)
+                {
+                    followup = apply_rate(enter, serviced);
+                    continue;
+                }
+                if (refresh && !wake && pending == serviced)
+                {
+                    if (followup == RATE_RESTORE_DEFAULT)
+                    {
+                        followup = apply_rate(false, serviced);
+                        if (followup == RATE_RESTORE_DEFAULT)
+                        {
+                            followup = RATE_DONE;
+                        }
+                    }
+                    else
+                    {
+                        followup = RATE_DONE;
+                        uint8_t status[8] = {0};
+                        bool valid = sample_rate(false, 0, status);
+                        (void)valid;
+                    }
+                    continue;
+                }
             }
             if (gesture && !change && pending == serviced)
             {
@@ -647,6 +881,7 @@ void touch_panel_reset_begin(void)
 {
     /* A reset pulse can wake the controller before the LCD reports failure. */
     portENTER_CRITICAL(&s_lock);
+    clear_identity_locked();
     s_power.deep_ack = false;
     s_power.reset_pending = true;
     s_power.resume_pending = false;
@@ -656,6 +891,7 @@ void touch_panel_reset_begin(void)
 esp_err_t touch_resume(void)
 {
     portENTER_CRITICAL(&s_lock);
+    clear_identity_locked();
     s_power.reset_pending = false;
     s_power.deep_ack = false;
     portEXIT_CRITICAL(&s_lock);

@@ -1,0 +1,543 @@
+/* Simulated CST836U application, Boot, hash service, power and shared panel.
+ * Compile the production worker and validator; perform no board operations. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "i2c_bus.h"
+#include "touch_cst836u.h"
+#include "touch_upgrade.h"
+#include "cst_patch_f4b1.h"
+#include "display_st7305.h"
+
+#define pdMS_TO_TICKS(ms) (ms)
+enum { MALLOC_CAP_SPIRAM = 1, MALLOC_CAP_8BIT = 2, PSA_SUCCESS = 0, PSA_ALG_SHA_256 = 1 };
+typedef int psa_status_t;
+typedef struct
+{
+    bool valid;
+    int input_mv;
+    int64_t sampled_us;
+} board_voltage_t;
+
+typedef enum
+{
+    NORMAL, LOW_START, INVALID_BATTERY, OLD_SAMPLE, DROP_BEFORE_WRITE, LOST_VBUS,
+    BAD_FACTORY, BAD_LOADER, ALLOC_FAIL, LOCK_CREATE_FAIL, LOCK_TAKE_FAIL,
+    PAUSE_FAIL, ID_READ_FAIL, SLEEP_FAIL, FIRST_PULSE, SECOND_PULSE, BOOT_PULSE, THIRD_PULSE,
+    FIRST_READ, SECOND_READ, THIRD_READ, UNSTABLE_APP, UNSTABLE_BOOT, WRONG_APP, WRONG_BOOT,
+    HASH_ERROR, HASH_SHORT, TARGET_HASH, BAD_TARGET_SUM, NO_COMMIT, PROGRAM_INCOMPLETE,
+    WRONG_STAGE, WRONG_PAGES, WRONG_SUM, POST_APP, POST_BOOT, POST_HASH, POST_BOOT_HASH,
+    POST_ID, POST_ID_READ, RESET_FAIL, RESUME_FAIL
+} fault_t;
+
+struct bus_device
+{
+    uint8_t address;
+};
+static struct bus_device factory = {0x66}, loader = {0x6A};
+static uint8_t mock_storage[2 * CST_CODE_BYTES], mock_stock[CST_CODE_BYTES], mock_target[CST_CODE_BYTES];
+static const uint8_t stock_id[8] = {0x15, 0, 1, 1, 0x13, 0, 0xB5, 0xF0};
+static const uint8_t unknown_id[8] = {0x16, 0, 1, 1, 0x13, 0, 0xB1, 0x33};
+static const uint8_t new_id[8] = {0x16, 0, 1, 1, 0x13, 0, 0xB1, 0xF4};
+static unsigned runs;
+typedef struct
+{
+    fault_t fault;
+    touch_power_stats_t power;
+    touch_snapshot_t state;
+    uint8_t live_id[8];
+    bool external, allocated, lock_created, locked, paused, panel_busy, slept;
+    unsigned supply_checks, requests, ticks, factory_add, loader_add, pauses, ids, resets, resumes;
+    unsigned captures, reads, boot_pulses, hashes, programs;
+} fixture_t;
+static fixture_t sim;
+
+static void copy(uint8_t *dst, const uint8_t *src, size_t n)
+{
+    for (size_t i = 0; i < n; ++i)
+    {
+        dst[i] = src[i];
+    }
+}
+
+static void make_images(void)
+{
+    for (unsigned i = 0; i < CST_CODE_BYTES; ++i)
+    {
+        mock_stock[i] = (uint8_t)(i * 47 + (i >> 9));
+    }
+    for (unsigned i = 0x3800; i < 0x3A00; ++i)
+    {
+        mock_stock[i] = 0;
+    }
+    mock_stock[0] = 2;
+    mock_stock[1] = 4;
+    mock_stock[2] = 0xD0;
+    /* Synthetic prefix chosen for the existing F4B1 target checksum. */
+    mock_stock[3] = 188;
+    mock_stock[11] = 188;
+    const uint8_t tail[] = {0x13, 0, 1, 1, 0x15, 0, 0xB5, 0xF0};
+    copy(mock_stock + 0x3BF8, tail, sizeof(tail));
+    copy(mock_target, mock_stock, sizeof(mock_stock));
+    cst_patch_verified_copy(mock_target);
+    int valid = cst_program_validate(mock_target, CST_PROGRAM_APP_BYTES, CST_PROGRAM_CHECKSUM);
+    assert(valid == CST_PROGRAM_OK);
+}
+
+/* Synthetic byte-exact lookup. No original image, credentials or crypto keys. */
+static psa_status_t psa_hash_compute(int alg, const uint8_t *input, size_t size, uint8_t *out,
+                                     size_t capacity, size_t *used)
+{
+    assert(alg == PSA_ALG_SHA_256 && capacity == 32 && sim.paused && sim.slept);
+    assert(size == CST_PROGRAM_APP_BYTES || size == 1024);
+    unsigned index = ++sim.hashes;
+    assert(index <= 5 && sim.reads == (index <= 3 ? 2u : 3u));
+    if (index == 1 && sim.fault == HASH_ERROR)
+    {
+        return -1;
+    }
+    bool boot = size == 1024;
+    assert(boot == (index == 2 || index == 5));
+    const uint8_t *expected = boot ? mock_stock + CST_PROGRAM_APP_BYTES : index == 1 ? mock_stock : mock_target;
+    const uint8_t *digest = boot ? s_boot_sha256 : index == 1 ? s_stock_sha256 : s_target_sha256;
+    int diff = memcmp(input, expected, size);
+    copy(out, digest, capacity);
+    *used = index == 2 && sim.fault == HASH_SHORT ? 31 : capacity;
+    if (diff || (index == 3 && sim.fault == TARGET_HASH) || (index == 4 && sim.fault == POST_HASH) ||
+        (index == 5 && sim.fault == POST_BOOT_HASH))
+    {
+        out[31] ^= 1;
+    }
+    if (index == 3 && sim.fault == BAD_TARGET_SUM)
+    {
+        /* RAM corruption after the digest. The real checksum must still stop it. */
+        mock_storage[1023] ^= 1;
+    }
+    return PSA_SUCCESS;
+}
+
+static bool board_vbus_present(void)
+{
+    ++sim.supply_checks;
+    return sim.external || (sim.fault == LOST_VBUS && sim.supply_checks == 1);
+}
+
+static int64_t board_battery_request_sample(void)
+{
+    ++sim.requests;
+    return 100;
+}
+
+static board_voltage_t board_battery_voltage(void)
+{
+    bool low = sim.fault == LOW_START || sim.fault == LOST_VBUS ||
+               (sim.fault == DROP_BEFORE_WRITE && sim.reads == 2);
+    board_voltage_t sample =
+    {
+        .valid = sim.fault != INVALID_BATTERY, .input_mv = low ? 3599 : 3600,
+        .sampled_us = sim.fault == OLD_SAMPLE ? 99 : 100
+    };
+    return sample;
+}
+
+static void vTaskDelay(unsigned ticks)
+{
+    assert(ticks == 20);
+    sim.ticks += ticks;
+}
+
+esp_err_t i2c_bus_add_device(uint8_t address, uint32_t speed, bus_device_t *dev)
+{
+    assert(speed == 100000 && !sim.paused && !*dev);
+    if (address == 0x66)
+    {
+        ++sim.factory_add;
+        if (sim.fault == BAD_FACTORY)
+        {
+            return ESP_FAIL;
+        }
+        *dev = &factory;
+    }
+    else
+    {
+        assert(address == 0x6A);
+        ++sim.loader_add;
+        if (sim.fault == BAD_LOADER)
+        {
+            return ESP_FAIL;
+        }
+        *dev = &loader;
+    }
+    return ESP_OK;
+}
+
+static void *heap_caps_malloc(size_t n, int flags)
+{
+    assert(n == sizeof(mock_storage) && flags == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    assert(!sim.allocated);
+    sim.allocated = sim.fault != ALLOC_FAIL;
+    return sim.allocated ? mock_storage : NULL;
+}
+
+static void heap_caps_free(void *p)
+{
+    assert(p == mock_storage && sim.allocated && !sim.locked && !sim.lock_created);
+    sim.allocated = false;
+}
+
+#if CONFIG_PM_ENABLE
+typedef void *esp_pm_lock_handle_t;
+enum { ESP_PM_NO_LIGHT_SLEEP = 1 };
+static esp_err_t esp_pm_lock_create(int mode, int arg, const char *name, esp_pm_lock_handle_t *guard)
+{
+    assert(mode == ESP_PM_NO_LIGHT_SLEEP && !arg && name && !sim.lock_created);
+    if (sim.fault == LOCK_CREATE_FAIL)
+    {
+        return ESP_FAIL;
+    }
+    *guard = &sim;
+    sim.lock_created = true;
+    return ESP_OK;
+}
+
+static esp_err_t esp_pm_lock_acquire(esp_pm_lock_handle_t guard)
+{
+    assert(guard == &sim && sim.lock_created && !sim.locked);
+    sim.locked = sim.fault != LOCK_TAKE_FAIL;
+    return sim.locked ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t esp_pm_lock_release(esp_pm_lock_handle_t guard)
+{
+    assert(guard == &sim && sim.locked);
+    sim.locked = false;
+    return ESP_OK;
+}
+
+static esp_err_t esp_pm_lock_delete(esp_pm_lock_handle_t guard)
+{
+    assert(guard == &sim && !sim.locked && sim.lock_created);
+    sim.lock_created = false;
+    return ESP_OK;
+}
+#endif
+
+touch_power_stats_t touch_power_stats(void)
+{
+    return sim.power;
+}
+
+touch_snapshot_t touch_snapshot(void)
+{
+    return sim.state;
+}
+
+esp_err_t touch_pause(void)
+{
+    assert(sim.allocated && !sim.paused);
+#if CONFIG_PM_ENABLE
+    assert(sim.locked);
+#endif
+    ++sim.pauses;
+    sim.paused = sim.fault != PAUSE_FAIL;
+    return sim.paused ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t touch_read_paused_identity(uint8_t raw[8])
+{
+    assert(sim.paused && !sim.panel_busy);
+    ++sim.ids;
+    if ((!sim.resets && sim.fault == ID_READ_FAIL) || (sim.resets && sim.fault == POST_ID_READ))
+    {
+        return ESP_FAIL;
+    }
+    const uint8_t *identity = sim.resets && sim.fault == POST_ID ? unknown_id : sim.live_id;
+    copy(raw, identity, 8);
+    return ESP_OK;
+}
+
+void touch_panel_reset_begin(void)
+{
+    assert(sim.paused && !sim.panel_busy && sim.ids == 1);
+    int same = memcmp(sim.live_id, stock_id, 8);
+    assert(same == 0);
+    sim.panel_busy = true;
+}
+
+esp_err_t st7305_set_sleep(bool asleep)
+{
+    assert(sim.paused && sim.panel_busy && asleep && !sim.slept);
+    sim.slept = sim.fault != SLEEP_FAIL;
+    return sim.slept ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t st7305_touch_update_pulse(bool enter_boot)
+{
+    assert(sim.paused && sim.slept && sim.panel_busy);
+    if (enter_boot)
+    {
+        assert(sim.supply_checks == 2 && sim.reads == 2 && sim.hashes == 3);
+        assert(!sim.boot_pulses && !sim.programs);
+        ++sim.boot_pulses;
+        return sim.fault == BOOT_PULSE ? ESP_FAIL : ESP_OK;
+    }
+    ++sim.captures;
+    assert(sim.captures <= 3 && (sim.captures == 3) == (sim.programs == 1));
+    const fault_t faults[] = {FIRST_PULSE, SECOND_PULSE, THIRD_PULSE};
+    return sim.fault == faults[sim.captures - 1] ? ESP_FAIL : ESP_OK;
+}
+
+esp_err_t i2c_bus_cst_read_code(bus_device_t dev, uint8_t *code, size_t length)
+{
+    assert(dev == &factory && length == CST_CODE_BYTES && sim.paused && sim.panel_busy && sim.slept);
+    ++sim.reads;
+    assert(sim.reads == sim.captures && sim.reads <= 3);
+    assert(code == mock_storage + (sim.reads > 1 ? CST_CODE_BYTES : 0));
+    const fault_t faults[] = {FIRST_READ, SECOND_READ, THIRD_READ};
+    if (sim.fault == faults[sim.reads - 1])
+    {
+        return ESP_FAIL;
+    }
+    copy(code, sim.reads == 3 ? mock_target : mock_stock, length);
+    if (sim.fault == WRONG_APP || (sim.fault == UNSTABLE_APP && sim.reads == 2) ||
+        (sim.fault == POST_APP && sim.reads == 3))
+    {
+        code[743] ^= 1;
+    }
+    if (sim.fault == WRONG_BOOT || (sim.fault == UNSTABLE_BOOT && sim.reads == 2) ||
+        (sim.fault == POST_BOOT && sim.reads == 3))
+    {
+        code[CST_CODE_BYTES - 1] ^= 1;
+    }
+    return ESP_OK;
+}
+
+int i2c_bus_cst_program(bus_device_t dev, const uint8_t *data, size_t length, cst_program_result_t *r)
+{
+    assert(sim.paused && sim.panel_busy && sim.slept && sim.boot_pulses == 1 && !sim.programs);
+    assert(dev == &loader && length == CST_PROGRAM_APP_BYTES && data == mock_storage);
+    int diff = memcmp(data, mock_target, CST_CODE_BYTES);
+    assert(diff == 0);
+    ++sim.programs;
+    if (sim.fault == NO_COMMIT)
+    {
+        return CST_PROGRAM_ERR_BUS;
+    }
+    r->commit_sent = true;
+    if (sim.fault == PROGRAM_INCOMPLETE)
+    {
+        r->pages_done = 12;
+        return CST_PROGRAM_ERR_TIMEOUT;
+    }
+    r->pages_done = sim.fault == WRONG_PAGES ? 29 : 30;
+    r->stage = sim.fault == WRONG_STAGE ? CST_PROGRAM_SUM_READ : CST_PROGRAM_DONE;
+    r->checksum = sim.fault == WRONG_SUM ? 0 : CST_PROGRAM_CHECKSUM;
+    copy(sim.live_id, new_id, 8);
+    return CST_PROGRAM_OK;
+}
+
+esp_err_t st7305_reset_shared_panel(void)
+{
+    assert(sim.paused && sim.panel_busy && !sim.resets);
+    ++sim.resets;
+    sim.panel_busy = sim.fault == RESET_FAIL;
+    return sim.panel_busy ? ESP_FAIL : ESP_OK;
+}
+
+esp_err_t touch_resume(void)
+{
+    assert(sim.paused && !sim.panel_busy && !sim.resumes);
+    ++sim.resumes;
+    sim.paused = sim.fault == RESUME_FAIL;
+    return sim.paused ? ESP_FAIL : ESP_OK;
+}
+
+/* INSERT_IDENTITY */
+/* INSERT_UPGRADE */
+
+static void setup(fault_t fault)
+{
+    s_factory = NULL;
+    s_loader = NULL;
+    sim = (fixture_t){.fault = fault, .state = {.online = true},
+                      .power = {.identity_valid = true, .kind = TOUCH_FW_0015_F0B5}};
+    copy(sim.live_id, stock_id, 8);
+}
+
+static void check(touch_upgrade_result_t expected, unsigned programs, unsigned resets)
+{
+    touch_upgrade_result_t outcome = touch_upgrade_run();
+    assert(outcome == expected && sim.programs == programs && sim.resets == resets);
+    assert(!sim.allocated && !sim.locked && !sim.lock_created);
+    if (sim.fault == RESET_FAIL)
+    {
+        assert(sim.paused && sim.panel_busy && !sim.resumes);
+    }
+    else
+    {
+        assert(!sim.panel_busy && sim.paused == (sim.fault == RESUME_FAIL));
+        assert(sim.resumes == (sim.fault == PAUSE_FAIL ? 0u : sim.pauses));
+    }
+    if (!programs)
+    {
+        assert(!sim.boot_pulses || sim.fault == BOOT_PULSE);
+        int same = memcmp(sim.live_id, new_id, 8);
+        assert(same != 0 || !sim.captures);
+    }
+    if (outcome == TOUCH_UPGRADE_OK)
+    {
+        assert(sim.ids == 2 && sim.reads == 3 && sim.hashes == 5 && sim.resumes == 1);
+    }
+    ++runs;
+}
+
+static void reject_cached_state(void)
+{
+    check(TOUCH_UPGRADE_IDENTITY, 0, 0);
+    assert(!sim.factory_add && !sim.pauses && !sim.captures && !sim.supply_checks);
+}
+
+static void identity_tests(void)
+{
+    setup(NORMAL);
+    sim.state.online = false;
+    reject_cached_state();
+    setup(NORMAL);
+    sim.power.identity_valid = false;
+    reject_cached_state();
+    bool *blocked[] = {&sim.state.paused, &sim.state.initializing, &sim.power.pause_requested,
+                       &sim.power.reset_pending, &sim.power.resume_pending, &sim.power.deep_ack};
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); ++i)
+    {
+        setup(NORMAL);
+        *blocked[i] = true;
+        reject_cached_state();
+    }
+    const touch_firmware_kind_t disallowed[] = {TOUCH_FW_UNKNOWN, TOUCH_FW_0016_F4B1};
+    for (size_t i = 0; i < sizeof(disallowed) / sizeof(disallowed[0]); ++i)
+    {
+        setup(NORMAL);
+        sim.power.kind = disallowed[i];
+        reject_cached_state();
+    }
+    /* Cached stock identity alone can never authorize an R21 pulse. */
+    for (unsigned i = 0; i < 10; ++i)
+    {
+        setup(NORMAL);
+        if (i < 8)
+        {
+            sim.live_id[i] ^= 1;
+        }
+        else
+        {
+            copy(sim.live_id, i == 8 ? unknown_id : new_id, 8);
+        }
+        check(TOUCH_UPGRADE_IDENTITY, 0, 0);
+        assert(sim.ids == 1 && sim.resumes == 1 && !sim.captures);
+    }
+}
+
+static void failure_tests(void)
+{
+    const fault_t busy[] =
+    {
+        BAD_FACTORY, BAD_LOADER, ALLOC_FAIL, PAUSE_FAIL,
+#if CONFIG_PM_ENABLE
+        LOCK_CREATE_FAIL, LOCK_TAKE_FAIL,
+#endif
+    };
+    for (size_t i = 0; i < sizeof(busy) / sizeof(busy[0]); ++i)
+    {
+        setup(busy[i]);
+        check(TOUCH_UPGRADE_BUSY, 0, 0);
+        assert(!sim.ids && !sim.captures);
+    }
+    setup(ID_READ_FAIL);
+    check(TOUCH_UPGRADE_IDENTITY, 0, 0);
+    const fault_t unreadable[] = {SLEEP_FAIL, FIRST_PULSE, SECOND_PULSE, BOOT_PULSE, FIRST_READ, SECOND_READ};
+    for (size_t i = 0; i < sizeof(unreadable) / sizeof(unreadable[0]); ++i)
+    {
+        setup(unreadable[i]);
+        check(TOUCH_UPGRADE_READ, 0, 1);
+    }
+    const fault_t mismatched[] = {UNSTABLE_APP, UNSTABLE_BOOT, WRONG_APP, WRONG_BOOT, HASH_ERROR,
+                                  HASH_SHORT, TARGET_HASH, BAD_TARGET_SUM};
+    for (size_t i = 0; i < sizeof(mismatched) / sizeof(mismatched[0]); ++i)
+    {
+        setup(mismatched[i]);
+        check(TOUCH_UPGRADE_MISMATCH, 0, 1);
+        assert(sim.reads == 2 && sim.supply_checks == 1);
+    }
+    setup(NO_COMMIT);
+    check(TOUCH_UPGRADE_READ, 1, 1);
+    const fault_t incomplete[] = {PROGRAM_INCOMPLETE, WRONG_STAGE, WRONG_PAGES, WRONG_SUM};
+    for (size_t i = 0; i < sizeof(incomplete) / sizeof(incomplete[0]); ++i)
+    {
+        setup(incomplete[i]);
+        check(TOUCH_UPGRADE_PROGRAM, 1, 1);
+        assert(sim.reads == 2);
+    }
+    const fault_t verify[] = {THIRD_PULSE, THIRD_READ, POST_APP, POST_BOOT, POST_HASH, POST_BOOT_HASH,
+                              POST_ID, POST_ID_READ};
+    for (size_t i = 0; i < sizeof(verify) / sizeof(verify[0]); ++i)
+    {
+        setup(verify[i]);
+        check(TOUCH_UPGRADE_VERIFY, 1, 1);
+    }
+    setup(RESET_FAIL);
+    check(TOUCH_UPGRADE_RESTORE, 1, 1);
+    setup(RESUME_FAIL);
+    check(TOUCH_UPGRADE_RESTORE, 1, 1);
+}
+
+static void power_tests(void)
+{
+    setup(LOW_START);
+    bool supplied = touch_upgrade_supply_available();
+    assert(!supplied);
+    sim.external = true;
+    supplied = touch_upgrade_supply_available();
+    assert(supplied);
+    setup(NORMAL);
+    supplied = touch_upgrade_supply_available();
+    assert(supplied);
+
+    setup(LOW_START);
+    check(TOUCH_UPGRADE_SUPPLY, 0, 0);
+    assert(sim.requests == 1 && !sim.pauses);
+    setup(INVALID_BATTERY);
+    check(TOUCH_UPGRADE_SUPPLY, 0, 0);
+    assert(sim.ticks == 1000 && !sim.pauses);
+    setup(OLD_SAMPLE);
+    check(TOUCH_UPGRADE_SUPPLY, 0, 0);
+    assert(sim.ticks == 1000 && !sim.pauses);
+    setup(DROP_BEFORE_WRITE);
+    check(TOUCH_UPGRADE_SUPPLY, 0, 1);
+    assert(sim.reads == 2 && sim.requests == 2);
+    setup(LOST_VBUS);
+    check(TOUCH_UPGRADE_SUPPLY, 0, 1);
+    assert(sim.reads == 2 && sim.requests == 1);
+    setup(INVALID_BATTERY);
+    sim.external = true;
+    check(TOUCH_UPGRADE_OK, 1, 1);
+    assert(!sim.requests);
+}
+
+int main(void)
+{
+    make_images();
+    identity_tests();
+    failure_tests();
+    power_tests();
+
+    /* Partial registration leaves an existing factory handle on retry. */
+    setup(BAD_LOADER);
+    check(TOUCH_UPGRADE_BUSY, 0, 0);
+    sim.fault = NORMAL;
+    sim.supply_checks = 0;
+    check(TOUCH_UPGRADE_OK, 1, 1);
+    assert(sim.factory_add == 1 && sim.loader_add == 2);
+    int printed = printf("PASS: %u CST836U upgrade cases with CONFIG_PM_ENABLE=%d\n", runs, CONFIG_PM_ENABLE);
+    assert(printed > 0);
+    return 0;
+}

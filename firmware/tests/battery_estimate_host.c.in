@@ -31,9 +31,10 @@ static bool board_vbus_present(void)
     source_reads++;
     return fake_external;
 }
-static bool query_service_busy(void)
+static int64_t recover_us;
+static bool query_battery_sample_loaded(int64_t sampled_us)
 {
-    return fake_querying;
+    return fake_querying || sampled_us < recover_us;
 }
 
 /* INSERT_REFRESH */
@@ -41,7 +42,7 @@ static bool query_service_busy(void)
 
 static void check_curve(void)
 {
-    const int reference[] = {3200, 3687, 3741, 3775, 3793, 3821, 3884, 3945, 4008, 4086, 4200};
+    const int reference[] = {3100, 3640, 3695, 3735, 3765, 3800, 3850, 3920, 4000, 4100, 4200};
     for (int i = 0; i <= 10; ++i)
     {
         aqm_snapshot_t preview = {.battery_mv = reference[i]};
@@ -53,18 +54,18 @@ static void check_curve(void)
     {
         int percent = battery_percent_from_mv(mv, -1);
         assert(percent >= previous && percent <= 100);
-        assert((percent == 0) == (mv <= 3200));
+        assert((percent == 0) == (mv <= 3100));
         assert((percent == 100) == (mv >= 4200));
         previous = percent;
     }
     int unknown = battery_percent_from_mv(-1, -1);
     int excessive = battery_percent_from_mv(4501, -1);
-    int recovery = battery_percent_from_mv(3300, -1);
-    int midpoint = battery_percent_from_mv(3784, -1);
-    assert(unknown == -1 && excessive == -1 && recovery == 2 && midpoint == 35);
-    int stable = battery_percent_from_mv(3825, 50);
-    int higher = battery_percent_from_mv(3826, 50);
-    int lower = battery_percent_from_mv(3818, 50);
+    int recovery = battery_percent_from_mv(3200, -1);
+    int midpoint = battery_percent_from_mv(3668, -1);
+    assert(unknown == -1 && excessive == -1 && recovery == 1 && midpoint == 15);
+    int stable = battery_percent_from_mv(3803, 50);
+    int higher = battery_percent_from_mv(3804, 50);
+    int lower = battery_percent_from_mv(3796, 50);
     assert(stable == 50 && higher == 51 && lower == 49);
 }
 
@@ -85,16 +86,16 @@ static void check_samples(void)
     bool changed = refresh_battery();
     assert(!changed && !s_data.battery_estimated);
     sample = (board_voltage_t){.valid = true, .calibrated = true};
-    int percent = update(3821, 1);
+    int percent = update(3800, 1);
     assert(percent == 50 && source_reads == 1);
     changed = refresh_battery();
     assert(!changed && source_reads == 1);
-    percent = update(3884, 1);
+    percent = update(3850, 1);
     assert(percent == 53);
     changed = refresh_battery();
     assert(!changed && source_reads == 2);
-    percent = update(3884, 1);
-    assert(percent == 54 && source_reads == 3);
+    percent = update(3850, 1);
+    assert(percent == 55 && source_reads == 3);
     sample.error = 1;
     sample.sampled_us += 1000000;
     changed = refresh_battery();
@@ -105,31 +106,35 @@ static void check_samples(void)
     assert(!changed && source_reads == 3);
     sample.calibrated = true;
     fake_external = true;
-    percent = update(4086, 1);
+    percent = update(4100, 1);
     assert(percent == 90);
     fake_external = false;
-    percent = update(3884, 1);
+    percent = update(3850, 1);
     assert(percent == 60);
     fake_querying = true;
-    percent = update(3741, 1);
+    percent = update(3695, 1);
     assert(percent == 60);
-    percent = update(3741, 1);
-    assert(percent < 60 && percent > 20);
+    percent = update(3550, 1);
+    assert(percent == 60);
     fake_querying = false;
-    percent = update(3884, 1);
+    recover_us = sample.sampled_us + 3000000;
+    percent = update(3668, 2);
     assert(percent == 60);
-    percent = update(3821, 30);
+    percent = update(3850, 1);
+    assert(percent == 60);
+    percent = update(3800, 30);
     assert(percent == 55);
     fake_querying = true;
-    percent = update(3200, 1);
+    percent = update(3100, 1);
     assert(percent == 0);
-    percent = update(3300, 1);
-    assert(percent == 2);
+    fake_querying = false;
+    percent = update(3200, 1);
+    assert(percent == 1);
     percent = update(4200, 1);
     assert(percent == 100);
     percent = update(4600, 1);
     assert(percent == -1);
-    percent = update(3821, 1);
+    percent = update(3800, 1);
     assert(percent == 50);
     sample.sampled_us += 1000000;
     changed = refresh_battery();

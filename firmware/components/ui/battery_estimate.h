@@ -2,13 +2,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Provisional loaded-voltage estimate for low-current operation.
- * Calibrate against remaining usable capacity on the actual pack. */
+/* Display remaining runtime for the reference 500 mAh pack. The guard
+ * independently checks the unmodified battery voltage. */
 enum
 {
     BATTERY_EMPTY_MV = 3100,
-    BATTERY_FIVE_PERCENT_MV = 3550,
-    BATTERY_FULL_MV = 4200
+    BATTERY_FIVE_PERCENT_MV = 3375,
+    BATTERY_NEAR_FULL_MV = 4100,
+    BATTERY_FULL_MV = 4200,
+    BATTERY_CHARGE_CONFIRM_US = 30000000
 };
 
 typedef struct
@@ -19,17 +21,28 @@ typedef struct
 
 static const battery_point_t battery_curve[] =
 {
-    {BATTERY_EMPTY_MV, 0}, {3320, 1}, {3400, 2}, {3470, 3},
-    {BATTERY_FIVE_PERCENT_MV, 5}, {3600, 7}, {3640, 10}, {3670, 15},
-    {3695, 20}, {3715, 25}, {3735, 30}, {3750, 35}, {3765, 40},
-    {3780, 45}, {3800, 50}, {3825, 55}, {3850, 60}, {3885, 65},
-    {3920, 70}, {3960, 75}, {4000, 80}, {4050, 85}, {4100, 90},
-    {4150, 95}, {BATTERY_FULL_MV, 100}
+    {BATTERY_EMPTY_MV, 0}, {3200, 1}, {3260, 2}, {3315, 3},
+    {BATTERY_FIVE_PERCENT_MV, 5}, {3420, 10}, {3455, 15}, {3495, 20},
+    {3530, 25}, {3560, 30}, {3590, 35}, {3615, 40}, {3650, 45},
+    {3695, 50}, {3745, 55}, {3790, 60}, {3845, 65}, {3875, 70},
+    {3910, 75}, {3955, 80}, {3985, 85}, {4015, 90}, {4055, 95},
+    {BATTERY_NEAR_FULL_MV, 99}, {BATTERY_FULL_MV, 100}
 };
+
+typedef enum
+{
+    CHARGE_UNKNOWN,
+    CHARGE_STARTED,
+    CHARGE_SUSTAINED,
+    CHARGE_STOPPED,
+    CHARGE_COMPLETE
+} battery_charge_phase_t;
 
 typedef struct
 {
     int64_t sampled_us;
+    int64_t phase_since_us;
+    battery_charge_phase_t phase;
     int filtered_mv;
     int percent;
     bool external;
@@ -70,8 +83,58 @@ static inline int battery_percent_from_mv(int mv, int previous)
     return rounded < 1 ? 1 : rounded > 99 ? 99 : rounded;
 }
 
+/* CHRG inactive alone is ambiguous. Require both phases on USB and
+ * carry a confirmed full reading across unplug only while near full. */
+static inline void battery_track_charge(battery_estimate_t *state, int mv, int64_t sampled_us,
+                                        bool external, bool charging)
+{
+    if (mv < 2800 || mv > 4500)
+    {
+        state->phase = CHARGE_UNKNOWN;
+        return;
+    }
+    if (external && !state->external)
+    {
+        state->phase = CHARGE_UNKNOWN;
+    }
+    if (!external)
+    {
+        if (state->phase != CHARGE_COMPLETE || mv < BATTERY_NEAR_FULL_MV)
+        {
+            state->phase = CHARGE_UNKNOWN;
+        }
+        return;
+    }
+    if (charging)
+    {
+        if (state->phase != CHARGE_STARTED && state->phase != CHARGE_SUSTAINED)
+        {
+            state->phase = CHARGE_STARTED;
+            state->phase_since_us = sampled_us;
+        }
+        else if (sampled_us - state->phase_since_us >= BATTERY_CHARGE_CONFIRM_US)
+        {
+            state->phase = CHARGE_SUSTAINED;
+        }
+        return;
+    }
+    if (mv < BATTERY_NEAR_FULL_MV || state->phase == CHARGE_STARTED)
+    {
+        state->phase = CHARGE_UNKNOWN;
+    }
+    else if (state->phase == CHARGE_SUSTAINED)
+    {
+        state->phase = CHARGE_STOPPED;
+        state->phase_since_us = sampled_us;
+    }
+    else if (state->phase == CHARGE_STOPPED && sampled_us - state->phase_since_us >= BATTERY_CHARGE_CONFIRM_US)
+    {
+        state->phase = CHARGE_COMPLETE;
+    }
+}
+
 static inline void battery_estimate_update(battery_estimate_t *state, int mv, int64_t sampled_us,
-                                           bool external, bool querying)
+                                           bool external, bool charging, bool querying)
 {
     /* Only hold the displayed percentage. The guard uses fresh ADC readings. */
     bool valid = mv >= 2800 && mv <= 4500;
@@ -94,6 +157,11 @@ static inline void battery_estimate_update(battery_estimate_t *state, int mv, in
     }
     int previous = reset ? -1 : state->percent;
     int percent = battery_percent_from_mv(filtered, previous);
+    battery_track_charge(state, mv, sampled_us, external, charging);
+    if (state->phase == CHARGE_COMPLETE)
+    {
+        percent = 100;
+    }
     state->sampled_us = sampled_us;
     state->filtered_mv = percent < 0 ? 0 : filtered;
     state->percent = percent;

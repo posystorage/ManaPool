@@ -3105,7 +3105,7 @@ query_power_stats_t query_power_stats(void)
   return result;
 }
 
-bool query_battery_sample_loaded(int64_t sampled_us)
+bool query_battery_sample_loaded(int64_t sampled_us, uint32_t recovery_ms)
 {
     if (!s_mutex)
     {
@@ -3120,7 +3120,7 @@ bool query_battery_sample_loaded(int64_t sampled_us)
     bool busy = s_busy;
     BaseType_t released = xSemaphoreGive(s_mutex);
     (void)released;
-    return busy || (finished != 0 && (uint64_t)sampled_us < (finished + 3000) * 1000);
+    return busy || (finished != 0 && (uint64_t)sampled_us < (finished + recovery_ms) * 1000);
 }
 
 bool query_service_busy(void)

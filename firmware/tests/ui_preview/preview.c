@@ -363,74 +363,108 @@ static bool label_contains(lv_obj_t *parent, const char *needle)
     return false;
 }
 
+static void check_power_summary(lv_obj_t *screen)
+{
+    uint32_t children = lv_obj_get_child_count(screen);
+    unsigned labels = 0;
+    for (uint32_t i = 0; i < children; ++i)
+    {
+        lv_obj_t *item = lv_obj_get_child(screen, (int32_t)i);
+        bool is_label = lv_obj_check_type(item, &lv_label_class);
+        int y = lv_obj_get_y(item);
+        if (!is_label || y < 50 || y >= 155)
+        {
+            continue;
+        }
+        const char *value = lv_label_get_text(item);
+        if (!value[0])
+        {
+            continue;
+        }
+        assert(y == 57 || y == 90 || y == 123);
+        const lv_font_t *font = lv_obj_get_style_text_font(item, LV_PART_MAIN);
+        lv_point_t size;
+        lv_text_get_size(&size, value, font, 0, 0, 400, LV_TEXT_FLAG_NONE);
+        int width = lv_obj_get_width(item);
+        int x = lv_obj_get_x(item);
+        assert(size.x <= width && x + width <= 400 && y + size.y < 155);
+        ++labels;
+    }
+    unsigned expected = data.battery_tracking && !data.charging && !data.usb_present ? 5 : 4;
+    assert(labels == expected);
+}
+
 static void exercise_power_history(void)
 {
     aqm_snapshot_t saved = data;
     lv_obj_t *screen = lv_screen_active();
-    data.battery_mv = 3821;
+    data.battery_mv = 3668;
+    data.battery_estimated = false;
     data.vbus_mv = 0;
-    data.boot_battery_mv = 4200;
-    data.previous_seconds = 7503 * 60 + 12;
-    data.previous_start_mv = 4180;
-    data.previous_end_mv = 3098;
-    data.previous_tail_seconds = 25 * 3600 + 42;
-    data.battery_since_us = 0;
-    data.uptime_minutes = 123;
-    update_fixture();
-    bool uptime = label_contains(screen, "已开机  2小时03分");
-    bool boot = label_contains(screen, "开机电压 4200mV (100%)");
-    bool previous_run = label_contains(screen, "上次离电  125小时03分12秒");
-    bool range = label_contains(screen, "4180 -> 3098 mV");
-    bool tail = label_contains(screen, "3.67 V 后  25小时00分42秒");
-    bool ratio = label_contains(screen, "占上次离电 20%");
-    assert(ratio);
-    assert(uptime && boot && previous_run && range && tail);
-    save("power-boot");
-    data.battery_since_us = -1;
-    data.vbus_mv = 5000;
-    data.charging = true;
-    update_fixture();
-    bool unplugged = label_contains(screen, "离电时间");
-    boot = label_contains(screen, "开机电压 4200mV (100%)");
-    uptime = label_contains(screen, "已开机  2小时03分");
-    assert(!unplugged && boot && uptime);
-    save("power-external");
-    data.boot_battery_mv = 3920;
-    update_fixture();
-    boot = label_contains(screen, "开机电压 3920mV (70%)");
-    assert(boot);
     data.charging = false;
-    data.boot_battery_mv = -1;
+    data.usb_present = false;
+    data.battery_tracking = true;
+    data.previous_seconds = 41 * 3600 + 23 * 60 + 16;
+    data.previous_start_mv = 4182;
+    data.previous_end_mv = 3098;
     data.battery_since_us = 1000000;
+    data.uptime_minutes = 26 * 60 + 21;
+    data.unplugged_minutes = 23 * 60 + 43;
+    update_fixture();
+    bool uptime = label_contains(screen, "开机时间: 26小时21分");
+    bool unplugged = label_contains(screen, "离电时间: 23小时43分");
+    bool previous_run = label_contains(screen, "上次离电: 41小时23分16秒");
+    bool range = label_contains(screen, "4.182V -> 3.098V");
+    bool battery = label_contains(screen, "电池电量: 47% (3.67V)");
+    assert(uptime && unplugged && previous_run && range && battery);
+    save("power-unplugged");
+    check_power_summary(screen);
+    data.charging = true;
+    data.usb_present = true;
+    data.vbus_mv = 5032;
+    data.battery_tracking = false;
+    data.battery_since_us = -1;
+    data.uptime_minutes = 16;
+    data.battery_mv = 3836;
+    update_fixture();
+    unplugged = label_contains(screen, "离电时间");
+    bool charging = label_contains(screen, "充电: 是 (5.03V)");
+    assert(!unplugged && charging);
+    save("power-recharging");
+    check_power_summary(screen);
+    data.charging = false;
+    data.battery_mv = 4112;
+    data.battery_estimated = true;
+    data.battery_percent = 100;
+    update_fixture();
+    unplugged = label_contains(screen, "离电时间");
+    bool full = label_contains(screen, "电池电量: 100% (4.11V)");
+    assert(!unplugged && full);
+    save("power-external");
+    check_power_summary(screen);
+    data.battery_tracking = true;
+    data.usb_present = false;
     data.vbus_mv = 0;
     data.uptime_minutes = 7626;
     data.unplugged_minutes = 7503;
+    data.previous_seconds = 7503 * 60 + 12;
     update_fixture();
-    unplugged = label_contains(screen, "离电时间  125小时03分");
-    boot = label_contains(screen, "开机电压");
-    uptime = label_contains(screen, "已开机  127小时06分");
-    assert(unplugged && !boot && uptime);
-    save("power-unplugged");
-    /* Hide the old interval even before the VBUS filter confirms the rise. */
-    data.charging = true;
-    data.vbus_mv = 5000;
+    save("power-long");
+    check_power_summary(screen);
+    data.previous_seconds = 0;
+    data.battery_estimated = false;
+    data.uptime_minutes = 8;
+    data.unplugged_minutes = 8;
     update_fixture();
-    unplugged = label_contains(screen, "离电时间");
-    boot = label_contains(screen, "开机电压");
-    uptime = label_contains(screen, "已开机  127小时06分");
-    assert(!unplugged && !boot && uptime);
-    save("power-recharging");
-    data.previous_tail_seconds = 0;
-    data.battery_since_us = -1;
-    data.charging = false;
-    update_fixture();
-    unplugged = label_contains(screen, "离电时间");
-    boot = label_contains(screen, "开机电压");
-    bool no_tail = label_contains(screen, "3.67 V 后  --");
-    assert(!unplugged && !boot && no_tail);
+    bool waiting = label_contains(screen, "上次离电: --");
+    bool near_full = label_contains(screen, "电池电量: 99% (4.11V)");
+    assert(waiting && near_full);
+    save("power-boot");
+    check_power_summary(screen);
     data = saved;
     update_fixture();
-    puts("PASS: boot voltage, uptime, external power and three-digit unplug hours");
+    int printed = puts("PASS: three-row battery summary, VBUS, full charge, previous run and long durations");
+    assert(printed >= 0);
 }
 
 static void exercise_low_battery(void)
@@ -1087,7 +1121,7 @@ static lv_area_t check_battery_group(unsigned label_width, bool charging)
 
 static void exercise_header_status(void)
 {
-    data.battery_mv = 3249;
+    data.battery_mv = 3200;
     data.usb_present = false;
     data.charging = false;
     data.desktop_usb = false;

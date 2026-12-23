@@ -156,7 +156,7 @@ static struct {
     lv_obj_t *storage_flash, *storage_cfg, *storage_sd, *storage_sd_capacity, *storage_slot;
     lv_obj_t *storage_button, *storage_button_label, *power_level;
     lv_obj_t *touch_fw_current, *touch_fw_note;
-    lv_obj_t *power_time, *power_history, *power_previous, *power_range;
+    lv_obj_t *power_time, *power_history, *power_previous;
     lv_obj_t *battery_level, *battery_icon, *battery_bolt, *desktop_transport, *power_status;
     lv_obj_t *wifi_icon, *wifi_warning, *standby_icon, *ota_status;
     int battery_fill_width;
@@ -1800,16 +1800,30 @@ static const struct
     {TOUCH_NEVER, 0, "touch_never", "永不（费电）", 124},
 };
 
+static void format_voltage(char *out, size_t size, int mv)
+{
+    int length;
+    if (mv < 0)
+    {
+        length = snprintf(out, size, "--");
+    }
+    else
+    {
+        unsigned cv = ((unsigned)mv + 5) / 10;
+        length = snprintf(out, size, "%u.%02uV", cv / 100, cv % 100);
+    }
+    (void)length;
+}
+
 static void power_page(lv_obj_t *root)
 {
-    v.dynamic = text(root, "", 16, 53, 184, &ui_font_18, false);
-    v.power_level = text(root, "", 218, 53, 166, &ui_font_18, false);
-    v.power_time = text(root, "", 16, 102, 196, &ui_font_14, false);
-    v.power_history = text(root, "", 218, 102, 166, &ui_font_14, false);
-    v.power_previous = text(root, "", 16, 122, 198, &ui_font_14, false);
-    v.power_range = text(root, "", 218, 122, 166, &ui_font_14, false);
-    line(root, 16, 163, 368);
-    lv_obj_t *title = text(root, "触摸深睡延时", 16, 164, 368, &ui_font_18, false);
+    v.dynamic = text(root, "", 16, 57, 190, &ui_font_18, false);
+    v.power_level = text(root, "", 210, 57, 180, &ui_font_18, false);
+    v.power_time = text(root, "", 16, 90, 190, &ui_font_18, false);
+    v.power_history = text(root, "", 210, 90, 184, &ui_font_18, false);
+    v.power_previous = text(root, "", 16, 123, 368, &ui_font_18, false);
+    line(root, 16, 155, 368);
+    lv_obj_t *title = text(root, "触摸深睡延时", 16, 160, 368, &ui_font_18, false);
     (void)title;
     int x = 16;
     for (unsigned i = 0; i < sizeof(touch_options) / sizeof(touch_options[0]); i++)
@@ -1822,7 +1836,8 @@ static void power_page(lv_obj_t *root)
     }
     lv_obj_t *hint = text(root, "深睡后需按实体键唤醒，屏幕会短暂闪烁。", 16, 231, 368, &ui_font_14, false);
     (void)hint;
-    button(root, "shutdown", "关机", SHUTDOWN, 16, 253, 368, false);
+    lv_obj_t *shutdown = button(root, "shutdown", "关机", SHUTDOWN, 16, 253, 368, false);
+    (void)shutdown;
 }
 static void dialog(lv_obj_t *root)
 {
@@ -1914,92 +1929,52 @@ static void refresh_data(void) {
     }
     else if (v.page == AQM_POWER)
     {
-        int percent = estimate_battery(v.snapshot);
-        char battery[32], vbus[32], level[16];
-        if (v.snapshot[0].battery_mv >= 0)
-        {
-            snprintf(battery, sizeof(battery), "%d mV", v.snapshot[0].battery_mv);
-        }
-        else
-        {
-            snprintf(battery, sizeof(battery), "--");
-        }
-        if (v.snapshot[0].vbus_mv >= 0)
-        {
-            snprintf(vbus, sizeof(vbus), "%d mV", v.snapshot[0].vbus_mv);
-        }
-        else
-        {
-            snprintf(vbus, sizeof(vbus), "--");
-        }
+        const aqm_snapshot_t *d = v.snapshot;
+        int percent = estimate_battery(d);
+        char level[12] = "--";
         if (percent >= 0)
         {
-            snprintf(level, sizeof(level), "~%d%%", percent);
+            int digits = snprintf(level, sizeof(level), "%d%%", percent);
+            (void)digits;
+        }
+        char volts[16];
+        format_voltage(volts, sizeof(volts), d->battery_mv);
+        int length = snprintf(s, sizeof(s), "电池电量: %s (%s)", level, volts);
+        char buf[128];
+        format_voltage(volts, sizeof(volts), d->vbus_mv);
+        length = snprintf(buf, sizeof(buf), "充电: %s (%s)", d->charging ? "是" : "否", volts);
+        set_text(v.power_level, buf);
+        unsigned m = d->uptime_minutes;
+        length = snprintf(buf, sizeof(buf), m >= 6000 ? "开机时间:%u小时%02u分" : "开机时间: %u小时%02u分",
+                          m / 60, m % 60);
+        set_text(v.power_time, buf);
+        buf[0] = '\0';
+        if (d->battery_tracking && !d->charging && !d->usb_present)
+        {
+            m = d->unplugged_minutes;
+            length = snprintf(buf, sizeof(buf), m >= 6000 ? "离电时间:%u小时%02u分" : "离电时间: %u小时%02u分",
+                              m / 60, m % 60);
+        }
+        set_text(v.power_history, buf);
+        unsigned seconds = d->previous_seconds;
+        if (seconds)
+        {
+            unsigned a = d->previous_start_mv;
+            unsigned b = d->previous_end_mv;
+            char range[40] = "--";
+            if (a && b)
+            {
+                length = snprintf(range, sizeof(range), "%u.%03uV -> %u.%03uV", a / 1000, a % 1000, b / 1000, b % 1000);
+            }
+            length = snprintf(buf, sizeof(buf), "上次离电: %u小时%02u分%02u秒  %s",
+                              seconds / 3600, seconds / 60 % 60, seconds % 60, range);
         }
         else
         {
-            snprintf(level, sizeof(level), "--");
+            length = snprintf(buf, sizeof(buf), "上次离电: --");
         }
-        char status[64];
-        snprintf(status, sizeof(status), "电量   %s\n充电   %s", level, v.snapshot[0].charging ? "是" : "否");
-        set_text(v.power_level, status);
-        unsigned minutes = v.snapshot[0].uptime_minutes;
-        int length = snprintf(status, sizeof(status), "已开机  %u小时%02u分", minutes / 60, minutes % 60);
-        set_text(v.power_time, status);
-        status[0] = '\0';
-        if (v.snapshot[0].battery_since_us > 0 && !v.snapshot[0].charging)
-        {
-            minutes = v.snapshot[0].unplugged_minutes;
-            length = snprintf(status, sizeof(status), "离电时间  %u小时%02u分", minutes / 60, minutes % 60);
-        }
-        else if (v.snapshot[0].boot_battery_mv > 0)
-        {
-            int boot_mv = v.snapshot[0].boot_battery_mv;
-            int boot_percent = battery_percent_from_mv(boot_mv, -1);
-            if (boot_percent >= 0)
-            {
-                length = snprintf(status, sizeof(status), "开机电压 %dmV (%d%%)", boot_mv, boot_percent);
-            }
-            else
-            {
-                length = snprintf(status, sizeof(status), "开机电压 %dmV (--)", boot_mv);
-            }
-        }
-        set_text(v.power_history, status);
-        unsigned seconds = v.snapshot[0].previous_seconds;
-        if (seconds > 0)
-        {
-            char range[36] = "--";
-            unsigned start_mv = v.snapshot[0].previous_start_mv;
-            unsigned end_mv = v.snapshot[0].previous_end_mv;
-            if (start_mv && end_mv)
-            {
-                length = snprintf(range, sizeof(range), "%u -> %u mV", start_mv, end_mv);
-            }
-            char tail[64] = "3.67 V 后  --";
-            char ratio[40] = "--";
-            unsigned remaining = v.snapshot[0].previous_tail_seconds;
-            if (remaining && remaining <= seconds)
-            {
-                unsigned share = (unsigned)(((uint64_t)remaining * 100 + seconds / 2) / seconds);
-                length = snprintf(tail, sizeof(tail), "3.67 V 后  %u小时%02u分%02u秒",
-                                  remaining / 3600, remaining / 60 % 60, remaining % 60);
-                length = snprintf(ratio, sizeof(ratio), "占上次离电 %u%%", share);
-            }
-            char history[192];
-            length = snprintf(history, sizeof(history), "上次离电  %u小时%02u分%02u秒\n%s",
-                              seconds / 3600, seconds / 60 % 60, seconds % 60, tail);
-            set_text(v.power_previous, history);
-            length = snprintf(history, sizeof(history), "%s\n%s", range, ratio);
-            set_text(v.power_range, history);
-        }
-        else
-        {
-            set_text(v.power_previous, "");
-            set_text(v.power_range, "");
-        }
+        set_text(v.power_previous, buf);
         (void)length;
-        snprintf(s, sizeof(s), "电池   %s\nVBUS   %s", battery, vbus);
     }
     else if (v.page == AQM_STORAGE)
     {
@@ -2053,7 +2028,6 @@ static void build(void) {
     v.power_time = NULL;
     v.power_history = NULL;
     v.power_previous = NULL;
-    v.power_range = NULL;
     v.wifi_setting = v.battery_level = NULL;
     v.standby_icon = NULL;
     v.ota_status = NULL;

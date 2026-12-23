@@ -49,7 +49,7 @@ enum
 static board_voltage_t s_battery, s_vbus;
 static board_voltage_t next_battery, next_vbus;
 static int s_battery_adc, s_vbus_adc;
-static unsigned battery_notifications;
+static unsigned battery_notifications, battery_reads;
 static void (*s_battery_callback)(void);
 static void (*s_vbus_callback)(void);
 static board_voltage_t sample(int *adc, int num, int den, int gain, int offset)
@@ -60,6 +60,7 @@ static board_voltage_t sample(int *adc, int num, int den, int gain, int offset)
         return next_vbus;
     }
     assert(adc == &s_battery_adc && num == 2 && den == 1 && gain == 1000000 && offset == 0);
+    ++battery_reads;
     return next_battery;
 }
 static void battery_notified(void)
@@ -72,9 +73,9 @@ static bool s_history_external;
 static int64_t s_last_unplug_us;
 static bool s_battery_boot;
 static battery_run_t s_previous_run, s_current_run;
-static int64_t s_tail_candidate_us;
-static unsigned s_tail_samples;
-static bool s_tail_confirmed;
+static uint16_t s_voltage_log[2][BATTERY_RUN_POINTS];
+static battery_window_t s_window;
+static bool (*s_battery_loaded)(int64_t, uint32_t);
 static bool charger_active;
 static unsigned charger_reads;
 static bool board_charger_active(void)
@@ -83,7 +84,7 @@ static bool board_charger_active(void)
     return charger_active;
 }
 static bool s_usb_probe_parked;
-static bool s_battery_paused, s_battery_requested, s_battery_sampling;
+static bool s_battery_paused, s_battery_requested, s_battery_sampling, s_battery_periodic;
 static bool s_amp_power, s_bat_rail_enabled;
 static int64_t s_last_activity_us, s_bat_rail_ready_us, s_battery_attempt_us;
 static int64_t fake_now;
@@ -474,10 +475,9 @@ enum
 typedef struct
 {
     bool online_standby, portal_active;
-    int boot_battery_mv;
     int64_t battery_since_us;
     uint32_t uptime_minutes, unplugged_minutes, previous_seconds;
-    uint32_t previous_tail_seconds;
+    bool battery_tracking;
     uint16_t previous_start_mv, previous_end_mv;
     bool touch_upgrade_busy;
     int wifi_status;
@@ -595,6 +595,32 @@ static void run_adc(int mv, TickType_t expected_wait)
     assert(next_wait == expected_wait);
 }
 
+static void test_voltage_window(void)
+{
+    battery_run_t run = {0};
+    battery_window_t window = {0};
+    uint16_t points[BATTERY_RUN_POINTS + 1] = {0};
+    points[BATTERY_RUN_POINTS] = 1234;
+    battery_window_update(&run, &window, points, 1680000000LL, 3200);
+    battery_window_update(&run, &window, points, 1710000000LL, 3900);
+    battery_window_update(&run, &window, points, 1740000000LL, 3898);
+    battery_window_update(&run, &window, points, 1770000000LL, 3896);
+    assert(run.count == 0);
+    battery_window_update(&run, &window, points, 1800000000LL, 3906);
+    assert(run.count == 1 && points[0] == 3900);
+    battery_window_update(&run, &window, points, 3570000000LL, 3880);
+    battery_window_update(&run, &window, points, 3600000000LL, 3880);
+    assert(run.count == 2 && points[1] == 0);
+    battery_window_update(&run, &window, points, 5340000000LL, 3878);
+    battery_window_update(&run, &window, points, 5370000000LL, 3876);
+    battery_window_update(&run, &window, points, 5401000000LL, 3874);
+    battery_window_update(&run, &window, points, 1800000000LL * 400, 0);
+    assert(run.count == 336 && points[2] == 3876 && points[335] == 0 && points[336] == 1234);
+    assert(points[0] == 3900);
+    int printed = puts("PASS: 30 min window, last 3-4 readings, stale sample rejection and seven-day bound");
+    assert(printed >= 0);
+}
+
 static void test_power_history(void)
 {
     fake_now = 3600000000LL;
@@ -614,7 +640,7 @@ static void test_power_history(void)
     fake_now += 1000000;
     run_adc(0, 1000);
     collect_power_history(fake_now);
-    assert(s_data.boot_battery_mv == 3900 && s_data.battery_since_us == 0 && s_data.uptime_minutes == 60);
+    assert(s_current_run.start_mv == 3900 && s_data.battery_since_us == 0 && s_data.uptime_minutes == 60);
 
     /* A single VBUS spike does not end the battery interval. */
     run_adc(5000, 5);
@@ -625,7 +651,7 @@ static void test_power_history(void)
     fake_now += 500000;
     run_adc(5000, 5);
     collect_power_history(fake_now);
-    assert(s_data.battery_since_us < 0 && s_data.boot_battery_mv == 3900 && s_data.uptime_minutes == 60);
+    assert(s_data.battery_since_us < 0 && s_data.previous_start_mv == 3900 && s_data.uptime_minutes == 60);
     /* Charge complete with cable attached; then low VBUS with CHRG still active. */
     fake_now += 1000000;
     run_adc(5000, 5);
@@ -659,7 +685,7 @@ static void test_power_history(void)
     assert(s_current_run.start_mv == 4180);
     collect_power_history(fake_now);
     assert(s_data.battery_since_us == unplug && s_data.unplugged_minutes == 0);
-    assert(s_data.boot_battery_mv < 0 && s_data.uptime_minutes == 60);
+    assert(s_data.battery_tracking && s_data.uptime_minutes == 60);
     unsigned reads = charger_reads;
     fake_now += 1000000;
     run_adc(0, 1000);
@@ -670,45 +696,70 @@ static void test_power_history(void)
     assert(s_data.unplugged_minutes == 0 && s_data.uptime_minutes == 60);
     s_data.online_standby = false;
     collect_power_history(later);
-    assert(s_data.unplugged_minutes == 7503 && s_data.uptime_minutes == 7563 && s_data.boot_battery_mv < 0);
-    /* An isolated radio dip must not establish the 3.67 V timestamp. */
-    board_voltage_t point = {.valid = true, .input_mv = 3610, .sampled_us = unplug + 3000000};
-    track_battery_locked(point);
-    point.input_mv = 3710;
-    point.sampled_us += 1000000;
-    track_battery_locked(point);
-    assert(!s_tail_confirmed && s_tail_samples == 0);
-    point.input_mv = 3670;
-    point.sampled_us = later - 7200000000LL;
-    track_battery_locked(point);
-    point.sampled_us += 1000000;
-    track_battery_locked(point);
-    point.sampled_us += 28000000;
-    track_battery_locked(point);
-    assert(!s_tail_confirmed);
-    point.sampled_us += 1000000;
-    track_battery_locked(point);
-    assert(s_tail_confirmed);
-    point.input_mv = 3700;
-    point.sampled_us += 60000000;
-    track_battery_locked(point);
-    assert(s_tail_confirmed && s_tail_candidate_us == later - 7200000000LL);
+    assert(s_data.unplugged_minutes == 7503 && s_data.uptime_minutes == 7563);
+    /* The screen only receives the summary. Check every point via history. */
+    board_voltage_t point = {.valid = true};
+    for (unsigned period = 1; period <= 62; ++period)
+    {
+        int64_t boundary = unplug + period * 1800000000LL;
+        s_battery_periodic = true;
+        int expected = 4150 - (int)period * 5;
+        for (int i = 3; i > 0; --i)
+        {
+            point.sampled_us = boundary - i * 30000000LL;
+            point.input_mv = expected;
+            track_battery_locked(point, false);
+        }
+        point.input_mv = 3200;
+        point.sampled_us = boundary - 5000000;
+        track_battery_locked(point, true);
+        point.sampled_us += 1000000;
+        s_amp_power = true;
+        track_battery_locked(point, false);
+        s_amp_power = false;
+        s_battery_periodic = false;
+        point.sampled_us = boundary;
+        track_battery_locked(point, false);
+        assert(s_current_run.count == period - 1);
+        s_battery_periodic = true;
+        point.sampled_us += 1000000;
+        point.input_mv = expected;
+        track_battery_locked(point, false);
+        assert(s_current_run.count == period);
+        assert(s_voltage_log[s_current_run.slot][period - 1] == 4150 - period * 5);
+    }
+    collect_power_history(point.sampled_us);
+    assert(s_data.battery_tracking && s_data.unplugged_minutes == 31 * 60);
+    battery_history_t history = {0};
+    board_read_battery_history(&history);
+    assert(history.on_battery && history.current.run.count == 62);
+    for (int i = 0; i < 62; ++i)
+    {
+        assert(history.current.mv[i] == 4150 - (i + 1) * 5);
+    }
     point.input_mv = 3098;
     point.sampled_us = later - 100000;
-    track_battery_locked(point);
+    track_battery_locked(point, false);
     fake_now = later;
     battery_run_t finished = completed_run_locked(fake_now);
-    assert(finished.start_mv == 4180 && finished.end_mv == 3098 && finished.tail_seconds == 7200);
+    assert(finished.start_mv == 4180 && finished.end_mv == 3098 && finished.count == 250);
+    assert(s_voltage_log[finished.slot][249] == 0);
     assert(finished.seconds == 7503 * 60);
     s_battery_attempt_us = fake_now;
     run_adc(5000, 5);
     point.input_mv = 4030;
     point.sampled_us = fake_now;
-    track_battery_locked(point);
+    track_battery_locked(point, false);
     fake_now += 500000;
     run_adc(5000, 5);
     collect_power_history(fake_now);
-    assert(s_data.boot_battery_mv < 0 && s_data.battery_since_us < 0 && s_data.uptime_minutes == 7563);
+    assert(s_data.battery_since_us < 0 && s_data.uptime_minutes == 7563);
+    assert(!s_data.battery_tracking && s_data.previous_seconds == finished.seconds);
+    assert(s_data.previous_start_mv == 4180 && s_data.previous_end_mv == 3098);
+    board_read_battery_history(&history);
+    assert(!history.on_battery && history.previous.run.seconds == 7503 * 60);
+    assert(history.previous.run.count == 250 && history.previous.mv[249] == 0);
+    assert(history.previous.mv[0] == 4145 && history.previous.mv[61] == 3840);
     run_adc(0, 1000);
     int64_t second = fake_now;
     fake_now += 1000000;
@@ -716,28 +767,70 @@ static void test_power_history(void)
     fake_now += BATTERY_SETTLE_US;
     next_battery = (board_voltage_t){.valid = true, .input_mv = 3500, .sampled_us = fake_now};
     run_adc(0, 1000);
-    assert(s_current_run.start_mv == 3500 && !s_tail_confirmed);
+    assert(s_current_run.start_mv == 3500 && s_current_run.slot != finished.slot);
     point.input_mv = 3400;
     for (int i = 1; i <= 3; ++i)
     {
         point.sampled_us = fake_now + i * 30000000;
-        track_battery_locked(point);
+        track_battery_locked(point, false);
     }
-    assert(!s_tail_confirmed);
+    assert(s_current_run.count == 0);
     collect_power_history(fake_now);
     assert(s_data.previous_seconds == 7503 * 60);
     assert(s_data.previous_start_mv == 4180 && s_data.previous_end_mv == 3098);
-    assert(s_data.previous_tail_seconds == 7200);
+    assert(s_data.battery_tracking);
+    board_read_battery_history(&history);
+    assert(history.on_battery && history.current.run.count == 0 && history.current.run.start_mv == 3500);
+    assert(history.previous.run.end_mv == 3098 && history.previous.mv[59] == 3850);
+    assert(s_voltage_log[finished.slot][59] == 3850);
     assert(s_data.battery_since_us == second && second > unplug && pending_samples == 0);
-    assert(s_data.uptime_minutes == 7563 && s_data.unplugged_minutes == 0 && s_data.boot_battery_mv < 0);
+    assert(s_data.uptime_minutes == 7563 && s_data.unplugged_minutes == 0);
     s_last_unplug_us = 0;
     s_battery_boot = true;
     battery_run_t brief_wake = completed_run_locked(4000000);
     assert(brief_wake.seconds == finished.seconds && brief_wake.start_mv == finished.start_mv);
     battery_run_t battery_run = completed_run_locked(7234000000LL);
-    assert(battery_run.seconds == 7234 && battery_run.tail_seconds == 0);
+    assert(battery_run.seconds == 7234 && battery_run.count == 4);
     s_battery_boot = false;
     puts("PASS: trimmed ADC, boot readings, VBUS/CHRG filtering, previous run and brief low wake");
+}
+
+static void test_regular_sampling_only(void)
+{
+    fake_now = 10000000;
+    s_last_activity_us = 0;
+    s_battery_attempt_us = fake_now;
+    s_last_unplug_us = fake_now;
+    s_history_external = false;
+    s_battery_boot = false;
+    s_current_run = (battery_run_t){.slot = (uint16_t)(1U - s_previous_run.slot)};
+    s_window = (battery_window_t){0};
+    assert(!s_battery_requested && !s_battery_sampling && !s_keys_held && !rail);
+    unsigned initial_reads = battery_reads;
+    unsigned initial_edges = rail_edges;
+    for (unsigned n = 1; n <= 360; ++n)
+    {
+        fake_now = s_last_unplug_us + n * 30000000LL;
+        run_adc(0, 2);
+        assert(s_battery_sampling && s_battery_periodic && !s_battery_requested);
+        fake_now += BATTERY_SETTLE_US;
+        next_battery = (board_voltage_t){.valid = true, .input_mv = 4200 - (int)n, .sampled_us = fake_now};
+        run_adc(0, 1000);
+        assert(battery_reads == initial_reads + n && rail_edges == initial_edges + n * 2);
+        assert(!s_battery_sampling && !s_battery_requested && pending_samples == 0);
+        assert(s_current_run.count == n / 60);
+    }
+    collect_power_history(fake_now);
+    assert(s_data.battery_tracking && s_data.unplugged_minutes == 180);
+    battery_history_t history = {0};
+    board_read_battery_history(&history);
+    assert(history.on_battery && history.current.run.seconds == 10800 && history.current.run.count == 6);
+    assert(history.current.mv[0] == 4142 && history.current.mv[5] == 3842);
+    assert(!s_battery_requested && pending_samples == 0 && battery_reads == initial_reads + 360);
+    assert(rail_edges == initial_edges + 720);
+    s_last_unplug_us = 0;
+    int printed = puts("PASS: three standby hours, 360 regular VBAT reads, 6 stored points, no extra rail pulses");
+    assert(printed >= 0);
 }
 
 static void test_cable_and_battery_wakes(void)
@@ -790,7 +883,7 @@ static void test_cable_and_battery_wakes(void)
     int64_t requested = board_battery_request_sample();
     assert(pending_samples == 1 && s_battery_requested);
     run_adc(0, 2);
-    assert(s_battery_sampling && !s_battery_requested && rail);
+    assert(s_battery_sampling && !s_battery_requested && rail && !s_battery_periodic);
     fake_now += BATTERY_SETTLE_US;
     next_battery = (board_voltage_t){.valid = true, .input_mv = 3800, .sampled_us = fake_now};
     run_adc(0, 1000);
@@ -978,7 +1071,7 @@ int main(void)
     fake_tick += 500;
     run_ui_period(false);
     assert(update_count == 7);
-    board_set_battery_callback(battery_notified);
+    board_set_battery_callback(battery_notified, NULL);
     s_battery_sampling = true;
     next_battery = (board_voltage_t){.valid = true, .input_mv = 3900, .sampled_us = fake_now};
     read_battery();
@@ -998,7 +1091,9 @@ int main(void)
     test_battery_burst();
     test_cpu_policy();
     test_gpio_light_sleep();
+    test_voltage_window();
     test_power_history();
+    test_regular_sampling_only();
     test_cable_and_battery_wakes();
     puts("PASS: 5 s standby boundary, activity reset, held key, divider pulse, "
          "amplifier arbitration, 1s absent/50ms parked VBUS, 10ms freshness, ADC wakes, "

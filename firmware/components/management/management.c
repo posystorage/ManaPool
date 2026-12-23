@@ -1,6 +1,7 @@
 #include "management.h"
 #include "aqm_frame.h"
 #include "aqm_runtime.h"
+#include "battery_run.h"
 #include "cJSON.h"
 #include "card_capture.h"
 #include "device_proxy_internal.h"
@@ -1194,6 +1195,88 @@ static cJSON *config_repair_command(const char *op, const cJSON *request, bool p
   return result;
 }
 
+static bool add_history_voltage(cJSON *object, const char *name, uint16_t mv)
+{
+  cJSON *field;
+  if (mv)
+  {
+    field = cJSON_AddNumberToObject(object, name, mv);
+  }
+  else
+  {
+    field = cJSON_AddNullToObject(object, name);
+  }
+  return field != NULL;
+}
+
+static bool add_battery_trace(cJSON *result, const char *name, const battery_trace_t *trace)
+{
+  if (!trace)
+  {
+    cJSON *empty = cJSON_AddNullToObject(result, name);
+    return empty != NULL;
+  }
+  cJSON *object = cJSON_AddObjectToObject(result, name);
+  if (!object)
+  {
+    return false;
+  }
+  const battery_run_t *run = &trace->run;
+  cJSON *duration = cJSON_AddNumberToObject(object, "duration_seconds", run->seconds);
+  bool start = add_history_voltage(object, "start_mv", run->start_mv);
+  bool end = add_history_voltage(object, "end_mv", run->end_mv);
+  cJSON *samples = cJSON_AddArrayToObject(object, "samples_mv");
+  if (!duration || !start || !end || !samples)
+  {
+    return false;
+  }
+  for (unsigned i = 0; i < run->count; ++i)
+  {
+    cJSON *sample;
+    if (trace->mv[i])
+    {
+      sample = cJSON_CreateNumber(trace->mv[i]);
+    }
+    else
+    {
+      sample = cJSON_CreateNull();
+    }
+    bool added = cJSON_AddItemToArray(samples, sample);
+    if (!added)
+    {
+      cJSON_Delete(sample);
+      return false;
+    }
+  }
+  return true;
+}
+
+static cJSON *power_history(void)
+{
+  battery_history_t *history = malloc(sizeof(*history));
+  if (!history)
+  {
+    return NULL;
+  }
+  board_read_battery_history(history);
+  cJSON *result = cJSON_CreateObject();
+  if (result)
+  {
+    cJSON *interval = cJSON_AddNumberToObject(result, "interval_seconds", BATTERY_INTERVAL_SECONDS);
+    const battery_trace_t *previous = history->previous.run.seconds ? &history->previous : NULL;
+    const battery_trace_t *current = history->on_battery ? &history->current : NULL;
+    bool previous_added = add_battery_trace(result, "previous", previous);
+    bool current_added = add_battery_trace(result, "current", current);
+    if (!interval || !previous_added || !current_added)
+    {
+      cJSON_Delete(result);
+      result = NULL;
+    }
+  }
+  free(history);
+  return result;
+}
+
 static bool uses_config_records(const char *op)
 {
   static const char *const prefixes[] = {
@@ -1497,6 +1580,29 @@ static char *dispatch(const char *bytes, bool physical, bool authenticated_lan, 
   if(ota_service_busy() && strcmp(op,"hello") && strcmp(op,"status") &&
       strcmp(op,"account.list") && strcmp(op,"display.get") && strcmp(op,"record.get") && strcmp(op,"query.result")) {
     cJSON_Delete(q);return reply(NULL,"OTA_BUSY");
+  }
+  int history_match = strcmp(op, "power.history");
+  if (history_match == 0)
+  {
+    if (!physical && !authenticated_lan)
+    {
+      error = "POWER_SECURE_TRANSPORT_REQUIRED";
+    }
+    else if (!device_matches)
+    {
+      error = "DEVICE_ID_MISMATCH";
+    }
+    else
+    {
+      result = power_history();
+      if (!result)
+      {
+        error = "OUT_OF_MEMORY";
+      }
+    }
+    cJSON_Delete(q);
+    char *response = reply(result, error);
+    return response;
   }
   int wifi_prefix = strncmp(op, "wifi.", 5);
   if (wifi_prefix == 0)

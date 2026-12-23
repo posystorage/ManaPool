@@ -1,7 +1,14 @@
 /* Management regression tests do not run the OTA worker. Its real flash state
  * machine is independently exercised by tests/run_ota_host_tests.py. */
 #include "ota_service.h"
+#include "battery_run.h"
 #include "../../components/management/wifi_management.h"
+battery_history_t fixture_battery_history;
+void board_read_battery_history(battery_history_t *history)
+{
+    *history = fixture_battery_history;
+}
+
 bool ota_service_busy(void) { return false; }
 static bool power_reserved;
 bool ota_service_power_acquire(void)

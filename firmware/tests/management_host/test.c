@@ -161,6 +161,69 @@ static cJSON *call(const char *request,bool success,const char *error) {
 }
 static void check_error(const char *request,const char *error){cJSON_Delete(call(request,false,error));}
 
+extern battery_history_t fixture_battery_history;
+
+static void test_power_history(void)
+{
+    const char *request = "{\"op\":\"power.history\"}";
+    char *denied = management_dispatch(request, false);
+    const char *reason = strstr(denied, "POWER_SECURE_TRANSPORT_REQUIRED");
+    assert(reason);
+    free(denied);
+    check_error("{\"op\":\"power.history\",\"device_id\":\"different\"}", "DEVICE_ID_MISMATCH");
+
+    cJSON *empty = call(request, true, NULL);
+    const cJSON *result = cJSON_GetObjectItemCaseSensitive(empty, "result");
+    const cJSON *previous = cJSON_GetObjectItemCaseSensitive(result, "previous");
+    const cJSON *current = cJSON_GetObjectItemCaseSensitive(result, "current");
+    bool no_previous = cJSON_IsNull(previous);
+    bool no_current = cJSON_IsNull(current);
+    assert(no_previous && no_current);
+    cJSON_Delete(empty);
+
+    battery_history_t *history = &fixture_battery_history;
+    history->previous.run = (battery_run_t){
+        .seconds = 604875, .start_mv = 4180, .end_mv = 3098, .count = BATTERY_RUN_POINTS};
+    history->on_battery = true;
+    history->current.run = (battery_run_t){
+        .seconds = 604800, .start_mv = 4150, .end_mv = 3320, .count = BATTERY_RUN_POINTS};
+    for (unsigned i = 0; i < BATTERY_RUN_POINTS; ++i)
+    {
+        history->previous.mv[i] = (uint16_t)(4100 - i);
+        history->current.mv[i] = (uint16_t)(4000 - i);
+    }
+    history->previous.mv[1] = 0;
+    char *lan = management_dispatch_authenticated_lan(request, 1);
+    assert(lan);
+    size_t length = strlen(lan);
+    assert(length <= AQM_MESSAGE_MAX);
+    cJSON *response = cJSON_Parse(lan);
+    free(lan);
+    result = cJSON_GetObjectItemCaseSensitive(response, "result");
+    const cJSON *interval = cJSON_GetObjectItemCaseSensitive(result, "interval_seconds");
+    previous = cJSON_GetObjectItemCaseSensitive(result, "previous");
+    current = cJSON_GetObjectItemCaseSensitive(result, "current");
+    const cJSON *duration = cJSON_GetObjectItemCaseSensitive(previous, "duration_seconds");
+    const cJSON *start = cJSON_GetObjectItemCaseSensitive(current, "start_mv");
+    const cJSON *end = cJSON_GetObjectItemCaseSensitive(previous, "end_mv");
+    assert(interval && interval->valueint == 1800 && duration && duration->valueint == 604875);
+    assert(start && start->valueint == 4150 && end && end->valueint == 3098);
+    const cJSON *a = cJSON_GetObjectItemCaseSensitive(previous, "samples_mv");
+    const cJSON *b = cJSON_GetObjectItemCaseSensitive(current, "samples_mv");
+    int previous_count = cJSON_GetArraySize(a);
+    int current_count = cJSON_GetArraySize(b);
+    assert(previous_count == 336 && current_count == 336);
+    const cJSON *gap = cJSON_GetArrayItem(a, 1);
+    bool missing = cJSON_IsNull(gap);
+    const cJSON *after_gap = cJSON_GetArrayItem(a, 2);
+    const cJSON *last = cJSON_GetArrayItem(b, 335);
+    assert(missing && after_gap->valueint == 4098 && last->valueint == 3665);
+    cJSON_Delete(response);
+    fixture_battery_history = (battery_history_t){0};
+    int printed = printf("PASS power.history: secure transport, empty history, gaps, 2 x 336 points, %zu bytes\n", length);
+    assert(printed > 0);
+}
+
 static const cJSON *proxy_result(const cJSON *response)
 {
     const cJSON *result = cJSON_GetObjectItemCaseSensitive(response, "result");
@@ -1155,6 +1218,7 @@ int main(int argc, char **argv)
     test_frames();
     test_layout();
     test_records();
+    test_power_history();
     test_secure_store();
     test_bundle();
     test_lan_crypto_vector();

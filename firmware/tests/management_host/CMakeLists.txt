@@ -12,6 +12,7 @@ add_executable(management_tests test.c ota_stub.c nvs_stub.c
  "${ROOT}/components/card_layout/card_layout.c"
  "${CJSON_DIR}/cJSON.c")
 target_include_directories(management_tests PRIVATE stubs "${SHARED}/runtime" "${SHARED}/render" "${ROOT}/components/ota_service/include"
+ "${ROOT}/components/board/include"
  "${ROOT}/components/management/include" "${ROOT}/components/card_layout/include"
  "${ROOT}/components/network/include" "${ROOT}/components/device_storage/include"
  "${ROOT}/components/usb_device/include" "${CJSON_DIR}")
@@ -31,6 +32,7 @@ add_executable(offline_tests offline_test.c ota_stub.c nvs_stub.c ${OFFLINE_LUA}
 include("${ROOT}/cmake/openai_usage.cmake")
 embed_openai_usage(offline_tests)
 target_include_directories(offline_tests PRIVATE stubs "${ROOT}/components/ota_service/include" "${SHARED}/runtime" "${SHARED}/render" "${SHARED}/vendor/lua"
+ "${ROOT}/components/board/include"
  "${ROOT}/components/management/include" "${ROOT}/components/card_layout/include"
  "${ROOT}/components/network/include" "${ROOT}/components/usb_device/include" "${CJSON_DIR}")
 target_include_directories(offline_tests PRIVATE "${ROOT}/components/device_storage/include")

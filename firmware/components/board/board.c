@@ -34,9 +34,11 @@ static int64_t s_last_unplug_us;
 static bool s_battery_boot;
 static RTC_DATA_ATTR battery_run_t s_previous_run;
 static battery_run_t s_current_run;
-static int64_t s_tail_candidate_us;
-static unsigned s_tail_samples;
-static bool s_tail_confirmed;
+/* Switch banks at power transitions by changing only the completed header.
+ * Reading the full traces is reserved for an explicit diagnostic request. */
+static RTC_DATA_ATTR uint16_t s_voltage_log[2][BATTERY_RUN_POINTS];
+static battery_window_t s_window;
+static bool (*s_battery_loaded)(int64_t, uint32_t);
 static bool s_boot_from_deep_sleep, s_boot_from_power_key;
 static bool s_usb_probe_parked;
 /* Keep startup active until the input task publishes its first key sample. */
@@ -44,7 +46,7 @@ static bool s_keys_held = true;
 static bool s_before_first_input = true;
 static void (*s_vbus_callback)(void);
 static void (*s_battery_callback)(void);
-static bool s_battery_paused, s_battery_requested, s_battery_sampling;
+static bool s_battery_paused, s_battery_requested, s_battery_sampling, s_battery_periodic;
 static bool s_amp_power, s_bat_rail_enabled;
 static int64_t s_last_activity_us, s_bat_rail_ready_us, s_battery_attempt_us;
 enum
@@ -242,6 +244,7 @@ static bool battery_conversion_due_locked(int64_t now)
     int64_t period = standby ? BATTERY_STANDBY_PERIOD_US : BATTERY_ACTIVE_PERIOD_US;
     if (!s_battery_sampling && (s_battery_requested || now - s_battery_attempt_us >= period))
     {
+        s_battery_periodic = !s_battery_requested;
         s_battery_requested = false;
         s_battery_attempt_us = now;
         s_battery_sampling = true;
@@ -254,9 +257,7 @@ static bool battery_conversion_due_locked(int64_t now)
     return s_battery_sampling && now >= s_bat_rail_ready_us;
 }
 
-/* Track only readings taken with VBUS absent. Timestamp the first low
- * reading once three samples spanning at least 30 s confirm the crossing. */
-static void track_battery_locked(board_voltage_t reading)
+static void track_battery_locked(board_voltage_t reading, bool loaded)
 {
     if (s_history_external || (!s_last_unplug_us && !s_battery_boot) ||
         !s_vbus.valid || s_vbus.error != ESP_OK || s_vbus.input_mv >= CONFIG_BOARD_VBUS_ABSENT_MV ||
@@ -269,30 +270,28 @@ static void track_battery_locked(board_voltage_t reading)
         s_current_run.start_mv = (uint16_t)reading.input_mv;
     }
     s_current_run.end_mv = (uint16_t)reading.input_mv;
-    if (s_tail_confirmed || s_current_run.start_mv <= 3670)
+    if (!s_battery_periodic)
     {
         return;
     }
-    if (reading.input_mv > 3670)
-    {
-        s_tail_samples = 0;
-        return;
-    }
-    if (s_tail_samples == 0)
-    {
-        s_tail_candidate_us = reading.sampled_us;
-    }
-    ++s_tail_samples;
-    if (s_tail_samples >= 3 && reading.sampled_us - s_tail_candidate_us >= 30000000)
-    {
-        s_tail_confirmed = true;
-    }
+    uint16_t stable_mv = loaded || s_amp_power ? 0 : (uint16_t)reading.input_mv;
+    int64_t elapsed = reading.sampled_us - s_last_unplug_us;
+    battery_window_update(&s_current_run, &s_window, s_voltage_log[s_current_run.slot], elapsed, stable_mv);
 }
 
 static void read_battery(void)
 {
     board_voltage_t reading = sample(&s_battery_adc, CONFIG_BOARD_BATTERY_DIVIDER_NUM,
                                      CONFIG_BOARD_BATTERY_DIVIDER_DEN, 1000000, 0);
+    /* Never take the query service mutex while holding the board spinlock. */
+    portENTER_CRITICAL(&s_lock);
+    bool (*check_load)(int64_t, uint32_t) = s_battery_periodic ? s_battery_loaded : NULL;
+    portEXIT_CRITICAL(&s_lock);
+    bool loaded = false;
+    if (reading.valid && check_load)
+    {
+        loaded = check_load(reading.sampled_us, 5000);
+    }
     int64_t now = esp_timer_get_time();
     void (*updated)(void) = NULL;
     portENTER_CRITICAL(&s_lock);
@@ -305,7 +304,7 @@ static void read_battery(void)
             {
                 s_boot_battery_mv = reading.input_mv;
             }
-            track_battery_locked(reading);
+            track_battery_locked(reading, loaded);
             s_battery = reading;
             updated = s_battery_callback;
         }
@@ -335,12 +334,9 @@ static battery_run_t completed_run_locked(int64_t now)
     {
         return s_previous_run;
     }
+    battery_window_update(&s_current_run, &s_window, s_voltage_log[s_current_run.slot], elapsed, 0);
     battery_run_t result = s_current_run;
     result.seconds = (uint32_t)(elapsed / 1000000);
-    if (s_tail_confirmed && now > s_tail_candidate_us)
-    {
-        result.tail_seconds = (uint32_t)((now - s_tail_candidate_us) / 1000000);
-    }
     return result;
 }
 
@@ -379,9 +375,8 @@ static void track_supply_locked(bool external, bool on_battery, int64_t now)
     }
     else
     {
-        s_current_run = (battery_run_t){0};
-        s_tail_samples = 0;
-        s_tail_confirmed = false;
+        s_current_run = (battery_run_t){.slot = (uint16_t)(1U - s_previous_run.slot)};
+        s_window = (battery_window_t){0};
         if (first_battery)
         {
             if (s_boot_battery_mv >= 2800 && s_boot_battery_mv <= 4500)
@@ -634,19 +629,52 @@ board_voltage_t board_battery_voltage(void)
     return v;
 }
 
-void board_power_history(int *boot_mv, int64_t *battery_since_us, battery_run_t *previous)
+static bool tracking_battery_locked(void)
+{
+    return !s_history_external && (s_last_unplug_us > 0 || s_battery_boot);
+}
+
+static void copy_trace_locked(battery_trace_t *trace, const battery_run_t *run)
+{
+    trace->run = *run;
+    for (unsigned i = 0; i < run->count; ++i)
+    {
+        trace->mv[i] = s_voltage_log[run->slot][i];
+    }
+}
+
+void board_read_battery_history(battery_history_t *history)
+{
+    /* Take both headers and their valid prefixes together so a plug event
+     * cannot swap the banks mid-read. No sampling or JSON work under lock. */
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_lock);
+    bool active = tracking_battery_locked();
+    history->on_battery = active;
+    copy_trace_locked(&history->previous, &s_previous_run);
+    if (active)
+    {
+        copy_trace_locked(&history->current, &s_current_run);
+        int64_t elapsed = now - s_last_unplug_us;
+        history->current.run.seconds = elapsed > 0 ? (uint32_t)(elapsed / 1000000) : 0;
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
+void board_power_history(int64_t *battery_since_us, battery_run_t *previous)
 {
     portENTER_CRITICAL(&s_lock);
-    *boot_mv = s_last_unplug_us == 0 ? s_boot_battery_mv : -1;
-    *battery_since_us = s_history_external ? -1 : s_last_unplug_us;
+    bool active = tracking_battery_locked();
+    *battery_since_us = active ? s_last_unplug_us : -1;
     *previous = s_previous_run;
     portEXIT_CRITICAL(&s_lock);
 }
 
-void board_set_battery_callback(void (*callback)(void))
+void board_set_battery_callback(void (*callback)(void), bool (*loaded)(int64_t, uint32_t))
 {
     portENTER_CRITICAL(&s_lock);
     s_battery_callback = callback;
+    s_battery_loaded = loaded;
     portEXIT_CRITICAL(&s_lock);
 }
 

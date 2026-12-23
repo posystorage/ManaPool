@@ -83,10 +83,9 @@ typedef struct {
     int battery_mv, vbus_mv, audio_mode;
     int battery_percent;
     bool battery_estimated;
-    int boot_battery_mv;
     int64_t battery_since_us;
     uint32_t uptime_minutes, unplugged_minutes, previous_seconds;
-    uint32_t previous_tail_seconds;
+    bool battery_tracking;
     uint16_t previous_start_mv, previous_end_mv;
     uint32_t audio_samples, audio_peak, audio_errors, touch_errors, touch_resets, display_frames, te_timeouts;
     uint32_t bus_touch, bus_aux, bus_max_us;

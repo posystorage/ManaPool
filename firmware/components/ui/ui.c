@@ -263,17 +263,17 @@ static void collect_power_history(int64_t now)
 {
     int64_t since;
     battery_run_t previous;
-    board_power_history(&s_data.boot_battery_mv, &since, &previous);
+    board_power_history(&since, &previous);
     s_data.previous_seconds = previous.seconds;
     s_data.previous_start_mv = previous.start_mv;
     s_data.previous_end_mv = previous.end_mv;
-    s_data.previous_tail_seconds = previous.tail_seconds;
+    s_data.battery_tracking = since >= 0;
     /* Never repaint a sleeping screen just because another minute elapsed. */
     if (!s_data.online_standby || since != s_data.battery_since_us)
     {
         s_data.battery_since_us = since;
         s_data.uptime_minutes = (uint32_t)(now / 60000000);
-        s_data.unplugged_minutes = since > 0 && now > since ? (uint32_t)((now - since) / 60000000) : 0;
+        s_data.unplugged_minutes = s_data.battery_tracking && now > since ? (uint32_t)((now - since) / 60000000) : 0;
     }
 }
 
@@ -864,8 +864,13 @@ static bool refresh_battery(void)
     return false;
   }
   bool external = board_vbus_present();
-  bool querying = query_battery_sample_loaded(battery.sampled_us);
-  battery_estimate_update(&estimate, battery.input_mv, battery.sampled_us, external, querying);
+  bool charging = false;
+  if (external)
+  {
+    charging = board_charger_active();
+  }
+  bool querying = query_battery_sample_loaded(battery.sampled_us, 3000);
+  battery_estimate_update(&estimate, battery.input_mv, battery.sampled_us, external, charging, querying);
   bool changed = !s_data.battery_estimated || s_data.battery_mv != battery.input_mv ||
                  s_data.battery_percent != estimate.percent;
   s_data.battery_mv = battery.input_mv;
@@ -916,7 +921,7 @@ esp_err_t ui_init(void)
     return ESP_ERR_NO_MEM;
   }
   s_data.battery_mv = s_data.vbus_mv = -1;
-  board_set_battery_callback(battery_updated);
+  board_set_battery_callback(battery_updated, query_battery_sample_loaded);
   bool initial_battery = refresh_battery();
   (void)initial_battery;
   s_data.wifi_status = AQM_WIFI_UNAVAILABLE;

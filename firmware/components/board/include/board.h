@@ -29,11 +29,10 @@ bool board_wifi_boot_idle(void);
 bool board_battery_rail_enabled(void);
 /* Returns the last successful measurement. */
 board_voltage_t board_battery_voltage(void);
-/* Show boot voltage only until the first confirmed unplug of this boot.
- * Battery start is -1 on external power, 0 at boot or the latest unplug time. */
-void board_power_history(int *boot_mv, int64_t *battery_since_us, battery_run_t *previous);
+/* Battery start is -1 unless tracking, 0 at battery boot or the latest unplug time. */
+void board_power_history(int64_t *battery_since_us, battery_run_t *previous);
 /* Notifies from the board's task after publishing a successful measurement. */
-void board_set_battery_callback(void (*callback)(void));
+void board_set_battery_callback(void (*callback)(void), bool (*loaded)(int64_t, uint32_t));
 /* Returns the earliest timestamp that satisfies this new sampling request. */
 int64_t board_battery_request_sample(void);
 esp_err_t board_battery_pause(void);
